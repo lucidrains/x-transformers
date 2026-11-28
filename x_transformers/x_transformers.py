@@ -2272,7 +2272,7 @@ class Attention(Module):
 
         if use_rel_proj_pos_bias:
             self.rel_proj_pos_bias = RelativeProjPositionalBias(
-                dim = dim_q_input, # latent query dimension if `use_latent_q = True`
+                dim = dim_q_input,
                 heads = heads,
                 num_distance_basis = rel_proj_num_distance_basis,
                 max_dist = rel_proj_max_dist
@@ -2398,7 +2398,7 @@ class Attention(Module):
 
         # whether parent can kv cache
 
-        self.can_cache_kv = not selective
+        self.can_cache_kv = not selective and not data_dependent_alibi
 
         # init output projection 0
 
@@ -2661,7 +2661,7 @@ class Attention(Module):
                 else:
                     input_mask = cat((mem_mask, input_mask), dim = -1)
 
-        # i, j determined for relative positional bias, excluding memory key / values
+        # i, j determined for relative positional bias, excluding prefix key / values
 
         i, j = size(q, 'b h [i] d'), size(k, 'b h [j] d')
 
@@ -2706,6 +2706,10 @@ class Attention(Module):
                 else:
                     input_mask = cat((additional_key_value_mask, input_mask), dim = -1)
 
+        # number of key / values prepended to the sequence
+
+        num_prefix_kv = size(k, 'b h [j] d') - j
+
         # determine masking
 
         mask_value = max_neg_value(q)
@@ -2729,13 +2733,15 @@ class Attention(Module):
             range_k = arange(j, device = device)
             dist = einx.subtract('i, j -> 1 1 i j', range_q, range_k)
             max_attend_past_mask = dist > self.max_attend_past
-            max_attend_past_mask = pad_at_dim(max_attend_past_mask, (num_mem_kv, 0), value = False, dim = -1) # handle memory key / values
+            max_attend_past_mask = pad_at_dim(max_attend_past_mask, (num_prefix_kv, 0), value = False, dim = -1)
             masks.append(max_attend_past_mask)
 
         if len(masks) > 0:
             final_attn_mask = ~or_reduce(masks)
 
-        # prepare relative positional bias, if needed
+        # prepare relative positional biases, if needed
+
+        pos_bias = None
 
         if exists(rel_pos):
             assert not exists(attn_bias)
@@ -2743,26 +2749,25 @@ class Attention(Module):
             if exists(pos):
                 assert isinstance(rel_pos, AlibiPositionalBias), 'only alibi allowed for custom positions at the moment'
                 # allow for custom positions to be passed in
-                attn_bias = rel_pos.forward_custom_pos(pos)
+                pos_bias = rel_pos.forward_custom_pos(pos)
             else:
-                attn_bias = rel_pos(i, j)
-
-            attn_bias = pad_at_dim(attn_bias, (num_mem_kv, 0)) # handle memory key / values
+                pos_bias = rel_pos(i, j)
 
         # prepare data dependent alibi from forgetting transformers paper, if needed
 
         if exists(self.data_dependent_alibi):
-            attn_bias = self.data_dependent_alibi(x)
-
-            attn_bias = pad_at_dim(attn_bias, (num_mem_kv, 0))
+            assert not exists(pos_bias)
+            pos_bias = self.data_dependent_alibi(x)
 
         # relative projection positional bias (Inkling)
 
         if exists(self.rel_proj_pos_bias):
-            rel_proj_bias = self.rel_proj_pos_bias(q_input, seq_len_k = j) # exclude memory key / values from relative positions
-            rel_proj_bias = pad_at_dim(rel_proj_bias, (num_mem_kv, 0))
+            rel_proj_bias = self.rel_proj_pos_bias(q_input, seq_len_k = j)
+            pos_bias = rel_proj_bias if not exists(pos_bias) else (pos_bias + rel_proj_bias)
 
-            attn_bias = rel_proj_bias if not exists(attn_bias) else (attn_bias + rel_proj_bias)
+        if exists(pos_bias):
+            pos_bias = pad_at_dim(pos_bias, (num_prefix_kv, 0))
+            attn_bias = pos_bias if not exists(attn_bias) else (attn_bias + pos_bias)
 
         # laser
 
@@ -2781,7 +2786,7 @@ class Attention(Module):
         # memory and external kv are appended after rotary
 
         is_qkvo = self.qkvo_rope and exists(rotary_pos_emb)
-        num_unrotated_kv = size(k, 'b h [n] d') - j if is_qkvo else 0
+        num_unrotated_kv = num_prefix_kv if is_qkvo else 0
         split_qkvo_values = num_unrotated_kv > 0
 
         out, intermediates = self.attend(

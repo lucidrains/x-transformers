@@ -1011,40 +1011,6 @@ def test_multi_latent_attention():
 
     model(x)
 
-@param('use_latent_kv', (False, True))
-def test_relative_proj_positional_bias_with_latent_q(
-    use_latent_kv
-):
-    model = TransformerWrapper(
-        num_tokens = 256,
-        max_seq_len = 1024,
-        attn_layers = Decoder(
-            dim = 64,
-            depth = 2,
-            heads = 4,
-            attn_use_latent_q = True,
-            attn_dim_latent_q = 32,
-            attn_use_latent_kv = use_latent_kv,
-            attn_dim_latent_kv = 32,
-            attn_use_rel_proj_pos_bias = True
-        )
-    ).eval()
-
-    tokens = torch.randint(0, 256, (2, 10))
-
-    with torch.no_grad():
-        logits = model(tokens)
-
-        cached_logits, cache = model(tokens[:, :4], return_intermediates = True)
-        cached_logits = [cached_logits]
-
-        for i in range(4, 10):
-            next_logits, cache = model(tokens[:, :(i + 1)], cache = cache, return_intermediates = True)
-            cached_logits.append(next_logits[:, -1:])
-
-    assert logits.shape == (2, 10, 256)
-    assert torch.allclose(logits, torch.cat(cached_logits, dim = 1), atol = 1e-5)
-
 @param('num_residual_streams', (1, 4))
 @param('integrate_layers', (False, True))
 def test_lime(
@@ -3195,9 +3161,15 @@ def test_relative_proj_positional_bias():
     assert out.shape == (2, 10, 256)
     out.sum().backward()
 
+@param('use_latent_kv', (False, True))
+@param('num_mem_kv', (0, 2))
 @param('alibi_pos_bias', (False, True))
-def test_relative_proj_positional_bias_with_memory_kv(
-    alibi_pos_bias
+@param('use_external_kv', (False, True))
+def test_relative_proj_positional_bias_combinations(
+    use_latent_kv,
+    num_mem_kv,
+    alibi_pos_bias,
+    use_external_kv
 ):
     model = TransformerWrapper(
         num_tokens = 256,
@@ -3206,25 +3178,64 @@ def test_relative_proj_positional_bias_with_memory_kv(
             dim = 64,
             depth = 2,
             heads = 4,
-            attn_num_mem_kv = 2,
+            attn_dim_head = 16,
+            alibi_pos_bias = alibi_pos_bias,
+            attn_num_mem_kv = num_mem_kv,
             attn_use_rel_proj_pos_bias = True,
-            alibi_pos_bias = alibi_pos_bias
+            attn_use_latent_q = True,
+            attn_dim_latent_q = 32,
+            attn_use_latent_kv = use_latent_kv,
+            attn_dim_latent_kv = 32
         )
     ).eval()
 
     tokens = torch.randint(0, 256, (2, 10))
+    additional_kv = [(torch.randn(2, 4, 3, 16), torch.randn(2, 4, 3, 16))] * 2 if use_external_kv else None
 
     with torch.no_grad():
-        logits = model(tokens)
+        logits, intermediates = model(tokens, self_attn_additional_kv = additional_kv, return_intermediates = True)
 
-        cached_logits, cache = model(tokens[:, :4], return_intermediates = True)
-        cached_logits = [cached_logits]
+        first_logits, cache = model(tokens[:, :4], self_attn_additional_kv = additional_kv, return_intermediates = True)
+        all_logits = [first_logits]
 
         for i in range(4, 10):
-            next_logits, cache = model(tokens[:, :(i + 1)], cache = cache, return_intermediates = True)
-            cached_logits.append(next_logits[:, -1:])
+            next_logits, cache = model(tokens[:, :(i + 1)], cache = cache, self_attn_additional_kv = additional_kv, return_intermediates = True)
+            all_logits.append(next_logits)
 
-    assert torch.allclose(logits, torch.cat(cached_logits, dim = 1), atol = 1e-5)
+    assert logits.shape == (2, 10, 256)
+    assert torch.allclose(logits, torch.cat(all_logits, dim = 1), atol = 1e-5)
+
+    num_prefix_kv = num_mem_kv + (3 if use_external_kv else 0)
+    if num_prefix_kv > 0:
+        for inter in intermediates.attn_intermediates:
+            assert torch.allclose(inter.pre_softmax_attn[..., :num_prefix_kv], inter.qk_similarities[..., :num_prefix_kv])
+
+def test_prefix_kv_with_data_dependent_alibi_and_max_attend_past():
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 1024,
+        attn_layers = Decoder(
+            dim = 64,
+            depth = 2,
+            heads = 4,
+            attn_dim_head = 16,
+            attn_num_mem_kv = 2,
+            attn_max_attend_past = 4,
+            attn_data_dependent_alibi = True,
+            attn_use_rel_proj_pos_bias = True
+        )
+    ).eval()
+
+    tokens = torch.randint(0, 256, (2, 10))
+    additional_kv = [(torch.randn(2, 4, 3, 16), torch.randn(2, 4, 3, 16))] * 2
+
+    with torch.no_grad():
+        logits, intermediates = model(tokens, self_attn_additional_kv = additional_kv, return_intermediates = True)
+
+    assert logits.shape == (2, 10, 256)
+
+    for inter in intermediates.attn_intermediates:
+        assert torch.allclose(inter.pre_softmax_attn[..., :5], inter.qk_similarities[..., :5])
 
 @param('repulsive_loss_weight', (0., 0.1))
 def test_xm_latent_decoder(
