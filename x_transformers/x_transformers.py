@@ -2759,11 +2759,10 @@ class Attention(Module):
         # relative projection positional bias (Inkling)
 
         if exists(self.rel_proj_pos_bias):
-            seq_len_k = k.shape[-2]
-            rel_proj_bias = self.rel_proj_pos_bias(q_input, seq_len_k = seq_len_k)
-            attn_bias = rel_proj_bias if not exists(attn_bias) else (attn_bias + rel_proj_bias)
+            rel_proj_bias = self.rel_proj_pos_bias(q_input, seq_len_k = j) # exclude memory key / values from relative positions
+            rel_proj_bias = pad_at_dim(rel_proj_bias, (num_mem_kv, 0))
 
-            attn_bias = pad_at_dim(attn_bias, (num_mem_kv, 0))
+            attn_bias = rel_proj_bias if not exists(attn_bias) else (attn_bias + rel_proj_bias)
 
         # laser
 

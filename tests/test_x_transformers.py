@@ -3161,6 +3161,37 @@ def test_relative_proj_positional_bias():
     assert out.shape == (2, 10, 256)
     out.sum().backward()
 
+@param('alibi_pos_bias', (False, True))
+def test_relative_proj_positional_bias_with_memory_kv(
+    alibi_pos_bias
+):
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 1024,
+        attn_layers = Decoder(
+            dim = 64,
+            depth = 2,
+            heads = 4,
+            attn_num_mem_kv = 2,
+            attn_use_rel_proj_pos_bias = True,
+            alibi_pos_bias = alibi_pos_bias
+        )
+    ).eval()
+
+    tokens = torch.randint(0, 256, (2, 10))
+
+    with torch.no_grad():
+        logits = model(tokens)
+
+        cached_logits, cache = model(tokens[:, :4], return_intermediates = True)
+        cached_logits = [cached_logits]
+
+        for i in range(4, 10):
+            next_logits, cache = model(tokens[:, :(i + 1)], cache = cache, return_intermediates = True)
+            cached_logits.append(next_logits[:, -1:])
+
+    assert torch.allclose(logits, torch.cat(cached_logits, dim = 1), atol = 1e-5)
+
 @param('repulsive_loss_weight', (0., 0.1))
 def test_xm_latent_decoder(
     repulsive_loss_weight
