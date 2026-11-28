@@ -1011,6 +1011,40 @@ def test_multi_latent_attention():
 
     model(x)
 
+@param('use_latent_kv', (False, True))
+def test_relative_proj_positional_bias_with_latent_q(
+    use_latent_kv
+):
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 1024,
+        attn_layers = Decoder(
+            dim = 64,
+            depth = 2,
+            heads = 4,
+            attn_use_latent_q = True,
+            attn_dim_latent_q = 32,
+            attn_use_latent_kv = use_latent_kv,
+            attn_dim_latent_kv = 32,
+            attn_use_rel_proj_pos_bias = True
+        )
+    ).eval()
+
+    tokens = torch.randint(0, 256, (2, 10))
+
+    with torch.no_grad():
+        logits = model(tokens)
+
+        cached_logits, cache = model(tokens[:, :4], return_intermediates = True)
+        cached_logits = [cached_logits]
+
+        for i in range(4, 10):
+            next_logits, cache = model(tokens[:, :(i + 1)], cache = cache, return_intermediates = True)
+            cached_logits.append(next_logits[:, -1:])
+
+    assert logits.shape == (2, 10, 256)
+    assert torch.allclose(logits, torch.cat(cached_logits, dim = 1), atol = 1e-5)
+
 @param('num_residual_streams', (1, 4))
 @param('integrate_layers', (False, True))
 def test_lime(

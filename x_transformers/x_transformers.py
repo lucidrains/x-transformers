@@ -2272,7 +2272,7 @@ class Attention(Module):
 
         if use_rel_proj_pos_bias:
             self.rel_proj_pos_bias = RelativeProjPositionalBias(
-                dim = dim,
+                dim = dim_q_input, # latent query dimension if `use_latent_q = True`
                 heads = heads,
                 num_distance_basis = rel_proj_num_distance_basis,
                 max_dist = rel_proj_max_dist
