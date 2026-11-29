@@ -1959,6 +1959,46 @@ def test_pope():
 
     logits = model(x)
 
+def test_pope_with_mem_kv():
+
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 1024,
+        attn_layers = Decoder(
+            dim = 128,
+            depth = 2,
+            heads = 4,
+            polar_pos_emb = True,
+            attn_num_mem_kv = 4
+        )
+    )
+
+    model.eval()
+
+    x = torch.randint(0, 256, (2, 12))
+
+    logits = model(x)
+
+    # future tokens do not leak
+
+    perturbed = x.clone()
+    perturbed[:, 6:] = torch.randint(0, 256, (2, 6))
+
+    assert torch.allclose(logits[:, :6], model(perturbed)[:, :6], atol = 1e-5)
+
+    # cached decoding matches the full forward
+
+    seq_logits, cache = model(x[:, :8], return_intermediates = True)
+    all_seq_logits = [seq_logits[:, -1:]]
+
+    for i in range(8, 12):
+        seq_logits, cache = model(x[:, :(i + 1)], cache = cache, return_intermediates = True)
+        all_seq_logits.append(seq_logits[:, -1:])
+
+    seq_logits = torch.cat(all_seq_logits, dim = 1)
+
+    assert torch.allclose(seq_logits, logits[:, 7:], atol = 1e-5)
+
 def test_seq_start_pos_parity():
 
     model = TransformerWrapper(

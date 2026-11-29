@@ -2802,6 +2802,12 @@ class Attention(Module):
                 mem_k = qk_l2norm(mem_k)
                 mem_k = mem_k * self.qk_norm_k_scale
 
+            # polar positions double the key dimension - memory keys are encoded at position 0, as with rotary where they are left unrotated
+
+            if exists(polar_pos_emb):
+                _, polar_bias = polar_pos_emb
+                mem_k = apply_polar_pos_emb(mem_k, polar_bias)
+
             k = cat((mem_k, k), dim = -2)
             v = cat((mem_v, v), dim = -2)
 
