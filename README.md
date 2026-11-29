@@ -2934,4 +2934,16 @@ ids_out, num_out, is_number_mask = model.generate(start_ids, start_nums, 17)
 }
 ```
 
+```bibtex
+@misc{luo2026multiheadattentionresiduals,
+    title         = {Multi-Head Attention Residuals},
+    author        = {Cheng Luo and Zefan Cai and Junjie Hu},
+    year          = {2026},
+    eprint        = {2607.27230},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.AI},
+    url           = {https://arxiv.org/abs/2607.27230}
+}
+```
+
 *solve intelligence... then use that to solve everything else.* - Demis Hassabis

@@ -24,7 +24,7 @@ from x_transformers.attend import Attend, Intermediates, pack_one, unpack_one, l
 from x_transformers.causal_seq_cond import apply_scale_offset, SeqCondRouter
 
 import einx
-from einops.layers.torch import Rearrange
+from einops.layers.torch import Rearrange, Reduce
 from einops import rearrange, repeat, reduce, pack, unpack
 
 from torch_einops_utils import (
@@ -37,7 +37,7 @@ from torch_einops_utils import (
     tree_map_tensor
 )
 
-from torch_einops_utils.shape import size
+from torch_einops_utils.shape import shape, size
 
 from torch_einops_utils.nn import Sequential, Lambda, Identity
 
@@ -1081,6 +1081,79 @@ class LoRALinear(Module):
     def forward(self, x):
         return self.up(self.maybe_activation(self.down(x)))
 
+# grouped linear
+
+class GroupedLinear(Module):
+    """
+    x: (..., groups * dim_in) -> (..., groups * dim_out)
+    or with group_dim set (e.g. 0): (groups, ..., dim_in) -> (..., groups * dim_out)
+
+    each group is projected by its own weight.
+    """
+
+    def __init__(
+        self,
+        dim,
+        dim_out = None,
+        groups = 1,
+        bias = True,
+        group_dim = None,
+        device = None,
+        dtype = None
+    ):
+        super().__init__()
+        dim_out = default(dim_out, dim)
+
+        assert groups >= 1, 'groups must be at least 1'
+        assert divisible_by(dim, groups), f'dim ({dim}) must be divisible by groups ({groups})'
+        assert divisible_by(dim_out, groups), f'dim_out ({dim_out}) must be divisible by groups ({groups})'
+
+        self.in_features = dim
+        self.out_features = dim_out
+        self.groups = groups
+        self.group_dim = group_dim
+        self.dim_in_per_group = dim // groups
+        self.dim_out_per_group = dim_out // groups
+
+        # one weight matrix per group
+
+        self.weight = nn.Parameter(torch.empty(groups, self.dim_out_per_group, self.dim_in_per_group, device = device, dtype = dtype))
+        self.bias = nn.Parameter(torch.empty(dim_out, device = device, dtype = dtype)) if bias else None
+
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        bound = self.dim_in_per_group ** -0.5
+        nn.init.uniform_(self.weight, -bound, bound)
+
+        if exists(self.bias):
+            nn.init.uniform_(self.bias, -bound, bound)
+
+    def extra_repr(self):
+        return f'in_features={self.in_features}, out_features={self.out_features}, groups={self.groups}, bias={exists(self.bias)}'
+
+    def forward(self, x):
+        if exists(self.group_dim):
+            x = x.movedim(self.group_dim, -2)
+        else:
+            x = rearrange(x, '... (g i) -> ... g i', g = self.groups)
+
+        shape(x, '... g i', g = self.groups, i = self.dim_in_per_group)
+
+        out = einsum('... g i, g o i -> ... g o', x, self.weight)
+        out = rearrange(out, '... g o -> ... (g o)')
+
+        if exists(self.bias):
+            out = out + self.bias
+
+        return out
+
+def maybe_grouped_linear(dim_in, dim_out, groups = 1, bias = True, group_dim = None):
+    if groups > 1:
+        return GroupedLinear(dim_in * groups, dim_out, groups = groups, bias = bias, group_dim = group_dim)
+
+    return nn.Linear(dim_in, dim_out, bias = bias)
+
 # helper modules
 
 class Scale(Module):
@@ -1396,20 +1469,29 @@ class AttentionResidual(Module):
     Attention over all preceding hiddens, with the query conditioned on the latest hidden
     through a low-rank residual, so that the pooling stays sensitive to the current state.
 
+    When `heads > 1`, each head attends independently over depth, producing per-head mixes
+    routed into downstream grouped linear projections.
+
     https://arxiv.org/abs/2601.21582
     https://arxiv.org/abs/2603.15031
+    https://arxiv.org/abs/2607.27230
     """
 
     def __init__(
         self,
         dim,
         num_views = 1,
+        heads = 1,
         lora_rank = DEFAULT_ATTN_RESIDUAL_LORA_RANK,
         lora_activation = None,
         **kwargs
     ):
         super().__init__()
         self.scale = dim ** -0.5
+
+        assert heads >= 1, 'heads must be at least 1'
+        self.heads = heads
+        self.multiple_heads = heads > 1
 
         self.num_views = num_views
         self.multiple_views = num_views > 1
@@ -1421,7 +1503,8 @@ class AttentionResidual(Module):
 
         self.to_query = nn.Sequential(
             nn.RMSNorm(dim),
-            LoRALinear(dim, dim_out = dim * num_views, dim = lora_rank, activation = lora_activation)
+            LoRALinear(dim, dim_out = dim * num_views * heads, dim = lora_rank, activation = lora_activation),
+            Rearrange('... (v h d) -> v h ... d', v = num_views, h = heads)
         )
 
         self.norm = nn.RMSNorm(dim)
@@ -1444,16 +1527,17 @@ class AttentionResidual(Module):
 
         latest = stacked[-1]
 
-        query = rearrange(latest, '... d -> 1 ... d')
-        query_delta = rearrange(self.to_query(latest), '... (v d) -> v ... d', v = self.num_views)
-
-        query = self.norm(query + query_delta)
+        query = rearrange(latest, '... d -> 1 1 ... d')
+        query = self.norm(query + self.to_query(latest))
         keys = self.to_keys(stacked)
 
-        logits = einsum('v b ... d, l b ... d -> v l b ...', query, keys) * self.scale
-        weights = logits.softmax(dim = 1)
+        logits = einsum('v h b ... d, l b ... d -> v h l b ...', query, keys) * self.scale
+        weights = logits.softmax(dim = 2)
 
-        out = einsum('v l b ..., l b ... d -> v b ... d', weights, stacked)
+        out = einsum('v h l b ..., l b ... d -> v h b ... d', weights, stacked)
+
+        if not self.multiple_heads:
+            out = rearrange(out, 'v 1 ... -> v ...')
 
         if not self.multiple_views:
             out = rearrange(out, '1 ... -> ...')
@@ -2057,6 +2141,8 @@ class Attention(Module):
         laser = False,                    # https://arxiv.org/abs/2411.03493v1
         laser_softclamp_value = 15.,
         qkv_receive_diff_residuals = False,
+        res_heads = 1,
+        kv_res_heads = None,
         project_out = None,
         use_latent_q = False,
         dim_latent_q = None,
@@ -2135,7 +2221,22 @@ class Attention(Module):
             self.to_latent_kv = LinearNoBias(dim, dim_latent_kv)
             dim_kv_input = dim_latent_kv
 
+        assert res_heads >= 1 and divisible_by(heads, res_heads), f'heads ({heads}) must be divisible by res_heads ({res_heads})'
+        kv_res_heads = default(kv_res_heads, 1 if exists(dim_context) else math.gcd(kv_heads, res_heads))
+        assert kv_res_heads >= 1 and divisible_by(kv_heads, kv_res_heads) and divisible_by(res_heads, kv_res_heads), f'kv_res_heads ({kv_res_heads}) must divide both kv_heads ({kv_heads}) and res_heads ({res_heads})'
+
+        self.res_heads = res_heads
+        self.kv_res_heads = kv_res_heads
+        self.has_res_heads = res_heads > 1
+
+        self.reduce_q_res_heads = Reduce('g b n d -> b n d', 'mean') if self.has_res_heads else Identity()
+
+        self.reduce_kv_res_heads = Identity()
+        if kv_res_heads < res_heads:
+            self.reduce_kv_res_heads = Reduce('g b n d -> b n d', 'mean') if kv_res_heads == 1 else Reduce('(g r) b n d -> g b n d', 'mean', g = kv_res_heads)
+
         if exists(latent_rope_subheads):
+            assert not self.has_res_heads, 'latent_rope_subheads is not compatible with multi-head attention residuals'
             assert not exists(rotate_num_heads), '`rotate_num_heads` cannot be set when multi-latent attention is being used'
             rotate_num_heads = latent_rope_subheads
 
@@ -2149,9 +2250,9 @@ class Attention(Module):
 
         # query key projection
 
-        self.to_q = LinearNoBias(dim_q_input, q_dim)
-        self.to_k = LinearNoBias(dim_kv_input, k_dim)
-        self.to_v = LinearNoBias(dim_kv_input, v_dim)
+        self.to_q = maybe_grouped_linear(dim_q_input, q_dim, groups = res_heads, bias = False, group_dim = 0)
+        self.to_k = maybe_grouped_linear(dim_kv_input, k_dim, groups = kv_res_heads, bias = False, group_dim = 0)
+        self.to_v = maybe_grouped_linear(dim_kv_input, v_dim, groups = kv_res_heads, bias = False, group_dim = 0)
 
         # split and merge of attention heads
 
@@ -2184,7 +2285,17 @@ class Attention(Module):
 
         gate_activation = F.silu if low_rank_silu_gates else None
 
-        self.to_v_gate = LoRALinear(dim, heads if gate_values_headwise else out_dim, dim = gate_values_rank, activation = gate_activation) if gate_values else None
+        v_gate_dim = heads if gate_values_headwise else out_dim
+
+        self.to_v_gate = None
+        if gate_values:
+            if not exists(gate_values_rank):
+                self.to_v_gate = maybe_grouped_linear(dim, v_gate_dim, groups = res_heads, bias = False, group_dim = 0)
+                init_zero_(self.to_v_gate)
+            else:
+                self.to_v_gate = LoRALinear(dim, v_gate_dim, dim = gate_values_rank, activation = gate_activation)
+                if self.has_res_heads:
+                    self.to_v_gate = Sequential(self.reduce_q_res_heads, self.to_v_gate)
         self.to_output_gate = LoRALinear(out_dim, heads if output_gate_headwise else out_dim, dim = output_gate_rank, activation = gate_activation) if output_gate else None
 
         self.to_head_space_headwise = Rearrange('b n h -> b h n 1')
@@ -2197,7 +2308,7 @@ class Attention(Module):
 
         self.to_v_head_gate = None
         if gate_value_heads:
-            self.to_v_head_gate = nn.Linear(dim, heads)
+            self.to_v_head_gate = maybe_grouped_linear(dim, heads, groups = res_heads, group_dim = 0)
             nn.init.constant_(self.to_v_head_gate.weight, 0)
             nn.init.constant_(self.to_v_head_gate.bias, 10)
 
@@ -2420,17 +2531,16 @@ class Attention(Module):
 
         attn_logit_maxes = reduce(pre_softmax_attn, 'b h i j -> h', 'max')
 
-        qk_weight_scale = (tau / attn_logit_maxes).clamp(max = 1.).sqrt()
+        q_scale = (tau / attn_logit_maxes.clamp(min = 1e-6)).clamp(max = 1.).sqrt()
+        k_scale = reduce(q_scale, '(r kvh) -> kvh', 'min', kvh = self.kv_heads)
 
-        q_weight = self.to_q.weight
-        k_weight = self.to_k.weight
+        self.to_q.weight.view(self.heads, -1).mul_(rearrange(q_scale, 'h -> h 1'))
 
-        qk_dim, heads = q_weight.shape[0], qk_weight_scale.numel()
+        if exists(self.to_rotateable_k):
+            k_scale, rot_k_scale = k_scale[:-self.rotate_num_heads], k_scale[-self.rotate_num_heads:]
+            self.to_rotateable_k.weight.view(self.rotate_num_heads, -1).mul_(rearrange(rot_k_scale, 'h -> h 1'))
 
-        qk_weight_scale = repeat(qk_weight_scale, 'h -> (h expand)', expand = qk_dim // heads)
-
-        q_weight.mul_(qk_weight_scale)
-        k_weight.mul_(qk_weight_scale)
+        self.to_k.weight.view(k_scale.numel(), -1).mul_(rearrange(k_scale, 'h -> h 1'))
 
     def muon_parameters(self):
         return chain(self.to_v.parameters(), self.to_out.parameters())
@@ -2466,7 +2576,7 @@ class Attention(Module):
         flash_pack_seq_kwargs = None,
         causal = None,
     ):
-        b, n, h, kv_h, head_scale, num_mem_kv, device, has_context, qkv_receive_diff_residuals, is_multi_latent_attn = x.shape[0], x.shape[1], self.heads, self.kv_heads, self.head_scale, self.num_mem_kv, x.device, exists(context), self.qkv_receive_diff_residuals, self.use_latent_kv
+        b, n, h, kv_h, head_scale, num_mem_kv, device, has_context, qkv_receive_diff_residuals, is_multi_latent_attn = x.shape[-3], x.shape[-2], self.heads, self.kv_heads, self.head_scale, self.num_mem_kv, x.device, exists(context), self.qkv_receive_diff_residuals, self.use_latent_kv
 
         causal = default(causal, self.causal)
 
@@ -2481,12 +2591,28 @@ class Attention(Module):
         assert not (qkv_receive_diff_residuals and has_context), 'qkv receiving different sequences can only be used for self attention'
 
         if qkv_receive_diff_residuals:
-            assert x.ndim == 4 and x.shape[0] == 3
-
+            assert x.shape[0] == 3
             q_input, k_input, v_input = x
         else:
             kv_input = default(context, x)
             q_input, k_input, v_input = x, kv_input, kv_input
+
+        # multi-head attention residual input handling
+
+        kv_has_res_heads = not has_context and self.kv_res_heads > 1
+        orig_q_input = q_input
+        x = self.reduce_q_res_heads(q_input)
+
+        if self.has_res_heads:
+            shape(q_input, 'g b n d', g = self.res_heads)
+
+            if has_context:
+                if self.kv_res_heads > 1:
+                    k_input = v_input = context.expand(self.kv_res_heads, -1, -1, -1)
+            else:
+                k_input, v_input = map(self.reduce_kv_res_heads, (k_input, v_input))
+        else:
+            shape(q_input, 'b n d')
 
         # done for free transformer
 
@@ -2495,8 +2621,10 @@ class Attention(Module):
             v_input = v_input + kv_input_residual
 
         if exists(mem):
-            k_input, mem_packed_shape = pack([mem, k_input], 'b * d')
-            v_input, _ = pack([mem, v_input], 'b * d')
+            kv_mem = repeat(mem, 'b m d -> g b m d', g = self.kv_res_heads) if kv_has_res_heads else mem
+            mem_pack_pattern = 'g b * d' if kv_has_res_heads else 'b * d'
+            k_input, mem_packed_shape = pack([kv_mem, k_input], mem_pack_pattern)
+            v_input, _ = pack([kv_mem, v_input], mem_pack_pattern)
 
         # multi-latent attention logic
         # https://arxiv.org/abs/2405.04434 - Deepseek-AI team
@@ -2565,7 +2693,7 @@ class Attention(Module):
         # https://arxiv.org/abs/2410.17897v1
 
         if exists(value_residual):
-            value_residual_mix = self.to_value_residual_mix(q_input)
+            value_residual_mix = self.to_value_residual_mix(x)
             v = value_residual.lerp(v, value_residual_mix)
 
         # qk normalization
@@ -2762,7 +2890,7 @@ class Attention(Module):
         # relative projection positional bias (Inkling)
 
         if exists(self.rel_proj_pos_bias):
-            rel_proj_bias = self.rel_proj_pos_bias(q_input, seq_len_k = j)
+            rel_proj_bias = self.rel_proj_pos_bias(self.reduce_q_res_heads(q_input), seq_len_k = j)
             pos_bias = rel_proj_bias if not exists(pos_bias) else (pos_bias + rel_proj_bias)
 
         if exists(pos_bias):
@@ -2833,7 +2961,7 @@ class Attention(Module):
         # per head gating, from https://arxiv.org/abs/2306.12929
 
         if exists(self.to_v_head_gate):
-            head_gate = self.to_v_head_gate(x)
+            head_gate = self.to_v_head_gate(orig_q_input)
             out = einx.multiply('b n h, b h n d ->b h n d', head_gate.sigmoid(), out)
 
         # if exists hybrid module, must do a normalization
@@ -2904,7 +3032,7 @@ class Attention(Module):
             gate_logits = 0.
 
             if exists(self.to_v_gate):
-                gate_logits = gate_logits + self.to_v_gate_head_space(self.to_v_gate(x))
+                gate_logits = gate_logits + self.to_v_gate_head_space(self.to_v_gate(orig_q_input))
 
             if exists(self.to_output_gate):
                 gate_logits = gate_logits + self.to_output_gate_head_space(self.to_output_gate(out))
@@ -3007,6 +3135,7 @@ class AttentionLayers(Module):
         pre_norm_has_final_norm = True,
         pre_and_post_norm = False,
         attn_aggregated_residuals = False, # https://www.youtube.com/watch?v=iw1VF8HOCrk
+        attn_aggregated_residual_heads = 1, # https://arxiv.org/abs/2607.27230
         attn_aggregated_residual_kwargs: dict = dict(),
         gate_residual = False,
         orthog_residual = False,
@@ -3061,6 +3190,20 @@ class AttentionLayers(Module):
         data_dependent_alibi = attn_kwargs.get('data_dependent_alibi', False)
         flash_pack_seq = attn_kwargs.get('flash_pack_seq', False)
         assert len(kwargs) == 0, f'unrecognized kwargs passed in {kwargs.keys()}'
+
+        # multi-head attention residuals (Luo et al., https://arxiv.org/abs/2607.27230)
+
+        assert not (integrate_layers and attn_aggregated_residuals), 'integrate_layers and attn_aggregated_residuals are mutually exclusive'
+
+        attn_aggregated_residual_kwargs = dict(attn_aggregated_residual_kwargs)
+        attn_aggregated_residual_heads = default(attn_aggregated_residual_kwargs.pop('heads', None), attn_aggregated_residual_heads)
+
+        if attn_aggregated_residuals:
+            attn_kwargs.setdefault('res_heads', attn_aggregated_residual_heads)
+            cross_attn_kwargs.setdefault('res_heads', attn_aggregated_residual_heads)
+        else:
+            all_res_heads = (attn_aggregated_residual_heads, *cast_tuple(attn_kwargs.get('res_heads', 1)), *cast_tuple(cross_attn_kwargs.get('res_heads', 1)))
+            assert all(h == 1 for h in all_res_heads), 'multi-head attention residuals require `attn_aggregated_residuals = True`'
 
         self.dim = dim
         self.causal = causal
@@ -3519,7 +3662,7 @@ class AttentionLayers(Module):
                     # cross attention reads the base-width context unless explicitly overridden
                     layer_cross_attn_kwargs = dict(dim_context = self.dim, **layer_cross_attn_kwargs)
 
-                layer = Attention(layer_dim, heads = layer_heads, inverted_attention = next(cross_attn_inverted_attention_iter), output_proj_depth = output_proj_depth, **layer_cross_attn_kwargs)
+                layer = Attention(layer_dim, heads = layer_heads, inverted_attention = next(cross_attn_inverted_attention_iter), output_proj_depth = output_proj_depth, **dict(layer_cross_attn_kwargs, kv_res_heads = 1))
 
             elif layer_type == 'f':
                 layer = FeedForward(layer_dim, output_proj_depth = output_proj_depth, **next(ff_kwargs_iter))
@@ -3527,6 +3670,8 @@ class AttentionLayers(Module):
 
             else:
                 raise Exception(f'invalid layer type {layer_type}')
+
+            layer_res_heads = layer.res_heads if isinstance(layer, Attention) else 1
 
             if layer_shift_tokens > 0:
                 shift_range_upper = layer_shift_tokens + 1
@@ -3551,6 +3696,7 @@ class AttentionLayers(Module):
                 layer_integrate = AttentionResidual(
                     layer_dim,
                     num_views = layer_integrate_num_view,
+                    heads = layer_res_heads,
                     **attn_aggregated_residual_kwargs
                 )
 

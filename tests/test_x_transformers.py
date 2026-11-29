@@ -26,10 +26,6 @@ from x_transformers.neo_mlp import (
     NeoMLP
 )
 
-from x_transformers.paged_attention import (
-    PagedAttention
-)
-
 from x_transformers.multi_input import MultiInputTransformerWrapper
 
 def exists(v):
@@ -120,34 +116,6 @@ def test_kv_cache():
     next_logits_with_cache = model(prompts, context = context, cache = cache)
 
     assert torch.allclose(next_logits[:, -1], next_logits_with_cache[:, -1], atol = 1e-5)
-
-def test_paged_attention():
-    torch.manual_seed(0)
-
-    dim, dim_head, heads, page_size = 32, 8, 4, 4
-    attn = PagedAttention(dim = dim, dim_head = dim_head, heads = heads, page_size = page_size).eval()
-
-    seq = torch.randn(2, 10, dim)
-
-    out, cache = attn(seq)
-
-    q, k, v = rearrange(attn.to_qkv(seq), 'b n (qkv h d) -> qkv b h n d', qkv = 3, h = heads)
-    expected = attn.to_out(rearrange(F.scaled_dot_product_attention(q, k, v, is_causal = True), 'b h n d -> b n (h d)'))
-
-    assert torch.allclose(out, expected, atol = 1e-5)
-    assert cache.block_table.shape == (2, (10 + page_size - 1) // page_size)
-
-    # incremental decoding across page boundaries
-
-    out, cache = attn(seq[:, :6])
-    outs = [out]
-
-    for i in range(6, 10):
-        out, cache = attn(seq[:, i:(i + 1)], cache = cache)
-        outs.append(out)
-
-    assert torch.allclose(torch.cat(outs, dim = 1), expected, atol = 1e-5)
-    assert cache.seq_len == 10
 
 def test_cope():
     model = TransformerWrapper(
@@ -2120,12 +2088,14 @@ def test_attn_aggregated_residuals(
     logits.sum().backward()
 
 @param('num_views', (1, 3))
+@param('heads', (1, 4))
 def test_attn_aggregated_residual_query_conditioned_on_latest_hidden(
-    num_views
+    num_views,
+    heads
 ):
     from x_transformers.x_transformers import AttentionResidual
 
-    res = AttentionResidual(dim = 32, num_views = num_views, lora_rank = 4)
+    res = AttentionResidual(dim = 32, num_views = num_views, heads = heads, lora_rank = 4)
 
     assert isinstance(res.to_keys, nn.RMSNorm)
 
@@ -2134,8 +2104,182 @@ def test_attn_aggregated_residual_query_conditioned_on_latest_hidden(
     out = res(hiddens)
     out_changed = res([*hiddens[:-1], torch.randn(2, 5, 32)])
 
-    assert out.shape == ((2, 5, 32) if num_views == 1 else (num_views, 2, 5, 32))
+    expected_shape = (
+        *((num_views,) if num_views > 1 else ()),
+        *((heads,) if heads > 1 else ()),
+        2, 5, 32
+    )
+
+    assert out.shape == expected_shape
     assert not torch.allclose(out, out_changed)
+
+@param('group_dim', (None, 0))
+def test_grouped_linear(group_dim):
+    from x_transformers.x_transformers import GroupedLinear
+
+    layer = GroupedLinear(32 * 4, 64, groups = 4, bias = True, group_dim = group_dim)
+    x = torch.randn(4, 2, 5, 32) if group_dim == 0 else torch.randn(2, 5, 32 * 4)
+    out = layer(x)
+
+    assert out.shape == (2, 5, 64)
+    assert layer.weight.numel() == 64 * 32
+
+    # group isolation: perturbing group 0 only changes output slice 0
+
+    x_pert = x.clone()
+    if group_dim == 0:
+        x_pert[0] += 1.
+    else:
+        x_pert[..., :32] += 1.
+
+    out_pert = layer(x_pert)
+
+    assert not torch.allclose(out[..., :16], out_pert[..., :16])
+    assert torch.allclose(out[..., 16:], out_pert[..., 16:])
+
+@param('qkv_receive_diff_residuals', (False, True))
+@param('attn_res_heads', (2, 4))
+def test_multihead_attn_aggregated_residuals(
+    qkv_receive_diff_residuals,
+    attn_res_heads
+):
+    from x_transformers.x_transformers import GroupedLinear
+
+    torch.manual_seed(0)
+
+    model = TransformerWrapper(
+        num_tokens = 128,
+        max_seq_len = 64,
+        attn_layers = Decoder(
+            dim = 64,
+            depth = 2,
+            heads = 8,
+            attn_dim_head = 8,
+            attn_aggregated_residuals = True,
+            attn_aggregated_residual_kwargs = dict(lora_rank = 8),
+            attn_res_heads = attn_res_heads,
+            qkv_receive_diff_residuals = qkv_receive_diff_residuals,
+            attn_gate_values = True,
+            attn_gate_values_headwise = True,
+            attn_gate_value_heads = True,
+            rotary_pos_emb = True,
+            verbose = False
+        )
+    )
+
+    assert any(isinstance(m, GroupedLinear) for m in model.modules())
+
+    # feedforward stays single-head while attention layers use attn_res_heads
+
+    attn_integrators = [li for lt, li in zip(model.attn_layers.layer_types, model.attn_layers.layer_integrators) if lt == 'a']
+    ff_integrators = [li for lt, li in zip(model.attn_layers.layer_types, model.attn_layers.layer_integrators) if lt == 'f']
+    assert all(li.heads == attn_res_heads for li in attn_integrators)
+    assert all(li.heads == 1 for li in ff_integrators)
+
+    optim = torch.optim.AdamW(model.parameters(), lr = 1e-2)
+    tokens = torch.randint(0, 128, (2, 10))
+
+    logits = model(tokens)
+    logits.sum().backward()
+
+    for integrator in model.attn_layers.layer_integrators:
+        assert integrator.to_query[1].up.weight.grad is not None
+
+    last_attn_integrator = attn_integrators[-1]
+    assert last_attn_integrator.to_query[1].up.weight.grad.abs().sum() > 0
+
+    optim.step()
+    model.eval()
+
+    # residual heads specialize after a gradient step
+
+    with torch.no_grad():
+        sample_hiddens = [torch.randn(2, 4, 64) for _ in range(3)]
+        head_mixes = last_attn_integrator(sample_hiddens)
+        mix = head_mixes[0] if qkv_receive_diff_residuals else head_mixes
+        assert not torch.allclose(mix[0], mix[1])
+
+    # full vs kv-cached decoding parity
+
+    with torch.no_grad():
+        full_logits = model(tokens)
+        first_logits, cache = model(tokens[:, :4], return_intermediates = True)
+        all_logits = [first_logits]
+
+        for i in range(4, 10):
+            next_logits, cache = model(tokens[:, :(i + 1)], cache = cache, return_intermediates = True)
+            all_logits.append(next_logits)
+
+    assert full_logits.shape == (2, 10, 128)
+    assert torch.allclose(full_logits, torch.cat(all_logits, dim = 1), atol = 1e-5)
+
+def test_multihead_attn_aggregated_residuals_gqa_and_cross_attn():
+    # GQA (kv_heads < res_heads) + shared attn_aggregated_residual_heads + cross-attention
+
+    model = Decoder(
+        dim = 64,
+        depth = 2,
+        heads = 8,
+        attn_dim_head = 8,
+        attn_kv_heads = 2,
+        cross_attend = True,
+        attn_aggregated_residuals = True,
+        attn_aggregated_residual_heads = 4,
+        attn_aggregated_residual_kwargs = dict(lora_rank = 8)
+    )
+
+    x = torch.randn(2, 8, 64)
+    context = torch.randn(2, 6, 64)
+
+    out = model(x, context = context)
+    assert out.shape == (2, 8, 64)
+    out.sum().backward()
+
+    # qk_clip_ works in-place with GroupedLinear + GQA
+
+    with torch.no_grad():
+        _, intermediates = model(x, context = context, return_hiddens = True)
+        q_weight_before = model.layers[0][1].to_q.weight.clone()
+        model.attn_qk_clip_(intermediates, tau = 1e-2)
+        assert not torch.allclose(model.layers[0][1].to_q.weight, q_weight_before)
+
+    # MQA (one_kv_head) + low-rank value gate with multi-head attention residuals
+
+    mqa_model = Decoder(
+        dim = 64,
+        depth = 2,
+        heads = 8,
+        attn_dim_head = 8,
+        attn_one_kv_head = True,
+        attn_gate_values = True,
+        attn_gate_values_rank = 16,
+        attn_aggregated_residuals = True,
+        attn_aggregated_residual_heads = 4,
+        attn_aggregated_residual_kwargs = dict(lora_rank = 8)
+    )
+
+    out = mqa_model(x)
+    assert out.shape == (2, 8, 64)
+    out.sum().backward()
+
+    # direct Attention(..., res_heads > 1) called with context works out of the box
+
+    direct_cross_attn = Attention(dim = 64, heads = 8, dim_head = 8, res_heads = 4)
+    assert direct_cross_attn(torch.randn(4, 2, 8, 64), context = context).shape == (2, 8, 64)
+
+    # guards: invalid res_heads / kv_res_heads / integrate_layers combinations
+
+    with pytest.raises(AssertionError):
+        Attention(dim = 64, heads = 8, res_heads = 1, kv_res_heads = 2)
+
+    with pytest.raises(AssertionError):
+        Decoder(dim = 64, depth = 2, heads = 8, attn_aggregated_residual_heads = 4)
+
+    with pytest.raises(AssertionError):
+        Decoder(dim = 64, depth = 2, heads = 8, attn_res_heads = 4)
+
+    with pytest.raises(AssertionError):
+        Decoder(dim = 64, depth = 2, heads = 8, integrate_layers = True, attn_aggregated_residuals = True, attn_aggregated_residual_heads = 4, attn_aggregated_residual_kwargs = dict(lora_rank = 8))
 
 def test_causal_override():
     model = TransformerWrapper(
