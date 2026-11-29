@@ -3954,10 +3954,17 @@ class AttentionLayers(Module):
                 maybe_mem = first(mems, None) # todo - handle edge case where different layers get different memory lengths. don't think this will ever come up but who knows
                 mem_len = maybe_mem.shape[1] if exists(maybe_mem) else 0
 
-                if not exists(pos):
-                    pos = arange(x.shape[1] + mem_len + seq_pos_offset, device = x.device) - mem_len
+                rotary_pos = pos
 
-                rotary_pos_emb = self.rotary_pos_emb(pos)
+                if not exists(pos):
+                    pos = rotary_pos = arange(x.shape[1] + mem_len + seq_pos_offset, device = x.device) - mem_len
+
+                    # left padded sequences start at position 0, so that keys without rotary positions (memory key / values) see the same query positions as the unpadded sequence
+
+                    if exists(seq_start_pos):
+                        rotary_pos = pos - seq_start_pos[..., None]
+
+                rotary_pos_emb = self.rotary_pos_emb(rotary_pos)
 
             # allow for rotary positions for context if provided
 
