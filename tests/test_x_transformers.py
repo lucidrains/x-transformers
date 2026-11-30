@@ -2003,6 +2003,30 @@ def test_seq_start_pos_parity():
 
     assert torch.allclose(parallel_logits[is_not_masked], seq_logits[is_not_masked], atol = 1e-5)
 
+def test_seq_start_pos_rotary_mem_kv():
+
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 512,
+        use_abs_pos_emb = False,
+        attn_layers = Decoder(
+            dim = 32,
+            depth = 2,
+            rotary_pos_emb = True,
+            attn_num_mem_kv = 2
+        )
+    )
+
+    model.eval()
+
+    x = torch.randint(0, 256, (1, 6))
+    left_padded = F.pad(x, (3, 0))
+
+    logits = model(x)
+    padded_logits = model(left_padded, seq_start_pos = torch.tensor([3]))
+
+    assert torch.allclose(logits, padded_logits[:, 3:], atol = 1e-5)
+
 @param('pos_emb_type', ('rotary', 'polar'))
 def test_pos_emb_parity(pos_emb_type):
     pos_emb_kwargs = {f'{pos_emb_type}_pos_emb': True}
