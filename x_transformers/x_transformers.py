@@ -1021,29 +1021,34 @@ class PolarEmbedding(Module):
         self.learned_bias = nn.Parameter(torch.zeros(heads, 1, dim))
 
         if bias_uniform_init:
-            self.learned_bias.uniform_(-2. * math.pi, 0.)
+            nn.init.uniform_(self.learned_bias, -2. * math.pi, 0.)
 
     @disable_autocast
     def forward(self, t, offset = 0):
-        max_pos = t.max() + 1
-
         if t.ndim == 1:
             t = rearrange(t, 'n -> 1 n')
 
         freqs = torch.einsum('b i , j -> b i j', t.type_as(self.inv_freq), self.inv_freq)
+        freqs = rearrange(freqs, 'b n d -> b 1 n d')
 
         bias = self.learned_bias.clamp(-2. * math.pi, 0.)
 
         return freqs, bias
 
 @disable_autocast
-def apply_polar_pos_emb(t, freqs):
-    rot_dim, seq_len, orig_dtype = freqs.shape[-1], t.shape[-2], t.dtype
-    freqs = freqs[:, -seq_len:]
+def apply_polar_pos_emb(t, freqs = None, bias = None):
+    seq_len, orig_dtype = t.shape[-2], t.dtype
 
-    t = t.float()
+    t = F.softplus(t.float())
 
-    t = F.softplus(t)
+    if not exists(freqs) and not exists(bias):
+        return pad_at_dim(t, (0, t.shape[-1])).type(orig_dtype)
+
+    freqs = freqs[..., -seq_len:, :] if exists(freqs) else 0.
+
+    if exists(bias):
+        freqs = freqs + bias
+
     out = cat((t * freqs.cos(), t * freqs.sin()), dim = -1)
 
     return out.type(orig_dtype)
@@ -2771,8 +2776,8 @@ class Attention(Module):
 
         if exists(polar_pos_emb):
             freqs, bias = polar_pos_emb
-            q = apply_polar_pos_emb(q, freqs)
-            k = apply_polar_pos_emb(k, freqs + bias)
+            q = apply_polar_pos_emb(q, freqs, -bias) # -bias on q for gqa and phase-0 mem_k
+            k = apply_polar_pos_emb(k, freqs)
 
         input_mask = context_mask
 
@@ -2802,11 +2807,8 @@ class Attention(Module):
                 mem_k = qk_l2norm(mem_k)
                 mem_k = mem_k * self.qk_norm_k_scale
 
-            # polar positions double the key dimension - memory keys are encoded at position 0, as with rotary where they are left unrotated
-
             if exists(polar_pos_emb):
-                _, polar_bias = polar_pos_emb
-                mem_k = apply_polar_pos_emb(mem_k, polar_bias)
+                mem_k = apply_polar_pos_emb(mem_k) # position 0
 
             k = cat((mem_k, k), dim = -2)
             v = cat((mem_v, v), dim = -2)
@@ -3951,26 +3953,29 @@ class AttentionLayers(Module):
             else:
                 self_attn_kv_mask = left_pad_mask
 
+        # rotary or polar positions
+
+        needs_rotary = exists(self.rotary_pos_emb) and not exists(rotary_pos_emb)
+        needs_polar = exists(self.polar_pos_emb) and not exists(polar_pos_emb)
+
+        seq_pos = pos
+
+        if (needs_rotary or needs_polar) and not exists(seq_pos):
+            maybe_mem = first(mems, None) # todo - handle edge case where different layers get different memory lengths. don't think this will ever come up but who knows
+            mem_len = maybe_mem.shape[1] if exists(maybe_mem) else 0
+
+            seq_pos = arange(-mem_len, x.shape[1] + seq_pos_offset, device = x.device)
+
+            if exists(seq_start_pos):
+                seq_pos = seq_pos - seq_start_pos[..., None]
+
         # rotary positions
 
         cross_attn_rotary_pos_embs = dict()
 
         if exists(self.rotary_pos_emb):
-            if not exists(rotary_pos_emb):
-                maybe_mem = first(mems, None) # todo - handle edge case where different layers get different memory lengths. don't think this will ever come up but who knows
-                mem_len = maybe_mem.shape[1] if exists(maybe_mem) else 0
-
-                rotary_pos = pos
-
-                if not exists(pos):
-                    pos = rotary_pos = arange(x.shape[1] + mem_len + seq_pos_offset, device = x.device) - mem_len
-
-                    # left padded sequences start at position 0, so that keys without rotary positions (memory key / values) see the same query positions as the unpadded sequence
-
-                    if exists(seq_start_pos):
-                        rotary_pos = pos - seq_start_pos[..., None]
-
-                rotary_pos_emb = self.rotary_pos_emb(rotary_pos)
+            if needs_rotary:
+                rotary_pos_emb = self.rotary_pos_emb(seq_pos)
 
             # allow for rotary positions for context if provided
 
@@ -3989,12 +3994,8 @@ class AttentionLayers(Module):
 
         # polar positions
 
-        if exists(self.polar_pos_emb):
-            if not exists(polar_pos_emb):
-                if not exists(pos):
-                    pos = arange(x.shape[1] + seq_pos_offset, device = x.device)
-
-                polar_pos_emb = self.polar_pos_emb(pos)
+        if needs_polar:
+            polar_pos_emb = self.polar_pos_emb(seq_pos)
 
         # assume cached key / values
 

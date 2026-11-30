@@ -1959,47 +1959,10 @@ def test_pope():
 
     logits = model(x)
 
-def test_pope_with_mem_kv():
+@param('pos_emb_type', (None, 'rotary', 'polar'))
+def test_seq_start_pos_parity(pos_emb_type):
 
-    model = TransformerWrapper(
-        num_tokens = 256,
-        max_seq_len = 1024,
-        attn_layers = Decoder(
-            dim = 128,
-            depth = 2,
-            heads = 4,
-            polar_pos_emb = True,
-            attn_num_mem_kv = 4
-        )
-    )
-
-    model.eval()
-
-    x = torch.randint(0, 256, (2, 12))
-
-    logits = model(x)
-
-    # future tokens do not leak
-
-    perturbed = x.clone()
-    perturbed[:, 6:] = torch.randint(0, 256, (2, 6))
-
-    assert torch.allclose(logits[:, :6], model(perturbed)[:, :6], atol = 1e-5)
-
-    # cached decoding matches the full forward
-
-    seq_logits, cache = model(x[:, :8], return_intermediates = True)
-    all_seq_logits = [seq_logits[:, -1:]]
-
-    for i in range(8, 12):
-        seq_logits, cache = model(x[:, :(i + 1)], cache = cache, return_intermediates = True)
-        all_seq_logits.append(seq_logits[:, -1:])
-
-    seq_logits = torch.cat(all_seq_logits, dim = 1)
-
-    assert torch.allclose(seq_logits, logits[:, 7:], atol = 1e-5)
-
-def test_seq_start_pos_parity():
+    pos_emb_kwargs = {} if not exists(pos_emb_type) else {f'{pos_emb_type}_pos_emb': True}
 
     model = TransformerWrapper(
         num_tokens = 256,
@@ -2008,6 +1971,11 @@ def test_seq_start_pos_parity():
         attn_layers = Decoder(
             dim = 32,
             depth = 2,
+            heads = 4,
+            attn_kv_heads = 2,
+            attn_num_mem_kv = 2,
+            polar_bias_uniform_init = True,
+            **pos_emb_kwargs
         )
     )
 
@@ -2022,6 +1990,11 @@ def test_seq_start_pos_parity():
     # parallel
 
     parallel_logits = model(x, seq_start_pos = seq_start_pos)
+
+    # unpadded parity
+
+    unpadded_logits = model(x[:1, 5:])
+    assert torch.allclose(unpadded_logits, parallel_logits[:1, 5:], atol = 1e-5)
 
     # sequential
 
@@ -2043,38 +2016,19 @@ def test_seq_start_pos_parity():
 
     assert torch.allclose(parallel_logits[is_not_masked], seq_logits[is_not_masked], atol = 1e-5)
 
-def test_seq_start_pos_rotary_mem_kv():
-
-    model = TransformerWrapper(
-        num_tokens = 256,
-        max_seq_len = 512,
-        use_abs_pos_emb = False,
-        attn_layers = Decoder(
-            dim = 32,
-            depth = 2,
-            rotary_pos_emb = True,
-            attn_num_mem_kv = 2
-        )
-    )
-
-    model.eval()
-
-    x = torch.randint(0, 256, (1, 6))
-    left_padded = F.pad(x, (3, 0))
-
-    logits = model(x)
-    padded_logits = model(left_padded, seq_start_pos = torch.tensor([3]))
-
-    assert torch.allclose(logits, padded_logits[:, 3:], atol = 1e-5)
-
 @param('pos_emb_type', ('rotary', 'polar'))
-def test_pos_emb_parity(pos_emb_type):
+@param('num_mem_kv', (0, 2))
+@param('alibi_pos_bias', (False, True))
+def test_pos_emb_parity(pos_emb_type, num_mem_kv, alibi_pos_bias):
     pos_emb_kwargs = {f'{pos_emb_type}_pos_emb': True}
 
     model = Decoder(
         dim = 128,
-        depth = 1,
+        depth = 2,
         heads = 4,
+        attn_num_mem_kv = num_mem_kv,
+        alibi_pos_bias = alibi_pos_bias,
+        polar_bias_uniform_init = True,
         **pos_emb_kwargs
     )
 
@@ -2094,6 +2048,14 @@ def test_pos_emb_parity(pos_emb_type):
 
     logits, cache = model(prompt, cache = cache, return_hiddens = True)
     all_seq_logits.append(logits[:, -1:])
+
+    assert torch.allclose(logits, parallel_logits[:, :10], atol = 1e-5)
+
+    # mems parity
+
+    if num_mem_kv == 0:
+        rest_logits = model(seq[:, 10:], mems = cache.hiddens)
+        assert torch.allclose(parallel_logits, torch.cat((logits, rest_logits), dim = 1), atol = 1e-5)
 
     # sequential
 
