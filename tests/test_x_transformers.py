@@ -1897,9 +1897,11 @@ def test_kv_input_residual():
 
 @param('orthog_project', (False, True))
 @param('orthog_project_per_head', (False, True))
+@param('orthog_project_learned_gate', (False, True))
 def test_belief_attn(
     orthog_project,
-    orthog_project_per_head
+    orthog_project_per_head,
+    orthog_project_learned_gate
 ):
     from x_transformers import TransformerWrapper, Decoder
 
@@ -1913,13 +1915,15 @@ def test_belief_attn(
             attn_kv_heads = 4,
             rotary_pos_emb = True,
             attn_orthog_projected_values = orthog_project,
-            attn_orthog_projected_values_per_head = orthog_project_per_head
+            attn_orthog_projected_values_per_head = orthog_project_per_head,
+            attn_orthog_projected_values_learned_gate = orthog_project_learned_gate
         )
     )
 
     x = torch.randint(0, 256, (1, 10))
 
     logits = model(x)
+    logits.sum().backward()
 
 def test_derf():
     from x_transformers import TransformerWrapper, Decoder

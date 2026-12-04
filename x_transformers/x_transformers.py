@@ -31,6 +31,7 @@ from torch_einops_utils import (
     masked_mean,
     pad_at_dim,
     pad_or_truncate_at_dim,
+    parallel_component,
     safe_cat,
     slice_right_at_dim,
     tree_flatten_with_inverse,
@@ -315,21 +316,13 @@ def or_reduce(masks):
         head = head | rest
     return head
 
-def orthog_project(x, y):
-    x, packed_shape = pack([x], 'b *')
-    y, _ = pack([y], 'b *')
-
+@disable_autocast
+def orthog_project(x, y, gate = 1.):
     dtype = x.dtype
+    precision = torch.float32 if x.device.type == 'mps' else torch.float64
 
-    if x.device.type != 'mps':
-        x, y = x.double(), y.double()
-
-    unit = F.normalize(y, dim = -1)
-
-    parallel = (x * unit).sum(dim = -1, keepdim = True) * unit
-    orthog = x - parallel
-
-    orthog, = unpack(orthog, packed_shape, 'b *')
+    x, y = x.to(precision), y.to(precision)
+    orthog = x - parallel_component(x, y) * gate
 
     return orthog.to(dtype)
 
@@ -382,10 +375,11 @@ def calc_z_loss(
 
 # init helpers
 
-def init_zero_(layer):
+def init_zero_(layer, bias = 0.):
     nn.init.constant_(layer.weight, 0.)
     if exists(layer.bias):
-        nn.init.constant_(layer.bias, 0.)
+        nn.init.constant_(layer.bias, bias)
+    return layer
 
 def init_depth_scaled_(projection, layer_depth):
     # depth scaling of the residual branch output projection, as in the olmo 'mitchell' init
@@ -2141,9 +2135,10 @@ class Attention(Module):
         softclamp_logits = False,
         logit_softclamp_value = 50.,
         learned_value_residual_mix = False,
-        orthog_projected_values = False,  # https://openreview.net/forum?id=Ard2QzPAUK
+        orthog_projected_values = False,              # https://openreview.net/forum?id=Ard2QzPAUK
         orthog_projected_values_per_head = False,
-        laser = False,                    # https://arxiv.org/abs/2411.03493v1
+        orthog_projected_values_learned_gate = False, # https://djdumpling.github.io/2026/05/27/modded-nanoGPT-WR.html
+        laser = False,                                # https://arxiv.org/abs/2411.03493v1
         laser_softclamp_value = 15.,
         qkv_receive_diff_residuals = False,
         res_heads = 1,
@@ -2179,10 +2174,7 @@ class Attention(Module):
             assert 0. < head_learned_sink_reference_mass <= 1.
             self.sink_gain = 1. / head_learned_sink_reference_mass
 
-        self.to_sink = None
-        if head_learned_sink_input_dependent:
-            self.to_sink = LinearNoBias(dim, heads)
-            nn.init.zeros_(self.to_sink.weight)
+        self.to_sink = init_zero_(LinearNoBias(dim, heads)) if head_learned_sink_input_dependent else None
 
         self.scale = dim_head ** -0.5
 
@@ -2266,6 +2258,7 @@ class Attention(Module):
         self.split_v_heads = Rearrange('b n (h d) -> b h n d', d = value_dim_head)
 
         self.merge_heads = Rearrange('b h n d -> b n (h d)')
+        self.to_head_space = Rearrange('b n h -> b h n 1')
 
         # whether qkv receives different residual stream combinations from hyper connections or lime
 
@@ -2295,27 +2288,19 @@ class Attention(Module):
         self.to_v_gate = None
         if gate_values:
             if not exists(gate_values_rank):
-                self.to_v_gate = maybe_grouped_linear(dim, v_gate_dim, groups = res_heads, bias = False, group_dim = 0)
-                init_zero_(self.to_v_gate)
+                self.to_v_gate = init_zero_(maybe_grouped_linear(dim, v_gate_dim, groups = res_heads, bias = False, group_dim = 0))
             else:
                 self.to_v_gate = LoRALinear(dim, v_gate_dim, dim = gate_values_rank, activation = gate_activation)
                 if self.has_res_heads:
                     self.to_v_gate = Sequential(self.reduce_q_res_heads, self.to_v_gate)
         self.to_output_gate = LoRALinear(out_dim, heads if output_gate_headwise else out_dim, dim = output_gate_rank, activation = gate_activation) if output_gate else None
 
-        self.to_head_space_headwise = Rearrange('b n h -> b h n 1')
-        self.to_head_space_dimwise = Rearrange('b n (h d) -> b h n d', h = heads)
-
-        self.to_v_gate_head_space = self.to_head_space_headwise if gate_values_headwise else self.to_head_space_dimwise
-        self.to_output_gate_head_space = self.to_head_space_headwise if output_gate_headwise else self.to_head_space_dimwise
+        self.to_v_gate_head_space = self.to_head_space if gate_values_headwise else self.split_q_heads
+        self.to_output_gate_head_space = self.to_head_space if output_gate_headwise else self.split_q_heads
 
         # add per head gating of the output values, from 'Attend to nothing' paper
 
-        self.to_v_head_gate = None
-        if gate_value_heads:
-            self.to_v_head_gate = maybe_grouped_linear(dim, heads, groups = res_heads, group_dim = 0)
-            nn.init.constant_(self.to_v_head_gate.weight, 0)
-            nn.init.constant_(self.to_v_head_gate.bias, 10)
+        self.to_v_head_gate = init_zero_(maybe_grouped_linear(dim, heads, groups = res_heads, group_dim = 0), bias = 10.) if gate_value_heads else None
 
         # cosine sim attention
 
@@ -2451,7 +2436,7 @@ class Attention(Module):
             nn.Linear(dim, heads),
             nn.Sigmoid(),
             Rearrange('b n h -> b h n 1')
-         ) if learned_value_residual_mix else always(0.5)
+        ) if learned_value_residual_mix else always(0.5)
 
         # attention on attention
 
@@ -2463,7 +2448,17 @@ class Attention(Module):
         self.orthog_projected_values = orthog_projected_values
         self.orthog_projected_values_per_head = orthog_projected_values_per_head
 
-        out_dim *= max(1, int(orthog_projected_values) + int(orthog_projected_values_per_head))
+        num_orthog_projs = int(orthog_projected_values) + int(orthog_projected_values_per_head)
+        self.has_orthog_proj = num_orthog_projs > 0
+
+        self.orthog_gate_splits = (int(orthog_projected_values), heads * int(orthog_projected_values_per_head))
+
+        self.to_orthog_proj_gates = nn.Sequential(
+            init_zero_(nn.Linear(dim, sum(self.orthog_gate_splits))),
+            nn.Tanh()
+        ) if (self.has_orthog_proj and orthog_projected_values_learned_gate) else None
+
+        out_dim *= max(1, num_orthog_projs)
 
         # hybrid module, in same vein as hymba https://www.arxiv.org/abs/2411.13676
 
@@ -2489,7 +2484,7 @@ class Attention(Module):
 
         dim_out = default(dim_out, dim)
 
-        need_project_out = default(project_out, heads > 1 or dim != dim_out or on_attn)
+        need_project_out = default(project_out, heads > 1 or dim != dim_out or out_dim != dim_out or on_attn)
 
         if need_project_out:
             self.to_out = nn.Sequential(LinearNoBias(out_dim, dim_out * 2), nn.GLU()) if on_attn else LinearNoBias(out_dim, dim_out)
@@ -2594,6 +2589,7 @@ class Attention(Module):
         # having queries, keys, values be routed from different layers
 
         assert not (qkv_receive_diff_residuals and has_context), 'qkv receiving different sequences can only be used for self attention'
+        assert not (self.has_orthog_proj and has_context), 'orthogonal projected values can only be used for self attention'
 
         if qkv_receive_diff_residuals:
             assert x.shape[0] == 3
@@ -2718,6 +2714,11 @@ class Attention(Module):
         # maybe value rmsnorm
 
         v = maybe(self.value_rmsnorm)(v)
+
+        # capture self values for orthogonal projection
+        # slice to current sequence length in case XL memories or cached MLA latents were prepended
+
+        self_values = slice_right_at_dim(v, n, dim = -2) if self.has_orthog_proj else None
 
         # take care of caching
 
@@ -2969,8 +2970,8 @@ class Attention(Module):
         # per head gating, from https://arxiv.org/abs/2306.12929
 
         if exists(self.to_v_head_gate):
-            head_gate = self.to_v_head_gate(orig_q_input)
-            out = einx.multiply('b n h, b h n d ->b h n d', head_gate.sigmoid(), out)
+            head_gate = self.to_head_space(self.to_v_head_gate(orig_q_input))
+            out = out * head_gate.sigmoid()
 
         # if exists hybrid module, must do a normalization
 
@@ -3016,8 +3017,7 @@ class Attention(Module):
             hybrid_out = hybrid_out_norm(hybrid_out)
 
             if exists(self.hybrid_mix):
-                mix = self.hybrid_mix(x)
-                mix = rearrange(mix, 'b n h -> b h n 1')
+                mix = self.to_head_space(self.hybrid_mix(x))
                 out = out.lerp(hybrid_out, mix.sigmoid())
             else:
                 out = 0.5 * (out + hybrid_out)
@@ -3045,25 +3045,31 @@ class Attention(Module):
             if exists(self.to_output_gate):
                 gate_logits = gate_logits + self.to_output_gate_head_space(self.to_output_gate(out))
 
-            out = self.to_head_space_dimwise(out) * self.to_v_gate_activation(gate_logits)
+            out = self.split_q_heads(out) * self.to_v_gate_activation(gate_logits)
 
             out = self.merge_heads(out)
 
         # maybe orthogonal projected weighted values - "belief" attention
 
-        if self.orthog_projected_values or self.orthog_projected_values_per_head:
+        if self.has_orthog_proj:
             orthog_projected = []
-            v_for_proj = repeat(orig_values, 'b h n d -> b n (g h d)', g = self.groups)
+            v_per_head = repeat(self_values, 'b kvh n d -> b (g kvh) n d', g = h // self_values.shape[1])
+
+            gate = head_gate = 1.
+
+            if exists(self.to_orthog_proj_gates):
+                gate, head_gate = self.to_orthog_proj_gates(x).split(self.orthog_gate_splits, dim = -1)
+                head_gate = self.to_head_space(head_gate)
 
             if self.orthog_projected_values:
-                projected = orthog_project(out, v_for_proj)
+                v_merged = self.merge_heads(v_per_head)
+                projected = orthog_project(out, v_merged, gate)
                 orthog_projected.append(projected)
 
             if self.orthog_projected_values_per_head:
-                v_for_proj = rearrange(v_for_proj, 'b n (h d) -> b n h d', h = h)
-                out = rearrange(out, 'b n (h d) -> b n h d', h = h)
-                projected = orthog_project(out, v_for_proj)
-                projected = rearrange(projected, 'b n h d -> b n (h d)')
+                out_per_head = self.split_q_heads(out)
+                projected = orthog_project(out_per_head, v_per_head, head_gate)
+                projected = self.merge_heads(projected)
                 orthog_projected.append(projected)
 
             out = cat(orthog_projected, dim = -1)
@@ -3627,7 +3633,7 @@ class AttentionLayers(Module):
         def create_layer_kwargs_iter(kwargs, length):
             return iter([{k: (v[i] if isinstance(v, tuple) and len(v) == length else v) for k, v in kwargs.items()} for i in range(length)])
 
-        attn_kwargs_for_cross = {k: v for k, v in attn_kwargs.items() if not (isinstance(v, tuple) and len(v) == self.num_attn_layers)}
+        attn_kwargs_for_cross = {k: v for k, v in attn_kwargs.items() if not k.startswith('orthog_projected_values') and not (isinstance(v, tuple) and len(v) == self.num_attn_layers)}
         cross_attn_kwargs_merged = {**attn_kwargs_for_cross, **cross_attn_kwargs}
 
         attn_kwargs_iter = create_layer_kwargs_iter(attn_kwargs, self.num_attn_layers)

@@ -2946,4 +2946,14 @@ ids_out, num_out, is_number_mask = model.generate(start_ids, start_nums, 17)
 }
 ```
 
+```bibtex
+@misc{wa2026gatedxsa,
+    title   = {hunting for headroom on modded-nanoGPT (WR \#82)},
+    author  = {Alex Wa and Andrew Xu and Ben Xu},
+    month   = {May},
+    year    = {2026},
+    url     = {https://djdumpling.github.io/2026/05/27/modded-nanoGPT-WR.html}
+}
+```
+
 *solve intelligence... then use that to solve everything else.* - Demis Hassabis
