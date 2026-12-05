@@ -4315,3 +4315,13 @@ def test_flung(block_size, tie_embedding):
 
         assert (dense_train - flex_train).abs().max().item() < 1e-4
         assert (dense_sample - flex_sample).abs().max().item() < 1e-4
+
+def test_free_transformer_binary_mapper_dtypes():
+    from x_transformers.free_transformer import BinaryMapper
+    for dtype in (torch.float16, torch.bfloat16, torch.float64):
+        mapper = BinaryMapper(bits=2).to(dtype)
+        logits = torch.randn(2, 4, 2, dtype=dtype, requires_grad=True)
+        one_hot, aux = mapper(logits)
+        assert one_hot.dtype == dtype
+        assert aux.dtype == dtype or aux.dtype == torch.float32  # zero buffer is float32
+        one_hot.sum().backward()
