@@ -14,7 +14,15 @@ from torch.nn.attention.flex_attention import create_block_mask, BlockMask
 
 import einx
 from einops import rearrange, repeat
-from torch_einops_utils import cross_entropy, pad_left_at_dim, temp_eval
+from torch_einops_utils import (
+    cross_entropy,
+    exclusive_cumsum,
+    lens_to_mask,
+    masked_mean,
+    pad_left_at_dim,
+    pad_right_at_dim,
+    temp_eval
+)
 from torch_einops_utils.shape import shape, size
 
 from x_transformers.x_transformers import Encoder
@@ -35,13 +43,40 @@ def l2norm(tensor):
     dtype = tensor.dtype
     return F.normalize(tensor.float(), dim = -1).to(dtype)
 
+def resolve_mask(
+    mask: Tensor | None,
+    lens: Tensor | None,
+    batch: int,
+    seq_len: int,
+    device: torch.device
+) -> Tensor | None:
+    assert not (exists(mask) and exists(lens)), 'cannot pass both mask and lens'
+
+    if exists(lens):
+        shape(lens, 'b', b = batch)
+        mask = lens_to_mask(lens.to(device), max_len = seq_len)
+
+    if not exists(mask):
+        return None
+
+    shape(mask, 'b n', b = batch, n = seq_len)
+    return mask.to(device = device, dtype = torch.bool)
+
 # attention masks
 
-def semi_ar_mask(block_ids: Tensor, use_flex = False) -> Tensor | BlockMask:
+def semi_ar_mask(
+    block_ids: Tensor,
+    mask: Tensor | None = None,
+    use_flex = False
+) -> Tensor | BlockMask:
     # block-causal over [clean, noisy]
 
     batch, seq_len = shape(block_ids, 'b n')
     device = block_ids.device
+
+    if exists(mask):
+        shape(mask, 'b n', b = batch, n = seq_len)
+        mask = mask.to(device = device, dtype = torch.bool)
 
     if not use_flex:
         clean_to_clean = einx.greater_equal('b i, b j -> b 1 i j', block_ids, block_ids)
@@ -51,32 +86,66 @@ def semi_ar_mask(block_ids: Tensor, use_flex = False) -> Tensor | BlockMask:
 
         clean_row = cat((clean_to_clean, clean_to_noisy), dim = -1)
         noisy_row = cat((noisy_to_clean, noisy_to_noisy), dim = -1)
-        return cat((clean_row, noisy_row), dim = -2)
+        attn_mask = cat((clean_row, noisy_row), dim = -2)
+
+        if exists(mask):
+            valid = repeat(mask, 'b n -> b (two n)', two = 2)
+            attn_mask = attn_mask & einx.logical_and('b i, b j -> b 1 i j', valid, valid)
+
+        return attn_mask
 
     def mask_mod(b, h, q, k):
-        q_is_noisy = q >= seq_len
-        k_is_noisy = k >= seq_len
-        q_block = block_ids[b, q % seq_len]
-        k_block = block_ids[b, k % seq_len]
+        q_pos, k_pos = q % seq_len, k % seq_len
+        q_is_noisy, k_is_noisy = q >= seq_len, k >= seq_len
+        q_block, k_block = block_ids[b, q_pos], block_ids[b, k_pos]
 
         clean_to_clean = (~q_is_noisy) & (~k_is_noisy) & (q_block >= k_block)
         noisy_to_clean = q_is_noisy & (~k_is_noisy) & (q_block > k_block)
         noisy_to_noisy = q_is_noisy & k_is_noisy & (q_block == k_block)
-        return clean_to_clean | noisy_to_clean | noisy_to_noisy
+        allowed = clean_to_clean | noisy_to_clean | noisy_to_noisy
+
+        if exists(mask):
+            allowed = allowed & mask[b, q_pos] & mask[b, k_pos]
+
+        return allowed
 
     return create_block_mask(mask_mod, batch, None, seq_len * 2, seq_len * 2, device = device)
 
-def block_causal_mask(block_ids: Tensor, use_flex = False) -> Tensor | BlockMask:
+def block_causal_mask(
+    block_ids: Tensor,
+    mask: Tensor | None = None,
+    use_flex = False
+) -> Tensor | BlockMask:
     # block-causal mask for block-wise sampling
 
-    seq_len = size(block_ids, 'n')
-    device = block_ids.device
+    assert block_ids.ndim in (1, 2)
+    device, seq_len = block_ids.device, block_ids.shape[-1]
+    batch = block_ids.shape[0] if block_ids.ndim == 2 else (mask.shape[0] if exists(mask) else None)
+
+    if exists(mask):
+        shape(mask, 'b n', b = batch, n = seq_len)
+        mask = mask.to(device = device, dtype = torch.bool)
 
     if not use_flex:
-        return einx.greater_equal('i, j -> i j', block_ids, block_ids)
+        pattern = 'i, j -> 1 1 i j' if block_ids.ndim == 1 else 'b i, b j -> b 1 i j'
+        attn_mask = einx.greater_equal(pattern, block_ids, block_ids)
 
-    mask_mod = lambda b, h, q, k: block_ids[q] >= block_ids[k]
-    return create_block_mask(mask_mod, None, None, seq_len, seq_len, device = device)
+        if exists(mask):
+            attn_mask = attn_mask & einx.logical_and('b i, b j -> b 1 i j', mask, mask)
+
+        return attn_mask
+
+    def mask_mod(b, h, q, k):
+        q_block = block_ids[q] if block_ids.ndim == 1 else block_ids[b, q]
+        k_block = block_ids[k] if block_ids.ndim == 1 else block_ids[b, k]
+        allowed = q_block >= k_block
+
+        if exists(mask):
+            allowed = allowed & mask[b, q] & mask[b, k]
+
+        return allowed
+
+    return create_block_mask(mask_mod, batch, None, seq_len, seq_len, device = device)
 
 # time conditioning
 
@@ -105,7 +174,7 @@ class Flung(Module):
         num_tokens: int,
         attn_layers: Encoder,
         embed_scale = 1.2,
-        block_size: int | None = 32,
+        block_size: int | None = 32, # None for single block (no block causal)
         tie_embedding = False,
         self_condition = True,
         self_condition_prob = 0.5,
@@ -214,6 +283,7 @@ class Flung(Module):
         noisy_times: Tensor,
         clean_embed: Tensor | None = None,
         self_cond: Tensor | None = None,
+        mask: Tensor | None = None,
         pos: Tensor | None = None,
         attn_mask: Tensor | BlockMask | None = None
     ) -> Tensor:
@@ -239,7 +309,7 @@ class Flung(Module):
         hidden = self.to_model_dim(hidden)
         time_cond = self.time_cond_mlp(times)
 
-        hidden = self.attn_layers(hidden, condition = time_cond, pos = pos, attn_mask = attn_mask)
+        hidden = self.attn_layers(hidden, condition = time_cond, mask = mask, pos = pos, attn_mask = attn_mask)
         hidden = self.final_norm(hidden[:, prefix_len:])
 
         if exists(self.to_logits):
@@ -256,6 +326,8 @@ class Flung(Module):
         seq_len: int,
         batch_size = 1,
         prompt: Tensor | None = None,
+        prompt_mask: Tensor | None = None,
+        prompt_lens: Tensor | None = None,
         steps = 64,
         sampler = 'sde',
         gamma = 5.0,
@@ -264,10 +336,12 @@ class Flung(Module):
         filter_kwargs = dict(thres = 0.9)
     ) -> Tensor:
         assert seq_len > 0 and steps >= 1 and sampler in ('sde', 'ode')
+        assert exists(prompt) or (not exists(prompt_mask) and not exists(prompt_lens)), 'prompt must be passed if prompt_mask or prompt_lens is given'
 
         device, dtype = self.device, self.dtype
         embed_table = self.embed_table
         is_sde = sampler == 'sde'
+        is_block_causal = exists(self.block_size)
 
         tokens = torch.empty((batch_size, 0), dtype = torch.long, device = device)
 
@@ -275,8 +349,14 @@ class Flung(Module):
             tokens = prompt.to(device)
             if tokens.ndim == 1:
                 tokens = rearrange(tokens, 'n -> 1 n')
+                if exists(prompt_mask) and prompt_mask.ndim == 1:
+                    prompt_mask = rearrange(prompt_mask, 'n -> 1 n')
+                if exists(prompt_lens) and prompt_lens.ndim == 0:
+                    prompt_lens = rearrange(prompt_lens, '-> 1')
 
         batch_size, prompt_len = shape(tokens, 'b n')
+        token_mask = resolve_mask(prompt_mask, prompt_lens, batch_size, prompt_len, device)
+
         block_size = default(self.block_size, seq_len)
         num_blocks = math.ceil(seq_len / block_size)
 
@@ -285,18 +365,22 @@ class Flung(Module):
 
         for _ in range(num_blocks):
             prefix_len = size(tokens, 'b [n]')
-            clean_embed = None
-            attn_mask = None
+            clean_embed = denoise_mask = pos = attn_mask = None
 
             if prefix_len > 0:
-                clean_embed = F.embedding(tokens, embed_table)
+                embed_tokens = tokens.masked_fill(~token_mask, 0) if exists(token_mask) else tokens
+                clean_embed = F.embedding(embed_tokens, embed_table)
 
-                # continue from prompt's last block
+                full_mask = pad_right_at_dim(token_mask, block_size, value = True) if exists(token_mask) else None
+                pos = exclusive_cumsum(full_mask.long(), dim = -1) if exists(full_mask) else None
 
-                first_block_len = prefix_len % block_size or block_size
-                seq_positions = arange(prefix_len + block_size, device = device)
-                block_ids = (seq_positions + block_size - first_block_len) // block_size
-                attn_mask = block_causal_mask(block_ids, self.use_flex)
+                if is_block_causal:
+                    seq_positions = pos if exists(pos) else arange(prefix_len + block_size, device = device)
+                    block_offset = (-token_mask.sum(dim = -1, keepdim = True)) % block_size if exists(token_mask) else (-prefix_len) % block_size
+                    block_ids = (seq_positions + block_offset) // block_size
+                    attn_mask = block_causal_mask(block_ids, mask = full_mask, use_flex = self.use_flex)
+                else:
+                    denoise_mask = full_mask
 
             curr_embed = torch.randn(batch_size, block_size, self.dim, device = device, dtype = dtype)
             self_cond = None
@@ -321,6 +405,8 @@ class Flung(Module):
                     step_time.expand(batch_size, block_size),
                     clean_embed = clean_embed,
                     self_cond = self_cond,
+                    mask = denoise_mask,
+                    pos = pos,
                     attn_mask = attn_mask
                 )
 
@@ -352,19 +438,28 @@ class Flung(Module):
 
             tokens = cat((tokens, logits.argmax(dim = -1)), dim = 1)
 
+            if exists(token_mask):
+                token_mask = pad_right_at_dim(token_mask, block_size, value = True)
+
         return tokens.narrow(1, prompt_len, seq_len)
 
     def forward(
         self,
         tokens: Tensor,
         noise: Tensor | None = None,
-        times: Tensor | None = None
+        times: Tensor | None = None,
+        mask: Tensor | None = None,
+        lens: Tensor | None = None
     ) -> Tensor:
         batch, seq_len = shape(tokens, 'b n')
+        assert seq_len > 0
         device, dtype = tokens.device, self.dtype
 
+        mask = resolve_mask(mask, lens, batch, seq_len, device)
+
         embed_table = self.embed_table
-        clean_embed = F.embedding(tokens, embed_table)
+        embed_tokens = tokens.masked_fill(~mask, 0) if exists(mask) else tokens
+        clean_embed = F.embedding(embed_tokens, embed_table)
 
         if not exists(noise):
             noise = torch.randn_like(clean_embed)
@@ -372,19 +467,18 @@ class Flung(Module):
         # semi-AR - [clean, noisy] copies share block ids
 
         block_size = self.block_size
-        block_ids = None
-        clean_prefix = None
-        pos = None
-        attn_mask = None
+        block_ids = clean_prefix = pos = attn_mask = None
+        denoise_mask = mask
 
         if exists(block_size):
-            first_block_len = torch.randint(1, block_size + 1, (batch,), device = device)
-            seq_positions = arange(seq_len, device = device)
-            block_ids = einx.add('n, b -> b n', seq_positions, block_size - first_block_len) // block_size
+            seq_positions = exclusive_cumsum(mask.long(), dim = -1) if exists(mask) else arange(seq_len, device = device)
+            block_offset = torch.randint(0, block_size, (batch, 1), device = device)
+            block_ids = (seq_positions + block_offset) // block_size
 
             clean_prefix = clean_embed
-            pos = repeat(seq_positions, 'n -> (two n)', two = 2)
-            attn_mask = semi_ar_mask(block_ids, self.use_flex)
+            pos = repeat(seq_positions, '... n -> ... (two n)', two = 2)
+            attn_mask = semi_ar_mask(block_ids, mask = mask, use_flex = self.use_flex)
+            denoise_mask = None
 
         # per-block times for semi-AR, else one per sequence
 
@@ -418,6 +512,7 @@ class Flung(Module):
                     noisy_embed,
                     times,
                     clean_embed = clean_prefix,
+                    mask = denoise_mask,
                     pos = pos,
                     attn_mask = attn_mask
                 )
@@ -429,10 +524,13 @@ class Flung(Module):
             times,
             clean_embed = clean_prefix,
             self_cond = self_cond,
+            mask = denoise_mask,
             pos = pos,
             attn_mask = attn_mask
         )
-        return cross_entropy(logits, tokens, class_dim = -1)
+
+        losses = cross_entropy(logits, embed_tokens, class_dim = -1, reduction = 'none')
+        return masked_mean(losses, mask)
 
 # quick test
 

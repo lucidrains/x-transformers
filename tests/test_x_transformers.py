@@ -4241,9 +4241,10 @@ def test_split_and_custom_sequence_conditioner():
     with pytest.raises(AssertionError):
         Encoder(dim = 32, depth = 2, heads = 4, seq_cond = DSConvConditioner(32))
 
-@param('block_size', (None, 8))
+@param('block_size', (None, 1, 8))
 @param('tie_embedding', (False, True))
 def test_flung(block_size, tie_embedding):
+    from torch_einops_utils import exclusive_cumsum, lens_to_mask, pad_right_at_dim
     from x_transformers.flung import Flung, semi_ar_mask, block_causal_mask
     from x_transformers.autoregressive_wrapper import top_k
 
@@ -4272,10 +4273,25 @@ def test_flung(block_size, tie_embedding):
     assert torch.isfinite(loss)
     assert torch.allclose(flung.embed_table.norm(dim = -1), torch.full((256,), flung.embed_scale), atol = 1e-5)
 
+    lens = torch.tensor([11, 20])
+    mask = lens_to_mask(lens, 24)
+    padded_tokens = tokens.masked_fill(~mask, -100)
+
+    for kwargs in (dict(lens = lens), dict(mask = mask)):
+        varlen_loss = flung(padded_tokens, **kwargs)
+        varlen_loss.backward()
+        assert torch.isfinite(varlen_loss)
+
     prompt = torch.randint(0, 256, (2, 13))
+    prompt_lens = torch.tensor([5, 13])
+    prompt_mask = lens_to_mask(prompt_lens, 13)
+
     out_sde = flung.sample(seq_len = 20, prompt = prompt, steps = 4, sampler = 'sde')
     out_ode = flung.sample(seq_len = 20, prompt = prompt, steps = 4, sampler = 'ode', filter_logits_fn = top_k, filter_kwargs = dict(k = 16))
+    out_varlen_lens = flung.sample(seq_len = 12, prompt = prompt, prompt_lens = prompt_lens, steps = 4, sampler = 'ode')
+    out_varlen_mask = flung.sample(seq_len = 12, prompt = prompt, prompt_mask = prompt_mask, steps = 4, sampler = 'ode')
     assert out_sde.shape == out_ode.shape == (2, 20)
+    assert out_varlen_lens.shape == out_varlen_mask.shape == (2, 12)
 
     if exists(block_size):
         flung.eval()
@@ -4284,17 +4300,18 @@ def test_flung(block_size, tie_embedding):
         times = torch.full((2, 24), 0.5)
         pos = torch.cat((torch.arange(24), torch.arange(24)))
 
-        train_block_ids = (torch.arange(24) + block_size - torch.tensor([[3], [7]])) // block_size
-        sample_block_ids = (torch.arange(24 + block_size) + block_size - 5) // block_size
+        train_block_ids = (torch.arange(24) + torch.tensor([[3], [7]]) % block_size) // block_size
+        sample_mask = pad_right_at_dim(mask, block_size, value = True)
+        sample_pos = exclusive_cumsum(sample_mask.long(), dim = -1)
+        sample_block_ids = (sample_pos + (-lens[:, None]) % block_size) // block_size
         block_noise = torch.randn(2, block_size, 64)
         block_times = torch.full((2, block_size), 0.5)
 
         with torch.no_grad():
-            dense_train = flung.denoise(noisy_embed, times, clean_embed, pos = pos, attn_mask = semi_ar_mask(train_block_ids, use_flex = False))
-            flex_train = flung.denoise(noisy_embed, times, clean_embed, pos = pos, attn_mask = semi_ar_mask(train_block_ids, use_flex = True))
-            dense_sample = flung.denoise(block_noise, block_times, clean_embed, attn_mask = block_causal_mask(sample_block_ids, use_flex = False))
-            flex_sample = flung.denoise(block_noise, block_times, clean_embed, attn_mask = block_causal_mask(sample_block_ids, use_flex = True))
+            dense_train = flung.denoise(noisy_embed, times, clean_embed, pos = pos, attn_mask = semi_ar_mask(train_block_ids, mask = mask, use_flex = False))
+            flex_train = flung.denoise(noisy_embed, times, clean_embed, pos = pos, attn_mask = semi_ar_mask(train_block_ids, mask = mask, use_flex = True))
+            dense_sample = flung.denoise(block_noise, block_times, clean_embed, pos = sample_pos, attn_mask = block_causal_mask(sample_block_ids, mask = sample_mask, use_flex = False))
+            flex_sample = flung.denoise(block_noise, block_times, clean_embed, pos = sample_pos, attn_mask = block_causal_mask(sample_block_ids, mask = sample_mask, use_flex = True))
 
         assert (dense_train - flex_train).abs().max().item() < 1e-4
         assert (dense_sample - flex_sample).abs().max().item() < 1e-4
-
