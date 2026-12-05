@@ -4241,3 +4241,60 @@ def test_split_and_custom_sequence_conditioner():
     with pytest.raises(AssertionError):
         Encoder(dim = 32, depth = 2, heads = 4, seq_cond = DSConvConditioner(32))
 
+@param('block_size', (None, 8))
+@param('tie_embedding', (False, True))
+def test_flung(block_size, tie_embedding):
+    from x_transformers.flung import Flung, semi_ar_mask, block_causal_mask
+    from x_transformers.autoregressive_wrapper import top_k
+
+    flung = Flung(
+        num_tokens = 256,
+        block_size = block_size,
+        tie_embedding = tie_embedding,
+        attn_layers = Encoder(
+            dim = 64,
+            depth = 2,
+            heads = 4,
+            attn_dim_head = 64,
+            attn_kv_heads = 2,
+            rotary_pos_emb = True,
+            use_adaptive_rmsnorm = True,
+            use_adaptive_layerscale = True,
+            dim_condition = 256,
+            attn_flash = True
+        )
+    )
+
+    tokens = torch.randint(0, 256, (2, 24))
+    loss = flung(tokens)
+    loss.backward()
+
+    assert torch.isfinite(loss)
+    assert torch.allclose(flung.embed_table.norm(dim = -1), torch.full((256,), flung.embed_scale), atol = 1e-5)
+
+    prompt = torch.randint(0, 256, (2, 13))
+    out_sde = flung.sample(seq_len = 20, prompt = prompt, steps = 4, sampler = 'sde')
+    out_ode = flung.sample(seq_len = 20, prompt = prompt, steps = 4, sampler = 'ode', filter_logits_fn = top_k, filter_kwargs = dict(k = 16))
+    assert out_sde.shape == out_ode.shape == (2, 20)
+
+    if exists(block_size):
+        flung.eval()
+        clean_embed = torch.nn.functional.embedding(tokens, flung.embed_table)
+        noisy_embed = clean_embed.lerp(torch.randn_like(clean_embed), 0.5)
+        times = torch.full((2, 24), 0.5)
+        pos = torch.cat((torch.arange(24), torch.arange(24)))
+
+        train_block_ids = (torch.arange(24) + block_size - torch.tensor([[3], [7]])) // block_size
+        sample_block_ids = (torch.arange(24 + block_size) + block_size - 5) // block_size
+        block_noise = torch.randn(2, block_size, 64)
+        block_times = torch.full((2, block_size), 0.5)
+
+        with torch.no_grad():
+            dense_train = flung.denoise(noisy_embed, times, clean_embed, pos = pos, attn_mask = semi_ar_mask(train_block_ids, use_flex = False))
+            flex_train = flung.denoise(noisy_embed, times, clean_embed, pos = pos, attn_mask = semi_ar_mask(train_block_ids, use_flex = True))
+            dense_sample = flung.denoise(block_noise, block_times, clean_embed, attn_mask = block_causal_mask(sample_block_ids, use_flex = False))
+            flex_sample = flung.denoise(block_noise, block_times, clean_embed, attn_mask = block_causal_mask(sample_block_ids, use_flex = True))
+
+        assert (dense_train - flex_train).abs().max().item() < 1e-4
+        assert (dense_sample - flex_sample).abs().max().item() < 1e-4
+

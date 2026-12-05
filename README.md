@@ -2956,4 +2956,16 @@ ids_out, num_out, is_number_mask = model.generate(start_ids, start_nums, 17)
 }
 ```
 
+```bibtex
+@misc{abdessaied2026flung,
+    title         = {Towards Training Your Language Flow Model from Scratch},
+    author        = {Adnen q and Ravichandra Addanki and Axel Sauer and Dustin Podell and Robin Rombach},
+    year          = {2026},
+    eprint        = {2612.06003},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.CL},
+    url           = {https://arxiv.org/abs/2612.06003}
+}
+```
+
 *solve intelligence... then use that to solve everything else.* - Demis Hassabis

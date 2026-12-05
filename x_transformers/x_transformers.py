@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from torch import nn, einsum, tensor, Tensor, cat, stack, arange, is_tensor
 from torch.utils._pytree import tree_flatten, tree_unflatten, tree_map
 from torch.nn import Module, ModuleList, ModuleDict
+from torch.nn.attention.flex_attention import BlockMask
 
 from loguru import logger
 
@@ -2857,7 +2858,10 @@ class Attention(Module):
             input_mask = rearrange(input_mask, 'b j -> b 1 1 j')
             masks.append(~input_mask)
 
-        if exists(attn_mask):
+        if isinstance(attn_mask, BlockMask):
+            assert len(masks) == 0 and not exists(self.max_attend_past), 'BlockMask cannot be combined with dense masks'
+            final_attn_mask = attn_mask
+        elif exists(attn_mask):
             assert 2 <= attn_mask.ndim <= 4, 'attention mask must have greater than 2 dimensions but less than or equal to 4'
             if attn_mask.ndim == 2:
                 attn_mask = rearrange(attn_mask, 'i j -> 1 1 i j')

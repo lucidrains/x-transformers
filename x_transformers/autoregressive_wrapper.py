@@ -98,7 +98,7 @@ def top_p(logits, thres = 0.9):
     sorted_indices_to_remove = F.pad(sorted_indices_to_remove, (1, -1), value = False)
 
     sorted_logits[sorted_indices_to_remove] = float('-inf')
-    return sorted_logits.scatter(1, sorted_indices, sorted_logits)
+    return sorted_logits.scatter(-1, sorted_indices, sorted_logits)
 
 # topk
 
@@ -110,7 +110,7 @@ def top_k(logits, frac_num_tokens = 0.1, k = None):
 
     val, ind = torch.topk(logits, k)
     probs = torch.full_like(logits, float('-inf'))
-    probs.scatter_(1, ind, val)
+    probs.scatter_(-1, ind, val)
     return probs
 
 # top_a
