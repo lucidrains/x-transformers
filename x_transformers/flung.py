@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 from random import random
+from typing import NamedTuple
 
 import torch
 from torch import nn, cat, arange, Tensor
@@ -38,6 +39,17 @@ def default(val, fallback):
 
 def divisible_by(num, den):
     return (num % den) == 0
+
+def is_batch_tensor(t, batch):
+    return torch.is_tensor(t) and t.ndim > 0 and t.shape[0] == batch
+
+def get_seq_positions(seq_len: int, device: torch.device, mask: Tensor | None = None) -> Tensor:
+    return exclusive_cumsum(mask.long(), dim = -1) if exists(mask) else arange(seq_len, device = device)
+
+class FlowSchedule(NamedTuple):
+    times: Tensor
+    block_ids: Tensor | None
+    use_self_cond: bool
 
 def l2norm(tensor):
     dtype = tensor.dtype
@@ -443,14 +455,62 @@ class Flung(Module):
 
         return tokens.narrow(1, prompt_len, seq_len)
 
+    def sample_schedule(
+        self,
+        tokens: Tensor,
+        *,
+        times: Tensor | None = None,
+        mask: Tensor | None = None,
+        lens: Tensor | None = None,
+        block_ids: Tensor | None = None,
+        use_self_cond: bool | None = None
+    ) -> FlowSchedule:
+        batch, seq_len = shape(tokens, 'b n')
+        assert seq_len > 0
+        device = tokens.device
+
+        if exists(self.block_size) and not exists(block_ids):
+            mask = resolve_mask(mask, lens, batch, seq_len, device)
+            seq_positions = get_seq_positions(seq_len, device, mask)
+            block_offset = torch.randint(0, self.block_size, (batch, 1), device = device)
+            block_ids = (seq_positions + block_offset) // self.block_size
+
+        if exists(block_ids):
+            shape(block_ids, 'b n', b = batch, n = seq_len)
+            block_ids = block_ids.to(device)
+
+        if not exists(times):
+            if exists(block_ids):
+                assert exists(self.block_size)
+                num_blocks = 1 + math.ceil((seq_len - 1) / self.block_size)
+                block_times = self.sample_times(batch, num_blocks)
+                times = einx.get_at('b [m], b n -> b n', block_times, block_ids)
+            else:
+                times = self.sample_times(batch)
+
+        if times.ndim == 1:
+            times = repeat(times, 'b -> b n', n = seq_len)
+
+        shape(times, 'b n', b = batch, n = seq_len)
+        times = times.to(device)
+
+        if not exists(use_self_cond):
+            use_self_cond = self.self_condition and self.training and random() < self.self_condition_prob
+
+        return FlowSchedule(times, block_ids, use_self_cond)
+
     def forward(
         self,
         tokens: Tensor,
         noise: Tensor | None = None,
         times: Tensor | None = None,
         mask: Tensor | None = None,
-        lens: Tensor | None = None
+        lens: Tensor | None = None,
+        block_ids: Tensor | None = None,
+        use_self_cond: bool | None = None,
+        loss_reduction = 'mean'
     ) -> Tensor:
+        assert loss_reduction in ('mean', 'none')
         batch, seq_len = shape(tokens, 'b n')
         assert seq_len > 0
         device, dtype = tokens.device, self.dtype
@@ -463,37 +523,25 @@ class Flung(Module):
 
         if not exists(noise):
             noise = torch.randn_like(clean_embed)
+        else:
+            shape(noise, 'b n d', b = batch, n = seq_len, d = self.dim)
+            noise = noise.to(device = device, dtype = dtype)
+
+        times, block_ids, use_self_cond = self.sample_schedule(
+            tokens, times = times, mask = mask, block_ids = block_ids, use_self_cond = use_self_cond
+        )
 
         # semi-AR - [clean, noisy] copies share block ids
 
-        block_size = self.block_size
-        block_ids = clean_prefix = pos = attn_mask = None
+        clean_prefix = pos = attn_mask = None
         denoise_mask = mask
 
-        if exists(block_size):
-            seq_positions = exclusive_cumsum(mask.long(), dim = -1) if exists(mask) else arange(seq_len, device = device)
-            block_offset = torch.randint(0, block_size, (batch, 1), device = device)
-            block_ids = (seq_positions + block_offset) // block_size
-
+        if exists(block_ids):
+            seq_positions = get_seq_positions(seq_len, device, mask)
             clean_prefix = clean_embed
             pos = repeat(seq_positions, '... n -> ... (two n)', two = 2)
             attn_mask = semi_ar_mask(block_ids, mask = mask, use_flex = self.use_flex)
             denoise_mask = None
-
-        # per-block times for semi-AR, else one per sequence
-
-        if not exists(times) and exists(block_ids):
-            num_blocks = 1 + math.ceil((seq_len - 1) / block_size)
-            block_times = self.sample_times(batch, num_blocks)
-            times = einx.get_at('b [m], b n -> b n', block_times, block_ids)
-
-        if not exists(times):
-            times = self.sample_times(batch)
-
-        if times.ndim == 1:
-            times = repeat(times, 'b -> b n', n = seq_len)
-
-        shape(times, 'b n', b = batch, n = seq_len)
 
         # linear flow path x_t = t * x_1 + (1 - t) * x_0 (Eq. 2)
 
@@ -506,7 +554,7 @@ class Flung(Module):
 
         self_cond = None
 
-        if self.self_condition and self.training and random() < self.self_condition_prob:
+        if self.self_condition and use_self_cond:
             with torch.no_grad():
                 prev_logits = self.denoise(
                     noisy_embed,
@@ -530,7 +578,88 @@ class Flung(Module):
         )
 
         losses = cross_entropy(logits, embed_tokens, class_dim = -1, reduction = 'none')
+
+        if loss_reduction == 'none':
+            return masked_mean(losses, mask, dim = -1)
+
         return masked_mean(losses, mask)
+
+# explorative modeling (forward xm)
+# Alexi Gladstone et al. - https://arxiv.org/abs/2607.27372
+# K-antithetic Gaussian noise - Jia et al. - https://arxiv.org/abs/2506.06185
+
+class XMWrapper(Module):
+    def __init__(
+        self,
+        model: Flung,
+        candidates = 2,
+        max_batch_size: int | None = None,
+        antithetic_noise = True
+    ):
+        super().__init__()
+        assert candidates >= 1
+        self.model = model
+        self.candidates = candidates
+        self.max_batch_size = max_batch_size
+        self.antithetic_noise = antithetic_noise
+
+    def sample(self, *args, **kwargs) -> Tensor:
+        return self.model.sample(*args, **kwargs)
+
+    def forward(
+        self,
+        tokens: Tensor,
+        *,
+        candidates: int | None = None,
+        max_batch_size: int | None = None,
+        antithetic_noise: bool | None = None,
+        **kwargs
+    ) -> Tensor:
+        candidates = default(candidates, self.candidates)
+        max_batch_size = default(max_batch_size, self.max_batch_size)
+        antithetic_noise = default(antithetic_noise, self.antithetic_noise)
+        assert candidates >= 1
+
+        if candidates == 1:
+            return self.model(tokens, **kwargs)
+
+        batch, seq_len = shape(tokens, 'b n')
+        device, dtype = tokens.device, self.model.dtype
+
+        # draw shared schedule once across all candidates
+
+        noise = kwargs.pop('noise', None)
+        kwargs = {**kwargs, **self.model.sample_schedule(tokens, **kwargs)._asdict()}
+
+        # candidate noises (K-antithetic equicorrelated Gaussian when enabled)
+
+        if not exists(noise):
+            noise = torch.randn((batch, candidates, seq_len, self.model.dim), device = device)
+            if antithetic_noise:
+                noise = (noise - noise.mean(dim = 1, keepdim = True)) * math.sqrt(candidates / (candidates - 1))
+            noise = noise.to(dtype)
+
+        shape(noise, 'b k n d', b = batch, k = candidates, n = seq_len, d = self.model.dim)
+
+        # expand batch inputs K times and evaluate in chunks
+
+        total = batch * candidates
+        chunk_size = default(max_batch_size, total)
+        assert chunk_size >= 1
+
+        tokens_k = repeat(tokens, 'b n -> (b k) n', k = candidates)
+        kwargs_k = {k: repeat(v, 'b ... -> (b k) ...', k = candidates) if is_batch_tensor(v, batch) else v for k, v in kwargs.items()}
+        kwargs_k['noise'] = rearrange(noise, 'b k n d -> (b k) n d')
+
+        losses = []
+
+        for start in range(0, total, chunk_size):
+            chunk = slice(start, start + chunk_size)
+            chunk_kwargs = {k: v[chunk] if is_batch_tensor(v, total) else v for k, v in kwargs_k.items()}
+            losses.append(self.model(tokens_k[chunk], loss_reduction = 'none', **chunk_kwargs))
+
+        candidate_losses = rearrange(cat(losses), '(b k) -> b k', b = batch, k = candidates)
+        return candidate_losses.amin(dim = -1).mean()
 
 # quick test
 
@@ -547,10 +676,12 @@ if __name__ == '__main__':
         )
     )
 
+    xm_flung = XMWrapper(flung, candidates = 2)
+
     tokens = torch.randint(0, 256, (2, 48))
-    loss = flung(tokens)
+    loss = xm_flung(tokens)
     loss.backward()
 
     prompt = torch.randint(0, 256, (2, 13))
-    sampled = flung.sample(seq_len = 32, prompt = prompt, steps = 8)
+    sampled = xm_flung.sample(seq_len = 32, prompt = prompt, steps = 8)
     shape(sampled, 'b n', b = 2, n = 32)

@@ -26,6 +26,7 @@ from accelerate import Accelerator
 from ema_pytorch import EMA
 
 from x_transformers import Encoder, Flung
+from x_transformers.flung import XMWrapper
 
 # helpers
 
@@ -72,6 +73,7 @@ def train(
     depth = 6,
     heads = 8,
     sample_steps = 64,
+    xm_candidates = 1,
     cpu = False,
     data_path = './data/enwik8.gz'
 ):
@@ -108,6 +110,9 @@ def train(
         )
     )
 
+    if xm_candidates > 1:
+        model = XMWrapper(model, candidates = xm_candidates)
+
     optim = AdamW(model.parameters(), lr = learning_rate, betas = (0.9, 0.95), weight_decay = 0.1)
 
     model, optim, train_loader, val_loader = accelerator.prepare(
@@ -141,8 +146,9 @@ def train(
 
         if divisible_by(step, validate_every):
             model.eval()
+            val_kwargs = dict(candidates = 1) if xm_candidates > 1 else dict()
             with torch.no_grad():
-                val_loss = sum(model(next(val_loader)).item() for _ in range(8)) / 8
+                val_loss = sum(model(next(val_loader), **val_kwargs).item() for _ in range(8)) / 8
             accelerator.print(f'\n[step {step}] val_loss: {val_loss:.4f}')
 
         if (divisible_by(step, generate_every) or step == num_batches) and accelerator.is_main_process:

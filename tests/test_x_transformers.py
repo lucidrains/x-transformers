@@ -3412,8 +3412,10 @@ def test_prefix_kv_with_data_dependent_alibi_and_max_attend_past():
         assert torch.allclose(inter.pre_softmax_attn[..., :5], inter.qk_similarities[..., :5])
 
 @param('repulsive_loss_weight', (0., 0.1))
+@param('antithetic_noise', (False, True))
 def test_xm_latent_decoder(
-    repulsive_loss_weight
+    repulsive_loss_weight,
+    antithetic_noise
 ):
     from x_transformers.xm_latent_decoder import XMLatentDecoder
 
@@ -3432,7 +3434,8 @@ def test_xm_latent_decoder(
         num_latents = 4,
         candidates = 2,
         always_latent_proj = True,
-        repulsive_loss_weight = repulsive_loss_weight
+        repulsive_loss_weight = repulsive_loss_weight,
+        antithetic_noise = antithetic_noise
     )
 
     assert isinstance(decoder.latent_proj, torch.nn.Linear)
@@ -3554,6 +3557,7 @@ def test_xm_factorized_latent_decoder():
     assert cand_latents_0.shape == (2, 3, 2, 64)
     assert torch.allclose(cand_latents_0[:, 0, 1], cand_latents_0[:, 1, 1])
     assert not torch.allclose(cand_latents_0[:, 0, 0], cand_latents_0[:, 1, 0])
+    assert torch.allclose(cand_latents_0[:, :, 0].mean(dim = 1), torch.zeros(2, 64), atol = 1e-5)
 
     _, cand_latents_1 = decoder(x, active_latent_index = 1, return_loss = False)
     assert cand_latents_1.shape == (2, 3, 2, 64)
@@ -4243,9 +4247,10 @@ def test_split_and_custom_sequence_conditioner():
 
 @param('block_size', (None, 1, 8))
 @param('tie_embedding', (False, True))
-def test_flung(block_size, tie_embedding):
+@param('xm_candidates', (1, 2))
+def test_flung(block_size, tie_embedding, xm_candidates):
     from torch_einops_utils import exclusive_cumsum, lens_to_mask, pad_right_at_dim
-    from x_transformers.flung import Flung, semi_ar_mask, block_causal_mask
+    from x_transformers.flung import Flung, XMWrapper, semi_ar_mask, block_causal_mask
     from x_transformers.autoregressive_wrapper import top_k
 
     flung = Flung(
@@ -4266,8 +4271,10 @@ def test_flung(block_size, tie_embedding):
         )
     )
 
+    model = XMWrapper(flung, candidates = xm_candidates)
+
     tokens = torch.randint(0, 256, (2, 24))
-    loss = flung(tokens)
+    loss = model(tokens)
     loss.backward()
 
     assert torch.isfinite(loss)
@@ -4278,7 +4285,7 @@ def test_flung(block_size, tie_embedding):
     padded_tokens = tokens.masked_fill(~mask, -100)
 
     for kwargs in (dict(lens = lens), dict(mask = mask)):
-        varlen_loss = flung(padded_tokens, **kwargs)
+        varlen_loss = model(padded_tokens, **kwargs)
         varlen_loss.backward()
         assert torch.isfinite(varlen_loss)
 
@@ -4286,10 +4293,10 @@ def test_flung(block_size, tie_embedding):
     prompt_lens = torch.tensor([5, 13])
     prompt_mask = lens_to_mask(prompt_lens, 13)
 
-    out_sde = flung.sample(seq_len = 20, prompt = prompt, steps = 4, sampler = 'sde')
-    out_ode = flung.sample(seq_len = 20, prompt = prompt, steps = 4, sampler = 'ode', filter_logits_fn = top_k, filter_kwargs = dict(k = 16))
-    out_varlen_lens = flung.sample(seq_len = 12, prompt = prompt, prompt_lens = prompt_lens, steps = 4, sampler = 'ode')
-    out_varlen_mask = flung.sample(seq_len = 12, prompt = prompt, prompt_mask = prompt_mask, steps = 4, sampler = 'ode')
+    out_sde = model.sample(seq_len = 20, prompt = prompt, steps = 4, sampler = 'sde')
+    out_ode = model.sample(seq_len = 20, prompt = prompt, steps = 4, sampler = 'ode', filter_logits_fn = top_k, filter_kwargs = dict(k = 16))
+    out_varlen_lens = model.sample(seq_len = 12, prompt = prompt, prompt_lens = prompt_lens, steps = 4, sampler = 'ode')
+    out_varlen_mask = model.sample(seq_len = 12, prompt = prompt, prompt_mask = prompt_mask, steps = 4, sampler = 'ode')
     assert out_sde.shape == out_ode.shape == (2, 20)
     assert out_varlen_lens.shape == out_varlen_mask.shape == (2, 12)
 
