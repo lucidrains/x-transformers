@@ -14,7 +14,6 @@ from __future__ import annotations
 import fire
 import gzip
 import random
-from itertools import chain
 from collections import namedtuple, defaultdict
 
 import numpy as np
@@ -28,6 +27,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from ema_pytorch import EMA
 from accelerate import Accelerator
+from torch_einops_utils import trainable_parameters
 
 from x_transformers import TransformerWrapper, Decoder, RMSNorm, FeedForward
 from x_transformers.autoregressive_wrapper import AutoregressiveWrapper
@@ -88,16 +88,19 @@ class SelfDistilledTraining(nn.Module):
         assert not use_asymmetric_dropout or student_dropout_rate > teacher_dropout_rate, 'student must have greater dropout rate than teacher to ensure teacher has a better view'
 
         self.student = AutoregressiveWrapper(net)
-        self.teacher = EMA(net, beta = ema_beta)
+        self.teacher = EMA(net, beta = ema_beta, update_every = 1, include_online_model = False)
+
+        if use_asymmetric_dropout:
+            set_dropout_(self.student, student_dropout_rate)
+            set_dropout_(self.teacher.ema_model, teacher_dropout_rate)
+
+        self.teacher_has_dropout = use_asymmetric_dropout and teacher_dropout_rate > 0.
 
         self.mask_ratio = mask_ratio
         self.kl_loss_weight = kl_loss_weight
         self.has_ssl_loss = kl_loss_weight > 0
 
         self.use_self_attn_kv_mask = use_self_attn_kv_mask
-        self.use_asymmetric_dropout = use_asymmetric_dropout
-        self.student_dropout_rate = student_dropout_rate
-        self.teacher_dropout_rate = teacher_dropout_rate
         self.teacher_extra_repeats = teacher_extra_repeats
 
         self.depth = net.attn_layers.depth
@@ -105,9 +108,6 @@ class SelfDistilledTraining(nn.Module):
         self.student_recurrent_block_repeat_max = student_recurrent_block_repeat_max
 
         self.register_buffer('zero', tensor(0.))
-
-    def parameters(self):
-        return self.student.parameters()
 
     def update_teacher(self):
         self.teacher.update()
@@ -117,6 +117,10 @@ class SelfDistilledTraining(nn.Module):
         x,
         **kwargs
     ):
+        if not self.training:
+            student_loss = self.student(x, **kwargs)
+            return student_loss, LossBreakdown(student_loss, self.zero, None)
+
         batch, seq_len, device = *x.shape, x.device
 
         # set block repeats
@@ -137,9 +141,6 @@ class SelfDistilledTraining(nn.Module):
 
         # student pass with masked inputs
 
-        if self.use_asymmetric_dropout:
-            set_dropout_(self.student, self.student_dropout_rate)
-
         student_loss, (student_logits, _) = self.student(
             x,
             return_outputs = True,
@@ -153,8 +154,7 @@ class SelfDistilledTraining(nn.Module):
 
         # teacher pass
 
-        if self.use_asymmetric_dropout:
-            set_dropout_(self.teacher, self.teacher_dropout_rate)
+        self.teacher.ema_model.train(self.teacher_has_dropout)
 
         with torch.no_grad():
             teacher_inp = x[:, :-1]
@@ -226,8 +226,8 @@ class SelfMaskedRepTraining(Module):
         mask_ratio = 0.15,
         ema_beta = 0.999,
         rep_loss_weight = 0.1,
-        student_layer = 2,
-        teacher_layer = 4,
+        student_layer = 1,
+        teacher_layer = 3,
         predict_next_teacher = False,
         predict_head_expansion = 4,
         loss_fn = default_rep_loss_fn,
@@ -244,17 +244,22 @@ class SelfMaskedRepTraining(Module):
         assert not use_asymmetric_dropout or student_dropout_rate > teacher_dropout_rate, 'student must have greater dropout rate than teacher to ensure teacher has a better view'
 
         self.student = AutoregressiveWrapper(net)
-        self.teacher = EMA(net, beta = ema_beta)
+        self.teacher = EMA(net, beta = ema_beta, update_every = 1, include_online_model = False)
+
+        if use_asymmetric_dropout:
+            set_dropout_(self.student, student_dropout_rate)
+            set_dropout_(self.teacher.ema_model, teacher_dropout_rate)
+
+        self.teacher_has_dropout = use_asymmetric_dropout and teacher_dropout_rate > 0.
 
         self.mask_ratio = mask_ratio
         self.rep_loss_weight = rep_loss_weight
         self.has_ssl_loss = rep_loss_weight > 0
 
         self.use_self_attn_kv_mask = use_self_attn_kv_mask
-        self.use_asymmetric_dropout = use_asymmetric_dropout
-        self.student_dropout_rate = student_dropout_rate
-        self.teacher_dropout_rate = teacher_dropout_rate
         self.teacher_extra_repeats = teacher_extra_repeats
+
+        assert 0 <= student_layer < teacher_layer < net.attn_layers.depth
 
         self.student_layer = student_layer
         self.teacher_layer = teacher_layer
@@ -279,17 +284,6 @@ class SelfMaskedRepTraining(Module):
 
         self.register_buffer('zero', tensor(0.))
 
-    def parameters(self):
-        heads = [self.student_predict_head.parameters()]
-
-        if self.predict_next_teacher:
-            heads.append(self.student_predict_next_head.parameters())
-
-        return chain(
-            self.student.parameters(),
-            *heads
-        )
-
     def update_teacher(self):
         self.teacher.update()
 
@@ -298,6 +292,10 @@ class SelfMaskedRepTraining(Module):
         x,
         **kwargs
     ):
+        if not self.training:
+            student_loss = self.student(x, **kwargs)
+            return student_loss, LossBreakdown(student_loss, self.zero, None)
+
         batch, seq_len, device = *x.shape, x.device
 
         # set block repeats
@@ -319,9 +317,6 @@ class SelfMaskedRepTraining(Module):
 
         # student pass with masked inputs
 
-        if self.use_asymmetric_dropout:
-            set_dropout_(self.student, self.student_dropout_rate)
-
         student_loss, (student_logits, student_cache) = self.student(
             x,
             return_outputs = True,
@@ -341,8 +336,7 @@ class SelfMaskedRepTraining(Module):
 
         # teacher pass with unmasked (cleaner) inputs
 
-        if self.use_asymmetric_dropout:
-            set_dropout_(self.teacher, self.teacher_dropout_rate)
+        self.teacher.ema_model.train(self.teacher_has_dropout)
 
         with torch.no_grad():
             teacher_inp = x if self.predict_next_teacher else x[:, :-1]
@@ -433,8 +427,8 @@ def train(
     mask_ratio = 0.15,
     ema_beta = 0.999,
     rep_loss_weight = 0.1,
-    student_layer = 3,
-    teacher_layer = 5,
+    student_layer = 1,
+    teacher_layer = 3,
     predict_next_teacher = False,
     predict_head_expansion = 4,
     use_ssl = True,
@@ -524,7 +518,7 @@ def train(
 
     # optimizer
 
-    optim = torch.optim.Adam(ssl_wrapper.parameters(), lr = learning_rate)
+    optim = torch.optim.Adam(trainable_parameters(ssl_wrapper), lr = learning_rate)
 
     train_loader, val_loader, optim = accelerator.prepare(train_loader, val_loader, optim)
 
@@ -563,7 +557,7 @@ def train(
         breakdown_str = ' | '.join(f"{k}: {v:.3f}" for k, v in total_breakdown.items())
         accelerator.print(f'{i}: loss: {total_loss:.3f} | {breakdown_str}')
 
-        accelerator.clip_grad_norm_(ssl_wrapper.parameters(), 0.5)
+        accelerator.clip_grad_norm_(trainable_parameters(ssl_wrapper), 0.5)
         optim.step()
         optim.zero_grad()
 
