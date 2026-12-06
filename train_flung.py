@@ -73,6 +73,7 @@ def train(
     depth = 6,
     heads = 8,
     sample_steps = 64,
+    norm_pred_embed = False,
     xm_candidates = 1,
     cpu = False,
     data_path = './data/enwik8.gz'
@@ -97,6 +98,7 @@ def train(
     model = Flung(
         num_tokens = 256,
         block_size = block_size,
+        norm_pred_embed = norm_pred_embed,
         attn_layers = Encoder(
             dim = dim,
             depth = depth,

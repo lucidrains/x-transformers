@@ -4247,8 +4247,9 @@ def test_split_and_custom_sequence_conditioner():
 
 @param('block_size', (None, 1, 8))
 @param('tie_embedding', (False, True))
+@param('norm_pred_embed', (False, True))
 @param('xm_candidates', (1, 2))
-def test_flung(block_size, tie_embedding, xm_candidates):
+def test_flung(block_size, tie_embedding, norm_pred_embed, xm_candidates):
     from torch_einops_utils import exclusive_cumsum, lens_to_mask, pad_right_at_dim
     from x_transformers.flung import Flung, XMWrapper, semi_ar_mask, block_causal_mask
     from x_transformers.autoregressive_wrapper import top_k
@@ -4257,6 +4258,7 @@ def test_flung(block_size, tie_embedding, xm_candidates):
         num_tokens = 256,
         block_size = block_size,
         tie_embedding = tie_embedding,
+        norm_pred_embed = norm_pred_embed,
         attn_layers = Encoder(
             dim = 64,
             depth = 2,
@@ -4280,6 +4282,14 @@ def test_flung(block_size, tie_embedding, xm_candidates):
     assert torch.isfinite(loss)
     assert torch.allclose(flung.embed_table.norm(dim = -1), torch.full((256,), flung.embed_scale), atol = 1e-5)
 
+    logits = torch.randn(2, 8, 256)
+    pred_norms = flung.expected_embed(logits).norm(dim = -1)
+    target_norms = torch.full_like(pred_norms, flung.embed_scale)
+
+    assert torch.allclose(pred_norms, target_norms, atol = 1e-5) if norm_pred_embed else (pred_norms < flung.embed_scale).all()
+    assert torch.allclose(flung.expected_embed(logits, norm_pred_embed = True).norm(dim = -1), target_norms, atol = 1e-5)
+    assert (flung.expected_embed(logits, norm_pred_embed = False).norm(dim = -1) < flung.embed_scale).all()
+
     lens = torch.tensor([11, 20])
     mask = lens_to_mask(lens, 24)
     padded_tokens = tokens.masked_fill(~mask, -100)
@@ -4294,7 +4304,7 @@ def test_flung(block_size, tie_embedding, xm_candidates):
     prompt_mask = lens_to_mask(prompt_lens, 13)
 
     out_sde = model.sample(seq_len = 20, prompt = prompt, steps = 4, sampler = 'sde')
-    out_ode = model.sample(seq_len = 20, prompt = prompt, steps = 4, sampler = 'ode', filter_logits_fn = top_k, filter_kwargs = dict(k = 16))
+    out_ode = model.sample(seq_len = 20, prompt = prompt, steps = 4, sampler = 'ode', filter_logits_fn = top_k, filter_kwargs = dict(k = 16), norm_pred_embed = not norm_pred_embed)
     out_varlen_lens = model.sample(seq_len = 12, prompt = prompt, prompt_lens = prompt_lens, steps = 4, sampler = 'ode')
     out_varlen_mask = model.sample(seq_len = 12, prompt = prompt, prompt_mask = prompt_mask, steps = 4, sampler = 'ode')
     assert out_sde.shape == out_ode.shape == (2, 20)

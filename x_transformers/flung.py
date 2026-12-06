@@ -186,6 +186,7 @@ class Flung(Module):
         num_tokens: int,
         attn_layers: Encoder,
         embed_scale = 1.2,
+        norm_pred_embed = False, # project predicted clean embedding back onto radius-c sphere
         block_size: int | None = 32, # None for single block (no block causal)
         tie_embedding = False,
         self_condition = True,
@@ -210,6 +211,7 @@ class Flung(Module):
         self.dim = dim
         self.num_tokens = num_tokens
         self.embed_scale = embed_scale
+        self.norm_pred_embed = norm_pred_embed
         self.block_size = block_size
         self.use_flex_attn = use_flex_attn
 
@@ -273,6 +275,36 @@ class Flung(Module):
     @property
     def embed_table(self) -> Tensor:
         return l2norm(self.embed_weight) * self.embed_scale
+
+    def expected_embed(
+        self,
+        logits: Tensor,
+        embed_table: Tensor | None = None,
+        temperature = 1.0,
+        filter_logits_fn = None,
+        filter_kwargs: dict | None = None,
+        norm_pred_embed: bool | None = None
+    ) -> Tensor:
+        # Eq. 7 - expected clean embedding, optionally projected back onto radius-c sphere
+
+        embed_table = default(embed_table, self.embed_table)
+        norm_pred_embed = default(norm_pred_embed, self.norm_pred_embed)
+
+        if temperature <= 0.:
+            return F.embedding(logits.argmax(dim = -1), embed_table)
+
+        logits = logits.float() / temperature
+
+        if exists(filter_logits_fn):
+            logits = filter_logits_fn(logits, **default(filter_kwargs, dict()))
+
+        probs = logits.softmax(dim = -1).to(embed_table.dtype)
+        pred_embed = einx.dot('... v, v d -> ... d', probs, embed_table)
+
+        if norm_pred_embed:
+            pred_embed = l2norm(pred_embed) * self.embed_scale
+
+        return pred_embed
 
     def sample_times(self, *dims: int) -> Tensor:
         # Eq. 11 - logit-normal body around t*, with uniform tails
@@ -345,7 +377,8 @@ class Flung(Module):
         gamma = 5.0,
         temperature = 0.3,
         filter_logits_fn = top_p,
-        filter_kwargs = dict(thres = 0.9)
+        filter_kwargs = dict(thres = 0.9),
+        norm_pred_embed: bool | None = None
     ) -> Tensor:
         assert seq_len > 0 and steps >= 1 and sampler in ('sde', 'ode')
         assert exists(prompt) or (not exists(prompt_mask) and not exists(prompt_lens)), 'prompt must be passed if prompt_mask or prompt_lens is given'
@@ -427,12 +460,14 @@ class Flung(Module):
 
                 # Eq. 7 - expected clean embedding
 
-                if temperature <= 0.:
-                    pred_embed = F.embedding(logits.argmax(dim = -1), embed_table)
-                else:
-                    filtered_logits = filter_logits_fn(logits.float() / temperature, **filter_kwargs)
-                    probs = filtered_logits.softmax(dim = -1).to(dtype)
-                    pred_embed = einx.dot('b n v, v d -> b n d', probs, embed_table)
+                pred_embed = self.expected_embed(
+                    logits,
+                    embed_table = embed_table,
+                    temperature = temperature,
+                    filter_logits_fn = filter_logits_fn,
+                    filter_kwargs = filter_kwargs,
+                    norm_pred_embed = norm_pred_embed
+                )
 
                 if self.self_condition:
                     self_cond = pred_embed
@@ -564,8 +599,7 @@ class Flung(Module):
                     pos = pos,
                     attn_mask = attn_mask
                 )
-                probs = prev_logits.float().softmax(dim = -1).to(dtype)
-                self_cond = einx.dot('b n v, v d -> b n d', probs, embed_table)
+                self_cond = self.expected_embed(prev_logits, embed_table = embed_table)
 
         logits = self.denoise(
             noisy_embed,
