@@ -350,7 +350,7 @@ class ContinuousAutoregressiveWrapper(Module):
 
         if exists(lens):
             assert 'mask' not in kwargs, 'either `mask` or `lens` passed in, but not both'
-            seq_len, device = inp.shape[1], inp.device
+            seq_len, device = x.shape[1], x.device
             seq_arange = arange(seq_len, device = device)
             mask = einx.less('j, i -> i j', seq_arange, lens)
             kwargs['mask'] = mask

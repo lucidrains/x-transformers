@@ -1175,6 +1175,32 @@ def test_ff_deep_embed():
 
     assert logits.shape == (2, 1024, 20000)
 
+def test_continuous_rollout_with_lens():
+    from x_transformers import (
+        ContinuousTransformerWrapper,
+        Decoder,
+        ContinuousAutoregressiveWrapper
+    )
+
+    model = ContinuousTransformerWrapper(
+        dim_in = 7,
+        dim_out = 7,
+        max_seq_len = 64,
+        attn_layers = Decoder(
+            dim = 32,
+            depth = 1,
+            heads = 2
+        )
+    )
+
+    model = ContinuousAutoregressiveWrapper(model)
+
+    x = torch.randn((2, 64, 7))
+    lens = torch.tensor([64, 40])
+
+    loss = model(x, lens = lens, rollout_steps = 3)
+    loss.backward()
+
 @param('probabilistic', (False, True))
 @param('cache_kv', (False, True))
 @param('rollout_steps', (1, 4))
