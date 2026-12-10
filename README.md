@@ -123,7 +123,7 @@ Image -> caption
 
 ```python
 import torch
-from x_transformers import ViTransformerWrapper, TransformerWrapper, Encoder, Decoder
+from x_transformers import ViTransformerWrapper, TransformerWrapper, Encoder, Decoder, AutoregressiveWrapper
 
 encoder = ViTransformerWrapper(
     image_size = 256,
@@ -146,12 +146,27 @@ decoder = TransformerWrapper(
     )
 )
 
-img = torch.randn(1, 3, 256, 256)
-caption = torch.randint(0, 20000, (1, 1024))
+captioner = AutoregressiveWrapper(decoder)
+bos_token = 0  # use your tokenizer's beginning-of-caption token
 
+img = torch.randn(1, 3, 256, 256)
+caption = torch.randint(1, 20000, (1, 32))
+caption[:, 0] = bos_token
 encoded = encoder(img, return_embeddings = True)
-decoder(caption, context = encoded) # (1, 1024, 20000)
+loss = captioner(caption, context = encoded)
+loss.backward()
+
+# After training, generate a caption for a new image.
+encoder.eval()
+captioner.eval()
+with torch.no_grad():
+    new_img = torch.randn(1, 3, 256, 256)
+    encoded = encoder(new_img, return_embeddings = True)
+    start = torch.full((new_img.size(0), 1), bos_token, dtype = torch.long, device = new_img.device)
+    generated = captioner.generate(start, seq_len = 32, context = encoded) # (1, 32)
 ```
+
+During training, the wrapper shifts the caption by one token so that each prefix predicts its next token. During generation, the decoder starts with the beginning-of-caption token and uses its own predictions along with the encoded image.
 
 <a href="https://arxiv.org/abs/2209.06794">PaLI</a>, state of the art language-vision model
 
