@@ -3025,6 +3025,34 @@ def test_ttt_low_rank(episodic_mem_len):
     assert not torch.allclose(memory(batch_params), memory(params_before))
     assert not torch.allclose(batch_params['weight_b'], params_before['weight_b'])
 
+def test_lowrank_linear_matches_original_dtype_and_device():
+    from x_transformers.xl_autoregressive_wrapper import LowRankLinear
+
+    for dtype in (torch.float32, torch.float64, torch.float16):
+        linear = nn.Linear(8, 16, dtype=dtype)
+        low_rank = LowRankLinear(linear, low_rank_dim=4)
+        assert low_rank.weight_a.dtype == dtype
+        assert low_rank.weight_b.dtype == dtype
+        assert low_rank.weight_a.device == linear.weight.device
+        assert low_rank.weight_b.device == linear.weight.device
+        if linear.bias is not None:
+            assert low_rank.bias.dtype == dtype
+
+        x = torch.ones(2, 8, dtype=dtype)
+        out = low_rank(x)
+        assert out.dtype == dtype
+        assert out.shape == (2, 16)
+
+
+def test_lowrank_linear_matches_meta_device():
+    from x_transformers.xl_autoregressive_wrapper import LowRankLinear
+
+    linear = nn.Linear(8, 16, device = 'meta')
+    low_rank = LowRankLinear(linear, low_rank_dim = 4)
+    assert low_rank.weight_a.device == linear.weight.device
+    assert low_rank.weight_b.device == linear.weight.device
+
+
 def test_ttt_source_target_mapping():
     import copy
     from einops import repeat
