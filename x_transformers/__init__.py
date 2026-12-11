@@ -51,3 +51,5 @@ from x_transformers.causal_seq_cond import (
 )
 
 from x_transformers.entropy_based_tokenizer import EntropyBasedTokenizer
+
+from x_transformers.flung import Flung
