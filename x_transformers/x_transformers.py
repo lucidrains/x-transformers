@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Callable
+from typing import Callable, Literal
 
 import math
 from copy import copy, deepcopy
@@ -2099,8 +2099,9 @@ class Attention(Module):
         k_rmsnorm = False,
         value_rmsnorm = False,      # used in alphagenome and bytedance's GR3 for further stability
         l2_distance = False,
-        hyperbolic = False,                 # https://arxiv.org/abs/2610.20009
-        hyperbolic_curvature = 1.,
+        hyperbolic = False,                         # https://arxiv.org/abs/2610.20009
+        hyperbolic_type: Literal['minkowski', 'geodesic', 'dot'] | None = None,
+        hyperbolic_curvature = None,
         sigmoid = False,
         gumbel_softmax = False,
         gumbel_softmax_temp = 1.,
@@ -2386,6 +2387,8 @@ class Attention(Module):
 
         self.attend = Attend(
             heads = heads,
+            kv_heads = (kv_heads - latent_rope_subheads) if exists(latent_rope_subheads) else kv_heads,
+            dim_head = dim_head,
             causal = causal,
             pre_talking_heads = pre_talking_heads,
             post_talking_heads = post_talking_heads,
@@ -2398,6 +2401,7 @@ class Attention(Module):
             scale = qk_norm_scale if qk_norm else self.scale,
             l2_distance = l2_distance,
             hyperbolic = hyperbolic,
+            hyperbolic_type = hyperbolic_type,
             hyperbolic_curvature = hyperbolic_curvature,
             sigmoid = sigmoid,
             gumbel_softmax = gumbel_softmax,
@@ -2417,6 +2421,18 @@ class Attention(Module):
             sdp_kwargs = attend_sdp_kwargs,
             flash_pack_seq=flash_pack_seq,
         )
+
+        can_share_qk = (
+            self.attend.share_qk_proj
+            and not exists(dim_context)
+            and not exists(latent_rope_subheads)
+            and dim_q_input == dim_kv_input
+            and q_dim == k_dim
+            and res_heads == kv_res_heads
+        )
+
+        if can_share_qk:
+            self.to_k = self.to_q
 
         # head scaling
 
@@ -2545,7 +2561,8 @@ class Attention(Module):
             k_scale, rot_k_scale = k_scale[:-self.rotate_num_heads], k_scale[-self.rotate_num_heads:]
             self.to_rotateable_k.weight.view(self.rotate_num_heads, -1).mul_(rearrange(rot_k_scale, 'h -> h 1'))
 
-        self.to_k.weight.view(k_scale.numel(), -1).mul_(rearrange(k_scale, 'h -> h 1'))
+        if self.to_k is not self.to_q:
+            self.to_k.weight.view(k_scale.numel(), -1).mul_(rearrange(k_scale, 'h -> h 1'))
 
     def muon_parameters(self):
         return chain(self.to_v.parameters(), self.to_out.parameters())
@@ -2665,7 +2682,7 @@ class Attention(Module):
         # query, key, value projection
 
         q = self.to_q(q_input)
-        k = self.to_k(k_input)
+        k = q if (self.to_k is self.to_q and q_input is k_input) else self.to_k(k_input)
         v = self.to_v(v_input)
 
         if exists(cond_scale_offset):
@@ -2683,9 +2700,12 @@ class Attention(Module):
         if exists(v_delta):
             v = v + v_delta
 
+        same_qk = q is k
         q = self.split_q_heads(q)
-        k = self.split_k_heads(k)
+        k = q if same_qk else self.split_k_heads(k)
         v = self.split_v_heads(v)
+
+        q, k = self.attend.transform_qk(q, k)
 
         # take care of decoupled rope from multi-latent attention
 

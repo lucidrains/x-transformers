@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import math
 from functools import partial, lru_cache, wraps
-from typing import Tuple, Callable
+from typing import Tuple, Callable, Literal
 
 import torch
 from torch.nn import Module, Parameter
@@ -150,7 +151,7 @@ def qk_l2_dist_squared(q, k):
     l2_dist_squared = torch.cdist(q, k) ** 2
     return unpack_one(l2_dist_squared, packed_shape, '* i j')
 
-# hyperbolic (lorentz / minkowski) attention - https://arxiv.org/abs/2610.20009
+# hyperbolic attention - https://arxiv.org/abs/2610.20009, https://arxiv.org/abs/1805.09786
 
 def hyperboloid_time(t, inv_c, keepdim = False):
     return (t.float().pow(2).sum(dim = -1, keepdim = keepdim) + inv_c).sqrt()
@@ -159,9 +160,70 @@ def qk_hyperboloid(q, k, inv_c):
     q0, k0 = tuple(hyperboloid_time(t, inv_c, keepdim = True).to(t.dtype) for t in (q, k))
     return cat((-q0, q), dim = -1), cat((k0, k), dim = -1)
 
+def expmap_0(u, c, max_norm = 15., eps = 1e-6):
+    dtype, u = u.dtype, u.float()
+    sqrt_c = math.sqrt(c)
+    norm = (u.square().sum(dim = -1, keepdim = True) + eps * eps).sqrt()
+    z = (sqrt_c * norm).clamp(max = max_norm)
+    return cat((z.cosh() / sqrt_c, u * (z.sinh() / (sqrt_c * norm))), dim = -1).to(dtype)
+
+def hyperboloid_geodesic_prep(t, c, eps = 1e-6):
+    t = t.float()
+    r = (t.square().sum(dim = -1) + eps * eps).sqrt()
+    return t / r[..., None], 0.5 * (math.sqrt(c) * r).asinh(), math.sqrt(0.5 * c) * r
+
+def hyperboloid_geodesic_dist(q, k, c, eps = 1e-6):
+    if k.ndim == 3:
+        k = rearrange(k, 'b j d -> b 1 j d')
+
+    q_u, q_rad, sr_q = hyperboloid_geodesic_prep(q, c, eps = eps)
+    k_u, k_rad, sr_k = hyperboloid_geodesic_prep(k, c, eps = eps)
+
+    p = (q_rad[..., None] - k_rad[..., None, :]).sinh()
+    one_minus_cos = (1. - q_u @ k_u.transpose(-1, -2)).clamp(min = 0.)
+    s = (p.square() + (sr_q[..., None] * sr_k[..., None, :]) * one_minus_cos + eps * eps).sqrt()
+    return ((2. / math.sqrt(c)) * s.asinh()).to(q.dtype)
+
 def hyperbolic_score_mod(q, k, inv_c, scale):
     q0, k0 = hyperboloid_time(q, inv_c) * scale, hyperboloid_time(k, inv_c)
     return lambda score, b, h, qi, ki: score - (q0[b, h, qi] * k0[b, h, ki]).to(score.dtype)
+
+def hyperbolic_geodesic_score_mod(q, k, c, scale, eps = 1e-6):
+    q_u, q_rad, sr_q = hyperboloid_geodesic_prep(q, c, eps = eps)
+    k_u, k_rad, sr_k = hyperboloid_geodesic_prep(k, c, eps = eps)
+
+    is_head_scale = torch.is_tensor(scale)
+    neg_scale = (scale.float().reshape(-1) if is_head_scale else float(scale)) * (-2. / math.sqrt(c))
+    eps_sq = eps * eps
+
+    def score_mod(score, b, h, qi, ki):
+        p = torch.sinh(q_rad[b, h, qi] - k_rad[b, h, ki])
+        one_minus_cos = torch.clamp(1. - score.float(), min = 0.)
+        s = torch.sqrt(p * p + sr_q[b, h, qi] * sr_k[b, h, ki] * one_minus_cos + eps_sq)
+        coeff = neg_scale[h] if is_head_scale else neg_scale
+        return (coeff * torch.asinh(s)).to(score.dtype)
+
+    return q_u.to(q.dtype), k_u.to(k.dtype), score_mod
+
+class HyperbolicQK(Module):
+    def __init__(self, heads, kv_heads, dim_head, curvature = 0.5, eps = 1e-6):
+        super().__init__()
+        self.curvature = curvature
+        self.eps = eps
+        bound = math.sqrt(3. / (dim_head + 1))
+
+        self.q_weight = Parameter(torch.empty(heads, dim_head + 1, dim_head).uniform_(-bound, bound))
+        self.q_bias = Parameter(torch.zeros(1, heads, 1, dim_head))
+        self.k_weight = Parameter(torch.empty(kv_heads, dim_head + 1, dim_head).uniform_(-bound, bound))
+        self.k_bias = Parameter(torch.zeros(1, kv_heads, 1, dim_head))
+
+    def forward(self, q, k):
+        q_hyp = expmap_0(q, self.curvature, eps = self.eps)
+        k_hyp = q_hyp if q is k else expmap_0(k, self.curvature, eps = self.eps)
+
+        q = einsum('b h n i, h i o -> b h n o', q_hyp, self.q_weight) + self.q_bias
+        k = einsum('b h n i, h i o -> b h n o', k_hyp, self.k_weight) + self.k_bias
+        return q, k
 
 # one-hot straight through softmax
 
@@ -220,6 +282,8 @@ class Attend(Module):
         dropout = 0.,
         causal = False,
         heads = None,
+        kv_heads = None,
+        dim_head = None,
         pre_talking_heads = False,
         post_talking_heads = False,
         pre_scale_post_talking_heads = False,
@@ -229,7 +293,8 @@ class Attend(Module):
         qk_norm = False,
         l2_distance = False,
         hyperbolic = False,
-        hyperbolic_curvature = 1.,
+        hyperbolic_type: Literal['minkowski', 'geodesic', 'dot'] | None = None,
+        hyperbolic_curvature = None,
         sigmoid = False,
         gumbel_softmax = False,
         gumbel_softmax_temp = 1.,
@@ -271,8 +336,6 @@ class Attend(Module):
         assert not (flash and inverted_attention), 'flash attention not compatible with inverted attention'
 
         assert at_most_one_of(sigmoid, hard, l2_distance, gumbel_softmax, is_sparse_topk_attn)
-        assert not (l2_distance and hyperbolic)
-        assert not hyperbolic or hyperbolic_curvature > 0.
 
         self.inverted_attention = inverted_attention
         attn_dim = -2 if inverted_attention else -1
@@ -329,8 +392,27 @@ class Attend(Module):
         # l2 distance / hyperbolic
 
         self.l2_distance = l2_distance
-        self.hyperbolic = hyperbolic
+
+        hyperbolic = hyperbolic or exists(hyperbolic_type)
+        hyperbolic_type = default(hyperbolic_type, 'minkowski') if hyperbolic else None
+        hyperbolic_curvature = default(hyperbolic_curvature, 1. if hyperbolic_type == 'minkowski' else 0.5)
+
+        assert not (l2_distance and hyperbolic)
+        assert not hyperbolic or hyperbolic_type in ('minkowski', 'geodesic', 'dot'), f'invalid hyperbolic_type: {hyperbolic_type}'
+        assert not hyperbolic or hyperbolic_curvature > 0.
+
+        self.hyperbolic_type = hyperbolic_type
+        self.hyperbolic_curvature = hyperbolic_curvature if hyperbolic else None
         self.hyperbolic_inv_c = 1. / hyperbolic_curvature if hyperbolic else None
+
+        use_hyperbolic_qk = hyperbolic_type in ('geodesic', 'dot')
+        self.share_qk_proj = use_hyperbolic_qk
+        self.hyperbolic_qk = HyperbolicQK(heads, default(kv_heads, heads), dim_head, curvature = hyperbolic_curvature) if (use_hyperbolic_qk and exists(heads) and exists(dim_head)) else None
+
+        self.hyperbolic_log_scale = None
+        if use_hyperbolic_qk and exists(heads):
+            init_scale = 2. if (hyperbolic_type == 'geodesic' and not qk_norm) else default(scale, 1.)
+            self.hyperbolic_log_scale = Parameter(torch.full((1, heads, 1, 1), math.log(init_scale)))
 
         # add a key / value token composed of zeros
         # in case this helps controlling outliers, proposed by https://www.evanmiller.org/attention-is-off-by-one.html
@@ -390,6 +472,18 @@ class Attend(Module):
             else:
                 self.sdp_context_manager = partial(torch.backends.cuda.sdp_kernel, **sdp_kwargs)
 
+    def transform_qk(self, q, k):
+        if not exists(self.hyperbolic_qk):
+            return q, k
+        return self.hyperbolic_qk(q, k)
+
+    def get_scale(self, dim_head, dtype = None):
+        if not exists(self.hyperbolic_log_scale):
+            return default(self.scale, dim_head ** -0.5)
+
+        scale = self.hyperbolic_log_scale.exp()
+        return scale.to(dtype) if exists(dtype) else scale
+
     def flash_attn(
         self,
         q, k, v,
@@ -416,13 +510,12 @@ class Attend(Module):
             q_norm_sq = q.norm(dim = -1, keepdim = True) ** 2
             q = cat((2 * q, q_norm_sq), dim = -1)
             q = F.pad(q, (0, 1), value = -1.)
-        elif self.hyperbolic:
+        elif self.hyperbolic_type == 'minkowski':
             q, k = qk_hyperboloid(q, k, self.hyperbolic_inv_c)
 
-        if exists(self.scale) or self.hyperbolic:
-            scale = default(self.scale, dim_head ** -0.5)
-            default_scale = q.shape[-1] ** -0.5
-            q = q * (scale / default_scale)
+        if exists(self.scale) or exists(self.hyperbolic_log_scale) or self.hyperbolic_type == 'minkowski':
+            scale = self.get_scale(dim_head, q.dtype)
+            q = q * (scale / (q.shape[-1] ** -0.5))
 
         causal = default(causal, self.causal)
 
@@ -547,7 +640,7 @@ class Attend(Module):
 
         n, heads, kv_heads, device = q.shape[-2], q.shape[1], k.shape[1], q.device
 
-        scale = default(self.scale, q.shape[-1] ** -0.5)
+        scale = self.get_scale(q.shape[-1], q.dtype)
 
         causal = default(causal, self.causal)
 
@@ -573,7 +666,7 @@ class Attend(Module):
         # handle flex attention BlockMask (and cuda/xpu flash hyperbolic via score_mod)
 
         use_flex_hyperbolic = (
-            self.hyperbolic
+            self.hyperbolic_type in ('minkowski', 'geodesic')
             and self.flash
             and device.type in ('cuda', 'xpu')
             and q.shape[-1] >= 16 and v.shape[-1] >= 16
@@ -591,13 +684,23 @@ class Attend(Module):
             if k.ndim == 3:
                 k, v = tuple(repeat(t, 'b ... -> b h ...', h = heads) for t in (k, v))
 
-            score_mod = hyperbolic_score_mod(q, k, self.hyperbolic_inv_c, scale) if self.hyperbolic else None
+            score_mod = None
+            flex_scale = scale
+
+            if self.hyperbolic_type == 'geodesic':
+                q, k, score_mod = hyperbolic_geodesic_score_mod(q, k, self.hyperbolic_curvature, scale)
+                flex_scale = 1.
+            elif self.hyperbolic_type == 'minkowski':
+                score_mod = hyperbolic_score_mod(q, k, self.hyperbolic_inv_c, scale)
+            elif torch.is_tensor(scale):
+                q = q * scale
+                flex_scale = 1.
 
             flex_attn_fn = flex_attention
             if device.type in ('cuda', 'xpu') and not torch.compiler.is_compiling():
                 flex_attn_fn = get_compiled_flex_attention()
 
-            return flex_attn_fn(q, k, v, score_mod = score_mod, block_mask = mask, scale = scale), Intermediates()
+            return flex_attn_fn(q, k, v, score_mod = score_mod, block_mask = mask, scale = flex_scale), Intermediates()
 
         # handle zero kv, as means for allowing network to attend to nothing
 
@@ -610,13 +713,15 @@ class Attend(Module):
             if exists(attn_bias):
                 attn_bias = F.pad(attn_bias, (1, 0), value = 0.)
 
-        if self.flash and not exists(attn_delta) and num_unrotated_kv == 0:
+        if self.flash and self.hyperbolic_type != 'geodesic' and not exists(attn_delta) and num_unrotated_kv == 0:
             assert not exists(prev_attn), 'residual attention not compatible with flash attention'
             return self.flash_attn(q, k, v, mask = mask, attn_bias = attn_bias, flash_pack_seq_kwargs = flash_pack_seq_kwargs)
 
         kv_einsum_eq = 'b j d' if k.ndim == 3 else 'b h j d'
 
-        if self.hyperbolic:
+        if self.hyperbolic_type == 'geodesic':
+            sim = -hyperboloid_geodesic_dist(q, k, self.hyperbolic_curvature)
+        elif self.hyperbolic_type == 'minkowski':
             q_hyp, k_hyp = qk_hyperboloid(q, k, self.hyperbolic_inv_c)
             sim = einsum(f'b h i d, {kv_einsum_eq} -> b h i j', q_hyp, k_hyp) + self.hyperbolic_inv_c
         elif not self.l2_distance:

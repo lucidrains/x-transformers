@@ -2980,4 +2980,17 @@ ids_out, num_out, is_number_mask = model.generate(start_ids, start_nums, 17)
 }
 ```
 
+```bibtex
+@inproceedings{gulcehre2019hyperbolic,
+    title         = {Hyperbolic Attention Networks},
+    author        = {Caglar Gulcehre and Misha Denil and Mateusz Malinowski and Ali Razavi and Razvan Pascanu and Karl Moritz Hermann and Peter Battaglia and Victor Bapst and David Raposo and Adam Santoro and Nando de Freitas},
+    booktitle     = {International Conference on Learning Representations (ICLR)},
+    year          = {2019},
+    eprint        = {1805.09786},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.LG},
+    url           = {https://arxiv.org/abs/1805.09786}
+}
+```
+
 *solve intelligence... then use that to solve everything else.* - Demis Hassabis

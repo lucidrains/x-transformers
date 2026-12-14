@@ -363,9 +363,10 @@ def test_l2_distance(attn_one_kv_head, attn_qk_norm_dim_scale):
 
     model(x)
 
+@param('attn_hyperbolic_type', ('minkowski', 'geodesic', 'dot'))
 @param('attn_one_kv_head', (True, False))
 @param('attn_flash', (False, True))
-def test_hyperbolic(attn_one_kv_head, attn_flash):
+def test_hyperbolic(attn_hyperbolic_type, attn_one_kv_head, attn_flash):
 
     model = TransformerWrapper(
         num_tokens = 256,
@@ -377,13 +378,19 @@ def test_hyperbolic(attn_one_kv_head, attn_flash):
             rotary_pos_emb = True,
             attn_flash = attn_flash,
             attn_one_kv_head = attn_one_kv_head,
-            attn_hyperbolic = True,
+            attn_hyperbolic_type = attn_hyperbolic_type,
         )
     )
 
     x = torch.randint(0, 256, (1, 64))
 
     model(x)
+
+def test_hyperbolic_geodesic_attn():
+    attn = Attention(dim = 128, dim_head = 32, heads = 4, causal = True, hyperbolic_type = 'geodesic')
+    x = torch.randn(2, 32, 128)
+    out = attn(x)
+    assert out.shape == x.shape
 
 def test_reinject_input():
 
