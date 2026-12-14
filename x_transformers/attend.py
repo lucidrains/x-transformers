@@ -229,7 +229,7 @@ class Attend(Module):
         qk_norm = False,
         l2_distance = False,
         hyperbolic = False,
-        hyperbolic_curvature = 0.1,
+        hyperbolic_curvature = 1.,
         sigmoid = False,
         gumbel_softmax = False,
         gumbel_softmax_temp = 1.,

@@ -2100,7 +2100,7 @@ class Attention(Module):
         value_rmsnorm = False,      # used in alphagenome and bytedance's GR3 for further stability
         l2_distance = False,
         hyperbolic = False,                 # https://arxiv.org/abs/2610.20009
-        hyperbolic_curvature = 0.1,
+        hyperbolic_curvature = 1.,
         sigmoid = False,
         gumbel_softmax = False,
         gumbel_softmax_temp = 1.,
