@@ -363,6 +363,28 @@ def test_l2_distance(attn_one_kv_head, attn_qk_norm_dim_scale):
 
     model(x)
 
+@param('attn_one_kv_head', (True, False))
+@param('attn_flash', (False, True))
+def test_hyperbolic(attn_one_kv_head, attn_flash):
+
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 128,
+        attn_layers = Decoder(
+            dim = 128,
+            depth = 2,
+            heads = 4,
+            rotary_pos_emb = True,
+            attn_flash = attn_flash,
+            attn_one_kv_head = attn_one_kv_head,
+            attn_hyperbolic = True,
+        )
+    )
+
+    x = torch.randint(0, 256, (1, 64))
+
+    model(x)
+
 def test_reinject_input():
 
     model = TransformerWrapper(

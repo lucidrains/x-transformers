@@ -2099,6 +2099,8 @@ class Attention(Module):
         k_rmsnorm = False,
         value_rmsnorm = False,      # used in alphagenome and bytedance's GR3 for further stability
         l2_distance = False,
+        hyperbolic = False,                 # https://arxiv.org/abs/2610.20009
+        hyperbolic_curvature = 0.1,
         sigmoid = False,
         gumbel_softmax = False,
         gumbel_softmax_temp = 1.,
@@ -2395,6 +2397,8 @@ class Attention(Module):
             qk_norm = qk_norm,
             scale = qk_norm_scale if qk_norm else self.scale,
             l2_distance = l2_distance,
+            hyperbolic = hyperbolic,
+            hyperbolic_curvature = hyperbolic_curvature,
             sigmoid = sigmoid,
             gumbel_softmax = gumbel_softmax,
             gumbel_softmax_temp = gumbel_softmax_temp,

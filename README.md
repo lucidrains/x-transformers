@@ -2968,4 +2968,16 @@ ids_out, num_out, is_number_mask = model.generate(start_ids, start_nums, 17)
 }
 ```
 
+```bibtex
+@misc{klein2026outperforming1000euclideanlayers,
+    title         = {Outperforming 1000 Euclidean Layers With Hyperbolic Goal-Conditioned RL},
+    author        = {Timo Klein and Thomas Lang and Andrii Shkabrii and Lukas Miklautz and Claudia Plant and Yllka Velaj and Sebastian Tschiatschek},
+    year          = {2026},
+    eprint        = {2610.20009},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.LG},
+    url           = {https://arxiv.org/abs/2610.20009}
+}
+```
+
 *solve intelligence... then use that to solve everything else.* - Demis Hassabis

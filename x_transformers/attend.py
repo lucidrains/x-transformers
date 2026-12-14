@@ -7,7 +7,7 @@ import torch
 from torch.nn import Module, Parameter
 from torch import cat, nn, einsum, Tensor
 import torch.nn.functional as F
-from torch.nn.attention.flex_attention import flex_attention, BlockMask
+from torch.nn.attention.flex_attention import flex_attention, create_block_mask, BlockMask
 
 from collections import namedtuple
 from packaging import version
@@ -94,6 +94,11 @@ print_once = once(print)
 def get_compiled_flex_attention():
     return torch.compile(flex_attention)
 
+@lru_cache(maxsize = 32)
+def get_causal_block_mask(q_len: int, k_len: int, device: str):
+    offset = k_len - q_len
+    return create_block_mask(lambda b, h, q, k: (q + offset) >= k, None, None, q_len, k_len, device = device)
+
 # gumbel softmax attention related
 
 def log_prob_from_hard_attend(intermeds: Intermediates):
@@ -144,6 +149,19 @@ def qk_l2_dist_squared(q, k):
 
     l2_dist_squared = torch.cdist(q, k) ** 2
     return unpack_one(l2_dist_squared, packed_shape, '* i j')
+
+# hyperbolic (lorentz / minkowski) attention - https://arxiv.org/abs/2610.20009
+
+def hyperboloid_time(t, inv_c, keepdim = False):
+    return (t.float().pow(2).sum(dim = -1, keepdim = keepdim) + inv_c).sqrt()
+
+def qk_hyperboloid(q, k, inv_c):
+    q0, k0 = tuple(hyperboloid_time(t, inv_c, keepdim = True).to(t.dtype) for t in (q, k))
+    return cat((-q0, q), dim = -1), cat((k0, k), dim = -1)
+
+def hyperbolic_score_mod(q, k, inv_c, scale):
+    q0, k0 = hyperboloid_time(q, inv_c) * scale, hyperboloid_time(k, inv_c)
+    return lambda score, b, h, qi, ki: score - (q0[b, h, qi] * k0[b, h, ki]).to(score.dtype)
 
 # one-hot straight through softmax
 
@@ -210,6 +228,8 @@ class Attend(Module):
         scale = None,
         qk_norm = False,
         l2_distance = False,
+        hyperbolic = False,
+        hyperbolic_curvature = 0.1,
         sigmoid = False,
         gumbel_softmax = False,
         gumbel_softmax_temp = 1.,
@@ -251,6 +271,8 @@ class Attend(Module):
         assert not (flash and inverted_attention), 'flash attention not compatible with inverted attention'
 
         assert at_most_one_of(sigmoid, hard, l2_distance, gumbel_softmax, is_sparse_topk_attn)
+        assert not (l2_distance and hyperbolic)
+        assert not hyperbolic or hyperbolic_curvature > 0.
 
         self.inverted_attention = inverted_attention
         attn_dim = -2 if inverted_attention else -1
@@ -304,9 +326,11 @@ class Attend(Module):
         assert not (flash and cog_signed), 'cog attention not available for flash'
         self.cog_signed = cog_signed
 
-        # l2 distance attention
+        # l2 distance / hyperbolic
 
         self.l2_distance = l2_distance
+        self.hyperbolic = hyperbolic
+        self.hyperbolic_inv_c = 1. / hyperbolic_curvature if hyperbolic else None
 
         # add a key / value token composed of zeros
         # in case this helps controlling outliers, proposed by https://www.evanmiller.org/attention-is-off-by-one.html
@@ -374,7 +398,7 @@ class Attend(Module):
         flash_pack_seq_kwargs = None,
         causal = None,
     ):
-        batch, heads, q_len, _, k_len, device = *q.shape, k.shape[-2], q.device
+        batch, heads, q_len, dim_head, k_len, device = *q.shape, k.shape[-2], q.device
 
         if k.ndim == 3:
             k = repeat(k, 'b ... -> b h ...', h = q.shape[1])
@@ -382,7 +406,7 @@ class Attend(Module):
         if v.ndim == 3:
             v = repeat(v, 'b ... -> b h ...', h = q.shape[1])
 
-        # handle maybe l2 distance
+        # handle maybe l2 distance or hyperbolic
 
         if self.l2_distance:
             k_norm_sq = k.norm(dim = -1, keepdim = True) ** 2
@@ -392,10 +416,13 @@ class Attend(Module):
             q_norm_sq = q.norm(dim = -1, keepdim = True) ** 2
             q = cat((2 * q, q_norm_sq), dim = -1)
             q = F.pad(q, (0, 1), value = -1.)
+        elif self.hyperbolic:
+            q, k = qk_hyperboloid(q, k, self.hyperbolic_inv_c)
 
-        if exists(self.scale):
+        if exists(self.scale) or self.hyperbolic:
+            scale = default(self.scale, dim_head ** -0.5)
             default_scale = q.shape[-1] ** -0.5
-            q = q * (self.scale / default_scale)
+            q = q * (scale / default_scale)
 
         causal = default(causal, self.causal)
 
@@ -543,21 +570,34 @@ class Attend(Module):
         elif kv_heads < heads:
             k, v = tuple(repeat(t, 'b kvh n d -> b (r kvh) n d', r = heads // kv_heads) for t in (k, v))
 
-        # handle flex attention BlockMask
+        # handle flex attention BlockMask (and cuda/xpu flash hyperbolic via score_mod)
 
-        if is_block_mask:
-            assert not causal, 'causal masking should be encoded inside the BlockMask'
-            assert not exists(attn_bias) and not exists(prev_attn) and not self.add_zero_kv
-            assert not exists(attn_delta) and num_unrotated_kv == 0
+        use_flex_hyperbolic = (
+            self.hyperbolic
+            and self.flash
+            and device.type in ('cuda', 'xpu')
+            and q.shape[-1] >= 16 and v.shape[-1] >= 16
+            and not any((exists(mask), exists(attn_bias), exists(prev_attn), exists(attn_delta), self.add_zero_kv, self.flash_pack_seq, num_unrotated_kv > 0, self.training and self.dropout > 0.))
+        )
+
+        if is_block_mask or use_flex_hyperbolic:
+            if is_block_mask:
+                assert not causal, 'causal masking should be encoded inside the BlockMask'
+                assert not exists(attn_bias) and not exists(prev_attn) and not self.add_zero_kv
+                assert not exists(attn_delta) and num_unrotated_kv == 0
+            elif causal:
+                mask = get_causal_block_mask(n, k.shape[-2], str(device))
 
             if k.ndim == 3:
                 k, v = tuple(repeat(t, 'b ... -> b h ...', h = heads) for t in (k, v))
 
+            score_mod = hyperbolic_score_mod(q, k, self.hyperbolic_inv_c, scale) if self.hyperbolic else None
+
             flex_attn_fn = flex_attention
-            if q.device.type in ('cuda', 'xpu') and not torch.compiler.is_compiling():
+            if device.type in ('cuda', 'xpu') and not torch.compiler.is_compiling():
                 flex_attn_fn = get_compiled_flex_attention()
 
-            return flex_attn_fn(q, k, v, block_mask = mask, scale = scale), Intermediates()
+            return flex_attn_fn(q, k, v, score_mod = score_mod, block_mask = mask, scale = scale), Intermediates()
 
         # handle zero kv, as means for allowing network to attend to nothing
 
@@ -576,7 +616,10 @@ class Attend(Module):
 
         kv_einsum_eq = 'b j d' if k.ndim == 3 else 'b h j d'
 
-        if not self.l2_distance:
+        if self.hyperbolic:
+            q_hyp, k_hyp = qk_hyperboloid(q, k, self.hyperbolic_inv_c)
+            sim = einsum(f'b h i d, {kv_einsum_eq} -> b h i j', q_hyp, k_hyp) + self.hyperbolic_inv_c
+        elif not self.l2_distance:
             sim = einsum(f'b h i d, {kv_einsum_eq} -> b h i j', q, k)
         else:
             sim = -qk_l2_dist_squared(q, k)
