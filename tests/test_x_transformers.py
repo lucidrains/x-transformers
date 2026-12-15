@@ -3229,6 +3229,52 @@ def test_ttt_write_batch_size_independent(batch_size):
 
     assert torch.allclose(mem_batched, mem_single, atol = 1e-4)
 
+@param('ttt_decay_to_init', (False, True))
+@param('ttt_use_muon', (False, True))
+def test_ttt_adaptive_e2e(ttt_decay_to_init, ttt_use_muon):
+    from x_transformers.xl_autoregressive_wrapper import XLAutoregressiveWrapper, TTTModuleWrapper
+    from x_transformers import Decoder, TransformerWrapper
+
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 32,
+        max_mem_len = 32,
+        attn_layers = Decoder(
+            dim = 64,
+            depth = 2,
+            heads = 4
+        )
+    )
+
+    wrapper = XLAutoregressiveWrapper(
+        model,
+        tbptt_steps = 2,
+        ttt_module_paths = ('attn_layers.layers.3.1.ff.0.0', 'attn_layers.layers.3.1.ff.2'),
+        ttt_lr = 1e-1,
+        ttt_wd = 0.05,
+        ttt_decay_to_init = ttt_decay_to_init,
+        ttt_learn_lr_wd = True,
+        ttt_data_gated_lr_wd = True,
+        ttt_grad_clip = 1.0,
+        ttt_use_muon = ttt_use_muon,
+        ttt_muon_lr = 1e-1
+    )
+
+    x = torch.randint(0, 256, (2, 97))
+    loss = wrapper(x)
+    loss.backward()
+
+    assert exists(wrapper.ttt_learned_log_lr_wd.grad)
+    assert exists(wrapper.ttt_gate.proj.weight.grad)
+
+    out = wrapper.generate(x[:, :40], 10, temperature = 0.9, eos_token = 1)
+    assert out.shape == (2, 10)
+
+    TTTModuleWrapper.reset_all(wrapper)
+    for mod in wrapper.ttt_wrappers.values():
+        assert not exists(mod.batch_params)
+        assert not exists(mod.init_batch_params)
+
 @param('dynamics_type', ('residual', 'gru', 'custom'))
 @param('loss_type', ('smooth_l1', 'mse_and_cosine_sim'))
 def test_next_latent(dynamics_type, loss_type):
