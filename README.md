@@ -106,7 +106,7 @@ from x_transformers import ViTransformerWrapper, Encoder
 
 model = ViTransformerWrapper(
     image_size = (256, 384), # (height, width), or a single integer for square images
-    patch_size = 32,
+    patch_size = 32,         # or (patch_height, patch_width)
     num_classes = 1000,
     attn_layers = Encoder(
         dim = 512,

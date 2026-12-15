@@ -4464,8 +4464,8 @@ class ViTransformerWrapper(Module):
     def __init__(
         self,
         *,
-        image_size,
-        patch_size,
+        image_size: int | tuple[int, int],
+        patch_size: int | tuple[int, int],
         attn_layers: Encoder,
         channels = 3,
         num_classes = None,
@@ -4475,13 +4475,20 @@ class ViTransformerWrapper(Module):
     ):
         super().__init__()
         image_height, image_width = cast_tuple(image_size, 2)
-        assert divisible_by(image_height, patch_size) and divisible_by(image_width, patch_size), 'image dimensions must be divisible by the patch size'
-        dim = attn_layers.dim
-        num_patches = (image_height // patch_size) * (image_width // patch_size)
-        patch_dim = channels * patch_size ** 2
+        patch_height, patch_width = cast_tuple(patch_size, 2)
 
+        assert divisible_by(image_height, patch_height) and divisible_by(image_width, patch_width), 'image dimensions must be divisible by the patch size'
+
+        dim = attn_layers.dim
+        num_patches_h = image_height // patch_height
+        num_patches_w = image_width // patch_width
+        num_patches = num_patches_h * num_patches_w
+        patch_dim = channels * patch_height * patch_width
+
+        self.channels = channels
         self.image_size = (image_height, image_width)
-        self.patch_size = patch_size
+        self.patch_size = (patch_height, patch_width)
+        self.patch_grid = (num_patches_h, num_patches_w)
 
         self.pos_embedding = nn.Parameter(torch.randn(1, num_patches, dim))
 
@@ -4510,16 +4517,23 @@ class ViTransformerWrapper(Module):
         return_embeddings = False,
         return_logits_and_embeddings = False
     ):
-        b, p = img.shape[0], self.patch_size
-        height, width = img.shape[-2:]
+        b, _, height, width = shape(img, 'b c h w', c = self.channels)
         max_height, max_width = self.image_size
+        p1, p2 = self.patch_size
+
         assert height <= max_height and width <= max_width, f'input dimensions {height} x {width} exceed the configured image size {max_height} x {max_width}'
+        assert divisible_by(height, p1) and divisible_by(width, p2), f'input dimensions {height} x {width} must be divisible by the patch size {p1} x {p2}'
 
-        x = rearrange(img, 'b c (h p1) (w p2) -> b (h w) (p1 p2 c)', p1 = p, p2 = p)
+        x = rearrange(img, 'b c (h p1) (w p2) -> b h w (p1 p2 c)', p1 = p1, p2 = p2)
         x = self.patch_to_embedding(x)
-        n = x.shape[1]
 
-        x = x + self.pos_embedding[:, :n]
+        _, h, w, _ = x.shape
+
+        max_h, max_w = self.patch_grid
+        pos_emb = rearrange(self.pos_embedding, '1 (h w) d -> 1 h w d', h = max_h, w = max_w)
+        x = x + pos_emb[:, :h, :w]
+
+        x = rearrange(x, 'b h w d -> b (h w) d')
 
         x = self.post_emb_norm(x)
         x = self.dropout(x)

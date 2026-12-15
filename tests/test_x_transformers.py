@@ -85,45 +85,41 @@ def test_readme():
     loss = model(src, tgt, mask = src_mask)
     loss.backward()
 
-@param('image_size, height, width', [(16, 16, 16), ((16, 24), 16, 24), ((24, 16), 24, 16)])
-def test_vision_transformer_image_size(image_size, height, width):
+@param('image_size', (16, (16, 24), (24, 16)))
+@param('patch_size', (4, (4, 8)))
+def test_vision_transformer(image_size, patch_size):
     model = ViTransformerWrapper(
         image_size = image_size,
-        patch_size = 4,
+        patch_size = patch_size,
         num_classes = 3,
         attn_layers = Encoder(dim = 16, depth = 1, heads = 2)
     )
 
-    images = torch.randn(2, 3, height, width)
-    logits, embeds = model(images, return_logits_and_embeddings = True)
-    num_patches = (height // 4) * (width // 4)
-    assert model.pos_embedding.shape == (1, num_patches, 16)
-    assert embeds.shape == (2, num_patches, 16)
-    assert logits.shape == (2, 3)
+    h, w = model.image_size
+    ph, pw = model.patch_size
+    nh, nw = model.patch_grid
 
-@param('image_size', [(16, 24), (24, 16)])
-def test_vision_transformer_patch_grid(image_size):
-    model = ViTransformerWrapper(
-        image_size = image_size,
-        patch_size = 4,
-        attn_layers = Encoder(dim = 16, depth = 1, heads = 2)
-    )
+    logits, embeds = model(torch.randn(2, 3, h, w), return_logits_and_embeddings = True)
+    assert embeds.shape == (2, nh * nw, 16) and logits.shape == (2, 3)
 
-    height, width = image_size
-    smaller = torch.randn(2, 3, height // 2, width)
-    assert model(smaller, return_embeddings = True).shape == (2, 12, 16)
+    # smaller input slices 2d pos emb independently
 
-    with pytest.raises(AssertionError, match = 'configured image size'):
-        model(torch.randn(2, 3, width, height))
+    smaller_embeds = model(torch.randn(2, 3, h - ph, w - pw), return_embeddings = True)
+    assert smaller_embeds.shape == (2, (nh - 1) * (nw - 1), 16)
 
-@param('image_size', [(17, 24), (16, 25)])
-def test_vision_transformer_indivisible_image_size(image_size):
-    with pytest.raises(AssertionError, match = 'divisible by the patch size'):
-        ViTransformerWrapper(
-            image_size = image_size,
-            patch_size = 4,
-            attn_layers = Encoder(dim = 16, depth = 1, heads = 2)
-        )
+    (smaller_embeds * torch.randn_like(smaller_embeds)).sum().backward()
+    pos_grad = rearrange(model.pos_embedding.grad, '1 (h w) d -> h w d', h = nh, w = nw)
+    assert (pos_grad[-1, :] == 0).all() and (pos_grad[:, -1] == 0).all()
+
+    if h != w:
+        with pytest.raises(AssertionError):
+            model(torch.randn(2, 3, w, h))
+
+    with pytest.raises(AssertionError):
+        model(torch.randn(2, 3, h - 1, w))
+
+    with pytest.raises(AssertionError):
+        ViTransformerWrapper(image_size = (h + 1, w), patch_size = patch_size, attn_layers = Encoder(dim = 16, depth = 1, heads = 2))
 
 def test_kv_cache():
     torch.manual_seed(0)
