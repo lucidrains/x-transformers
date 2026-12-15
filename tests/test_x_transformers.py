@@ -10,6 +10,7 @@ from einops import rearrange
 
 from x_transformers.x_transformers import (
     XTransformer,
+    ViTransformerWrapper,
     TransformerWrapper,
     Encoder,
     Decoder,
@@ -83,6 +84,46 @@ def test_readme():
 
     loss = model(src, tgt, mask = src_mask)
     loss.backward()
+
+@param('image_size, height, width', [(16, 16, 16), ((16, 24), 16, 24), ((24, 16), 24, 16)])
+def test_vision_transformer_image_size(image_size, height, width):
+    model = ViTransformerWrapper(
+        image_size = image_size,
+        patch_size = 4,
+        num_classes = 3,
+        attn_layers = Encoder(dim = 16, depth = 1, heads = 2)
+    )
+
+    images = torch.randn(2, 3, height, width)
+    logits, embeds = model(images, return_logits_and_embeddings = True)
+    num_patches = (height // 4) * (width // 4)
+    assert model.pos_embedding.shape == (1, num_patches, 16)
+    assert embeds.shape == (2, num_patches, 16)
+    assert logits.shape == (2, 3)
+
+@param('image_size', [(16, 24), (24, 16)])
+def test_vision_transformer_patch_grid(image_size):
+    model = ViTransformerWrapper(
+        image_size = image_size,
+        patch_size = 4,
+        attn_layers = Encoder(dim = 16, depth = 1, heads = 2)
+    )
+
+    height, width = image_size
+    smaller = torch.randn(2, 3, height // 2, width)
+    assert model(smaller, return_embeddings = True).shape == (2, 12, 16)
+
+    with pytest.raises(AssertionError, match = 'configured image size'):
+        model(torch.randn(2, 3, width, height))
+
+@param('image_size', [(17, 24), (16, 25)])
+def test_vision_transformer_indivisible_image_size(image_size):
+    with pytest.raises(AssertionError, match = 'divisible by the patch size'):
+        ViTransformerWrapper(
+            image_size = image_size,
+            patch_size = 4,
+            attn_layers = Encoder(dim = 16, depth = 1, heads = 2)
+        )
 
 def test_kv_cache():
     torch.manual_seed(0)

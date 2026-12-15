@@ -105,7 +105,7 @@ import torch
 from x_transformers import ViTransformerWrapper, Encoder
 
 model = ViTransformerWrapper(
-    image_size = 256,
+    image_size = (256, 384), # (height, width), or a single integer for square images
     patch_size = 32,
     num_classes = 1000,
     attn_layers = Encoder(
@@ -115,7 +115,7 @@ model = ViTransformerWrapper(
     )
 )
 
-img = torch.randn(1, 3, 256, 256)
+img = torch.randn(1, 3, 256, 384)
 model(img) # (1, 1000)
 ```
 
