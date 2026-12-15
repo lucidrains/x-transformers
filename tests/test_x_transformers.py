@@ -101,6 +101,21 @@ def test_vision_transformer_image_size(image_size, height, width):
     assert embeds.shape == (2, num_patches, 16)
     assert logits.shape == (2, 3)
 
+@param('image_size', [(16, 24), (24, 16)])
+def test_vision_transformer_patch_grid(image_size):
+    model = ViTransformerWrapper(
+        image_size = image_size,
+        patch_size = 4,
+        attn_layers = Encoder(dim = 16, depth = 1, heads = 2)
+    )
+
+    height, width = image_size
+    smaller = torch.randn(2, 3, height // 2, width)
+    assert model(smaller, return_embeddings = True).shape == (2, 12, 16)
+
+    with pytest.raises(AssertionError, match = 'configured image size'):
+        model(torch.randn(2, 3, width, height))
+
 @param('image_size', [(17, 24), (16, 25)])
 def test_vision_transformer_indivisible_image_size(image_size):
     with pytest.raises(AssertionError, match = 'divisible by the patch size'):

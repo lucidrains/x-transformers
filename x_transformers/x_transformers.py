@@ -4456,6 +4456,7 @@ class ViTransformerWrapper(Module):
         num_patches = (image_height // patch_size) * (image_width // patch_size)
         patch_dim = channels * patch_size ** 2
 
+        self.image_size = (image_height, image_width)
         self.patch_size = patch_size
 
         self.pos_embedding = nn.Parameter(torch.randn(1, num_patches, dim))
@@ -4486,6 +4487,9 @@ class ViTransformerWrapper(Module):
         return_logits_and_embeddings = False
     ):
         b, p = img.shape[0], self.patch_size
+        height, width = img.shape[-2:]
+        max_height, max_width = self.image_size
+        assert height <= max_height and width <= max_width, f'input dimensions {height} x {width} exceed the configured image size {max_height} x {max_width}'
 
         x = rearrange(img, 'b c (h p1) (w p2) -> b (h w) (p1 p2 c)', p1 = p, p2 = p)
         x = self.patch_to_embedding(x)
