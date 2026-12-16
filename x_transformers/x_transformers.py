@@ -22,6 +22,7 @@ from torch.nn.attention.flex_attention import BlockMask
 from loguru import logger
 
 from x_transformers.attend import Attend, Intermediates, pack_one, unpack_one, log_prob_from_hard_attend, default_device
+from x_transformers.hyperbolic_attend import HyperbolicAttend
 from x_transformers.causal_seq_cond import apply_scale_offset, SeqCondRouter
 
 import einx
@@ -2100,7 +2101,7 @@ class Attention(Module):
         value_rmsnorm = False,      # used in alphagenome and bytedance's GR3 for further stability
         l2_distance = False,
         hyperbolic = False,                         # https://arxiv.org/abs/2610.20009
-        hyperbolic_type: Literal['minkowski', 'geodesic', 'dot'] | None = None,
+        hyperbolic_type: Literal['minkowski', 'geodesic'] | None = None,
         hyperbolic_curvature = None,
         sigmoid = False,
         gumbel_softmax = False,
@@ -2109,6 +2110,7 @@ class Attention(Module):
         selective = False,
         cog_signed = False,
         custom_attn_fn: Callable | None = None,
+        custom_attend: Module | None = None,
         hybrid_module: Module | None = None,
         hybrid_mask_kwarg: str | None = None,
         hybrid_fold_axial_dim: int | None = None,
@@ -2385,45 +2387,55 @@ class Attention(Module):
 
         # attend class - includes core attention algorithm + talking heads
 
-        self.attend = Attend(
-            heads = heads,
-            kv_heads = (kv_heads - latent_rope_subheads) if exists(latent_rope_subheads) else kv_heads,
-            dim_head = dim_head,
-            causal = causal,
-            pre_talking_heads = pre_talking_heads,
-            post_talking_heads = post_talking_heads,
-            pre_scale_post_talking_heads = pre_scale_post_talking_heads,
-            dropout = dropout,
-            sparse_topk = sparse_topk,
-            sparse_topk_straight_through = sparse_topk_straight_through,
-            hard = hard,
-            qk_norm = qk_norm,
-            scale = qk_norm_scale if qk_norm else self.scale,
-            l2_distance = l2_distance,
-            hyperbolic = hyperbolic,
-            hyperbolic_type = hyperbolic_type,
-            hyperbolic_curvature = hyperbolic_curvature,
-            sigmoid = sigmoid,
-            gumbel_softmax = gumbel_softmax,
-            gumbel_softmax_temp = gumbel_softmax_temp,
-            gumbel_softmax_hard = gumbel_softmax_hard,
-            selective = selective,
-            cog_signed = cog_signed,
-            custom_attn_fn = custom_attn_fn,
-            add_zero_kv = add_zero_kv,
-            head_learned_sink = head_learned_sink and not head_learned_sink_input_dependent,
-            flash = flash,
-            softclamp_logits = softclamp_logits,
-            logit_softclamp_value = logit_softclamp_value,
-            cope = cope,
-            onnxable = onnxable,
-            inverted_attention = inverted_attention,
-            sdp_kwargs = attend_sdp_kwargs,
-            flash_pack_seq=flash_pack_seq,
-        )
+        if exists(custom_attend):
+            self.attend = deepcopy(custom_attend)
+        elif hyperbolic or exists(hyperbolic_type):
+            assert not l2_distance
+            self.attend = HyperbolicAttend(
+                heads = heads,
+                dim_head = dim_head,
+                kv_heads = (kv_heads - latent_rope_subheads) if exists(latent_rope_subheads) else kv_heads,
+                mode = default(hyperbolic_type, 'minkowski'),
+                curvature = hyperbolic_curvature,
+                scale = qk_norm_scale if qk_norm else None,
+                causal = causal,
+                dropout = dropout,
+            )
+        else:
+            self.attend = Attend(
+                heads = heads,
+                causal = causal,
+                pre_talking_heads = pre_talking_heads,
+                post_talking_heads = post_talking_heads,
+                pre_scale_post_talking_heads = pre_scale_post_talking_heads,
+                dropout = dropout,
+                sparse_topk = sparse_topk,
+                sparse_topk_straight_through = sparse_topk_straight_through,
+                hard = hard,
+                qk_norm = qk_norm,
+                scale = qk_norm_scale if qk_norm else self.scale,
+                l2_distance = l2_distance,
+                sigmoid = sigmoid,
+                gumbel_softmax = gumbel_softmax,
+                gumbel_softmax_temp = gumbel_softmax_temp,
+                gumbel_softmax_hard = gumbel_softmax_hard,
+                selective = selective,
+                cog_signed = cog_signed,
+                custom_attn_fn = custom_attn_fn,
+                add_zero_kv = add_zero_kv,
+                head_learned_sink = head_learned_sink and not head_learned_sink_input_dependent,
+                flash = flash,
+                softclamp_logits = softclamp_logits,
+                logit_softclamp_value = logit_softclamp_value,
+                cope = cope,
+                onnxable = onnxable,
+                inverted_attention = inverted_attention,
+                sdp_kwargs = attend_sdp_kwargs,
+                flash_pack_seq = flash_pack_seq,
+            )
 
         can_share_qk = (
-            self.attend.share_qk_proj
+            getattr(self.attend, 'share_qk_proj', False)
             and not exists(dim_context)
             and not exists(latent_rope_subheads)
             and dim_q_input == dim_kv_input
@@ -2705,7 +2717,8 @@ class Attention(Module):
         k = q if same_qk else self.split_k_heads(k)
         v = self.split_v_heads(v)
 
-        q, k = self.attend.transform_qk(q, k)
+        if hasattr(self.attend, 'transform_qk'):
+            q, k = self.attend.transform_qk(q, k)
 
         # take care of decoupled rope from multi-latent attention
 
@@ -2954,7 +2967,7 @@ class Attention(Module):
         num_unrotated_kv = num_prefix_kv if is_qkvo else 0
         split_qkvo_values = num_unrotated_kv > 0
 
-        out, intermediates = self.attend(
+        out = self.attend(
             q, k, v,
             mask = final_attn_mask,
             attn_bias = attn_bias,
@@ -2966,6 +2979,8 @@ class Attention(Module):
             causal = causal,
             num_unrotated_kv = num_unrotated_kv,
         )
+
+        out, intermediates = (out, Intermediates()) if is_tensor(out) else out
 
         # inverse-rotate only values that were rotated forward
 

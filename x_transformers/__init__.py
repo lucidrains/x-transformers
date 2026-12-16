@@ -52,4 +52,13 @@ from x_transformers.causal_seq_cond import (
 
 from x_transformers.entropy_based_tokenizer import EntropyBasedTokenizer
 
+from x_transformers.attend import (
+    Attend,
+    Intermediates
+)
+
+from x_transformers.hyperbolic_attend import (
+    HyperbolicAttend
+)
+
 from x_transformers.flung import Flung

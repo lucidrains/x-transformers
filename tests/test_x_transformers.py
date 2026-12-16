@@ -400,7 +400,7 @@ def test_l2_distance(attn_one_kv_head, attn_qk_norm_dim_scale):
 
     model(x)
 
-@param('attn_hyperbolic_type', ('minkowski', 'geodesic', 'dot'))
+@param('attn_hyperbolic_type', ('minkowski', 'geodesic'))
 @param('attn_one_kv_head', (True, False))
 @param('attn_flash', (False, True))
 def test_hyperbolic(attn_hyperbolic_type, attn_one_kv_head, attn_flash):
@@ -428,6 +428,82 @@ def test_hyperbolic_geodesic_attn():
     x = torch.randn(2, 32, 128)
     out = attn(x)
     assert out.shape == x.shape
+
+def test_custom_attend_hyperbolic():
+    from x_transformers import HyperbolicAttend
+
+    attend = HyperbolicAttend(heads = 4, dim_head = 32)
+
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 64,
+        attn_layers = Decoder(
+            dim = 128,
+            depth = 2,
+            heads = 4,
+            attn_dim_head = 32,
+            rotary_pos_emb = True,
+            attn_custom_attend = attend
+        )
+    )
+
+    attends = [layer.attend for _, layer, _ in model.attn_layers.layers if isinstance(layer, Attention)]
+    assert attends[0] is not attends[1] and attends[0] is not attend
+    assert attends[0].q_weight is not attends[1].q_weight
+
+    x = torch.randint(0, 256, (2, 32))
+    logits = model(x)
+    logits.sum().backward()
+
+    assert all(a.log_scale.grad is not None for a in attends)
+
+def test_custom_attend_fisher_rao():
+    from einops import einsum
+    from x_transformers.attend import create_causal_mask
+
+    class FisherRaoAttend(Module):
+        def __init__(self, heads):
+            super().__init__()
+            self.scale = nn.Parameter(torch.full((1, heads, 1, 1), 4.))
+
+        def forward(self, q, k, v, causal = False, **kwargs):
+            q, k = (F.rms_norm(t, (t.shape[-1],)) for t in (q, k))
+            q, k = (t.softmax(dim = -1).clamp(min = 1e-5).sqrt() for t in (q, k))
+
+            fidelity = einsum(q, k, 'b h i d, b h j d -> b h i j').clamp(max = 1. - 1e-5)
+            sim = -2. * fidelity.acos() * self.scale
+
+            if causal:
+                i, j = sim.shape[-2:]
+                causal_mask = create_causal_mask(i, j, device = q.device)
+                sim = sim.masked_fill(causal_mask, -torch.finfo(sim.dtype).max)
+
+            attn = sim.softmax(dim = -1)
+            return einsum(attn, v, 'b h i j, b h j d -> b h i d')
+
+    attend = FisherRaoAttend(heads = 4)
+
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 64,
+        attn_layers = Decoder(
+            dim = 128,
+            depth = 2,
+            heads = 4,
+            attn_dim_head = 32,
+            attn_custom_attend = attend
+        )
+    )
+
+    attends = [layer.attend for _, layer, _ in model.attn_layers.layers if isinstance(layer, Attention)]
+    assert attends[0] is not attends[1] and attends[0] is not attend
+    assert attends[0].scale is not attends[1].scale
+
+    x = torch.randint(0, 256, (2, 32))
+    logits = model(x)
+    logits.sum().backward()
+
+    assert all(a.scale.grad is not None for a in attends)
 
 def test_reinject_input():
 
