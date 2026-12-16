@@ -1,6 +1,7 @@
 from __future__ import annotations
 from math import ceil
-from functools import reduce
+from functools import partial, reduce
+from itertools import islice
 from contextlib import nullcontext
 
 import torch
@@ -12,7 +13,7 @@ from torch.func import functional_call, vmap
 from einops import rearrange, repeat, pack, unpack
 from x_transformers.autoregressive_wrapper import top_p, top_k, eval_decorator, cast_tuple
 
-from torch_einops_utils import masked_mean, mask_after, maybe, tree_map_tensor, cross_entropy
+from torch_einops_utils import masked_mean, mask_after, maybe, pad_right_ndim_to, tree_map_tensor, cross_entropy
 from torch_einops_utils.device import module_device
 
 # helper functions
@@ -53,6 +54,11 @@ def pack_one_with_inverse(t, pattern):
 
 def transpose(t):
     return rearrange(t, '... i j -> ... j i')
+
+def clip_grad_norm_per_batch(g, max_norm):
+    g_norm = rearrange(g, 'b ... -> b (...)').norm(dim = -1)
+    scale = max_norm / g_norm.clamp(min = max_norm)
+    return g * pad_right_ndim_to(scale, g.ndim)
 
 # Muon update rule (Newton-Schulz) - Keller Jordan et al.
 
@@ -193,9 +199,11 @@ class TTTModuleWrapper(Module):
         super().__init__()
         self.module = module
         self.batch_params = None
+        self.init_batch_params = None
 
     def reset(self):
         self.batch_params = None
+        self.init_batch_params = None
 
     @staticmethod
     def reset_all(module):
@@ -211,6 +219,24 @@ class TTTModuleWrapper(Module):
             return functional_call(self.module, params, args_single, kwargs)
 
         return vmap(call_single)(self.batch_params, *args)
+
+class TTTDataGate(Module):
+    """ predicts per-batch, per-target multipliers in (0, 2) for ttt learning rate and weight decay """
+
+    def __init__(self, dim, num_targets):
+        super().__init__()
+        self.norm = nn.LayerNorm(dim)
+        self.proj = nn.Linear(dim + 1, num_targets * 2)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+
+    def forward(self, intermediates, loss_per_batch, mask = None):
+        h = self.norm(intermediates.last_layer_hiddens)
+        h = masked_mean(h, mask, dim = 1)
+
+        feat, _ = pack((h, loss_per_batch.detach()), 'b *')
+        gates = 2. * self.proj(feat).sigmoid() # initialized at 1.0
+        return gates.chunk(2, dim = -1)
 
 # custom TTT loss modules
 
@@ -318,6 +344,10 @@ class XLAutoregressiveWrapper(Module):
         ttt_module_paths = tuple(),
         ttt_lr = 1e-3,
         ttt_wd = 0.01,
+        ttt_decay_to_init = True,
+        ttt_learn_lr_wd = False,
+        ttt_data_gated_lr_wd = False,
+        ttt_grad_clip: float | None = None,
         ttt_use_muon = False,
         ttt_muon_steps = 5,
         ttt_muon_lr = 1e-2,
@@ -339,15 +369,18 @@ class XLAutoregressiveWrapper(Module):
 
         self.ttt_lr = ttt_lr
         self.ttt_wd = ttt_wd
+        self.ttt_decay_to_init = ttt_decay_to_init
+        self.ttt_grad_clip = ttt_grad_clip
         self.ttt_use_muon = ttt_use_muon
         self.ttt_muon_steps = ttt_muon_steps
         self.ttt_muon_lr = ttt_muon_lr
         self.ttt_custom_loss_module = ttt_custom_loss_module
 
+        dim = getattr(getattr(net, 'attn_layers', None), 'dim', None)
+
         if ttt_next_latent_loss:
             assert not exists(ttt_custom_loss_module), 'ttt_custom_loss_module and ttt_next_latent_loss cannot both be set'
 
-            dim = getattr(getattr(net, 'attn_layers', None), 'dim', None)
             assert exists(dim), 'the model must have an attn_layers.dim attribute to derive the dimension for the next latent prediction loss'
 
             self.ttt_custom_loss_module = TTTNextLatentPredictionLoss(dim = dim)
@@ -418,6 +451,21 @@ class XLAutoregressiveWrapper(Module):
         if self.has_ttt:
             assert tbptt_steps > 1, 'tbptt_steps must be greater than 1 if ttt is turned on'
 
+        self.ttt_learned_log_lr_wd = None
+
+        if ttt_learn_lr_wd and self.has_ttt:
+            num_ttt_params = sum(
+                len(list(self.ttt_wrappers[tgt].module.parameters()))
+                for _, tgt in self.ttt_paths_map
+            )
+            self.ttt_learned_log_lr_wd = nn.Parameter(torch.zeros(2, num_ttt_params))
+
+        self.ttt_gate = None
+
+        if ttt_data_gated_lr_wd and self.has_ttt:
+            assert exists(dim), 'the model must have an attn_layers.dim attribute to derive the dimension for data-gated ttt'
+            self.ttt_gate = TTTDataGate(dim = dim, num_targets = len(self.ttt_paths_map))
+
     @property
     def has_ttt(self):
         return len(self.ttt_wrappers) > 0
@@ -427,10 +475,12 @@ class XLAutoregressiveWrapper(Module):
             return
 
         for wrapper in self.ttt_wrappers.values():
-            wrapper.batch_params = tree_map_tensor(
+            batch_params = tree_map_tensor(
                 lambda t: repeat_batch(t, batch).requires_grad_(),
                 dict(wrapper.module.named_parameters())
             )
+            wrapper.batch_params = batch_params
+            wrapper.init_batch_params = batch_params
 
     def update_ttt(
         self,
@@ -460,6 +510,12 @@ class XLAutoregressiveWrapper(Module):
 
             loss_t_per_batch = masked_mean(loss_t, mask, dim = -1)
 
+        lr_gates = wd_gates = None
+
+        if exists(self.ttt_gate):
+            assert exists(intermediates), 'intermediates must be passed to update_ttt when using ttt_data_gated_lr_wd'
+            lr_gates, wd_gates = self.ttt_gate(intermediates, loss_t_per_batch, mask = mask)
+
         # gather all batch parameters for source modules
 
         all_batch_params = [
@@ -480,41 +536,73 @@ class XLAutoregressiveWrapper(Module):
 
         # update target parameters with source gradients
 
-        grad_idx = 0
+        learned_lr_scale, learned_wd_scale = (
+            self.ttt_learned_log_lr_wd.clamp(-4., 4.).exp()
+            if exists(self.ttt_learned_log_lr_wd) else (None, None)
+        )
 
-        for source_path, target_path in self.ttt_paths_map:
+        maybe_clip = maybe(partial(clip_grad_norm_per_batch, max_norm = self.ttt_grad_clip)) if exists(self.ttt_grad_clip) else None
+        maybe_muon = maybe(partial(newtonschulz5, steps = self.ttt_muon_steps), default = (None, False)) if self.ttt_use_muon else None
+
+        grads_iter = iter(grads)
+        param_idx = 0
+
+        for target_idx, (source_path, target_path) in enumerate(self.ttt_paths_map):
             source_wrapper = self.ttt_wrappers[source_path]
             target_wrapper = self.ttt_wrappers[target_path]
 
             num_params = len(source_wrapper.batch_params)
-            wrapper_grads = grads[grad_idx : grad_idx + num_params]
-            grad_idx += num_params
+            assert num_params == len(target_wrapper.batch_params), f'source module {source_path} and target module {target_path} must have the same number of parameters'
 
-            assert len(source_wrapper.batch_params) == len(target_wrapper.batch_params), f'source module {source_path} and target module {target_path} must have the same number of parameters'
+            if num_params == 0:
+                continue
 
-            # maybe muon
+            wrapper_grads = tuple(islice(grads_iter, num_params))
 
-            if self.ttt_use_muon:
-                muon_results = [newtonschulz5(g, steps = self.ttt_muon_steps) if exists(g) else (None, False) for g in wrapper_grads]
-                wrapper_grads, is_muon_grads = tuple(zip(*muon_results))
+            if exists(maybe_clip):
+                wrapper_grads = tuple(map(maybe_clip, wrapper_grads))
+
+            if exists(maybe_muon):
+                wrapper_grads, is_muon_grads = zip(*map(maybe_muon, wrapper_grads))
             else:
-                is_muon_grads = (False,) * len(wrapper_grads)
+                is_muon_grads = (False,) * num_params
+
+            lr_gate = lr_gates[:, target_idx] if exists(lr_gates) else None
+            wd_gate = wd_gates[:, target_idx] if exists(wd_gates) else None
 
             # update test-time trained parameters
 
             new_batch_params = dict()
 
-            for (src_name, src_param), (tgt_name, tgt_param), grad, is_muon_grad in zip(source_wrapper.batch_params.items(), target_wrapper.batch_params.items(), wrapper_grads, is_muon_grads):
+            for (src_name, src_param), (tgt_name, tgt_param), init_param, grad, is_muon_grad in zip(
+                source_wrapper.batch_params.items(),
+                target_wrapper.batch_params.items(),
+                target_wrapper.init_batch_params.values(),
+                wrapper_grads,
+                is_muon_grads
+            ):
                 assert src_param.shape == tgt_param.shape, f'source parameter {source_path}.{src_name} (shape {src_param.shape}) and target parameter {target_path}.{tgt_name} (shape {tgt_param.shape}) must have the exact same shape'
 
                 if exists(grad):
                     lr = self.ttt_muon_lr if is_muon_grad else self.ttt_lr
-                    tgt_param = tgt_param - lr * grad - lr * self.ttt_wd * tgt_param
+                    wd = self.ttt_wd
+
+                    if exists(learned_lr_scale):
+                        lr = lr * learned_lr_scale[param_idx]
+                        wd = wd * learned_wd_scale[param_idx]
+
+                    if exists(lr_gate):
+                        lr = lr * pad_right_ndim_to(lr_gate, tgt_param.ndim)
+                        wd = wd * pad_right_ndim_to(wd_gate, tgt_param.ndim)
+
+                    decay_target = (tgt_param - init_param) if self.ttt_decay_to_init else tgt_param
+                    tgt_param = tgt_param - lr * grad - lr * wd * decay_target
 
                 if not create_graph:
                     tgt_param = tgt_param.detach().requires_grad_()
 
                 new_batch_params[tgt_name] = tgt_param
+                param_idx += 1
 
             target_wrapper.batch_params = new_batch_params
 
