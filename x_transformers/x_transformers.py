@@ -2466,7 +2466,7 @@ class Attention(Module):
         # maybe learned value residual mixer per token
 
         self.to_value_residual_mix = nn.Sequential(
-            nn.Linear(dim, heads),
+            nn.Linear(dim, kv_heads),
             nn.Sigmoid(),
             Rearrange('b n h -> b h n 1')
         ) if learned_value_residual_mix else always(0.5)
