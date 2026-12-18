@@ -54,11 +54,25 @@ from x_transformers.entropy_based_tokenizer import EntropyBasedTokenizer
 
 from x_transformers.attend import (
     Attend,
-    Intermediates
+    Intermediates,
+    tri_dao_flash_attn
 )
 
 from x_transformers.hyperbolic_attend import (
     HyperbolicAttend
+)
+
+from x_transformers.lucid_attend import (
+    LucidAttend,
+    LucidPreconditioner,
+    lucid_kernel,
+    lucid_precondition
+)
+
+from x_transformers.mps_flash import (
+    is_mps_flash_available,
+    mps_flash_attention,
+    mps_lucid_attention
 )
 
 from x_transformers.flung import Flung

@@ -2993,4 +2993,16 @@ ids_out, num_out, is_number_mask = model.generate(start_ids, start_nums, 17)
 }
 ```
 
+```bibtex
+@misc{duvvuri2026lucid,
+    title         = {LUCID: Attention with Preconditioned Representations},
+    author        = {Sai Surya Duvvuri and Nirmal Patel and Nilesh Gupta and Inderjit S. Dhillon},
+    year          = {2026},
+    eprint        = {2602.10410},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.LG},
+    url           = {https://arxiv.org/abs/2602.10410}
+}
+```
+
 *solve intelligence... then use that to solve everything else.* - Demis Hassabis

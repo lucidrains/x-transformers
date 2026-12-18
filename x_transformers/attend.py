@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from functools import partial, lru_cache, wraps
+import inspect
+import os
 from typing import Tuple, Callable
 
 import torch
@@ -14,7 +16,15 @@ from packaging import version
 from dataclasses import dataclass
 
 from einops import rearrange, repeat, pack, unpack
-from torch_einops_utils.shape import shape
+from torch_einops_utils.shape import shape, size, is_shape
+
+from x_transformers.mps_flash import (
+    assert_mps_flash_available,
+    can_use_mps_flash,
+    is_mps_flash_available,
+    mps_flash_attention,
+    mps_lucid_attention
+)
 
 # constants
 
@@ -193,6 +203,176 @@ def onnx_create_causal_mask(i, j, device):
     causal_mask = F.pad(causal_mask, (j - i, 0), value = False)
     return causal_mask
 
+# pluggable flash attention adapters (Tri Dao FA2 / FA3 / FA4, Triton, MPS, custom backends)
+
+def inspect_fn_params(fn):
+    target = fn.forward if isinstance(fn, Module) else fn
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return {}, True
+
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return params, has_var_kw
+
+def pick_param(params, has_var_kw, *names):
+    for name in names:
+        if name in params:
+            return name
+    return names[0] if has_var_kw else None
+
+def expand_kv(k, v, heads):
+    if is_shape(k, 'b n d'):
+        return tuple(repeat(t, 'b n d -> b h n d', h = heads) for t in (k, v))
+
+    kv_heads = size(k, 'b [h] n d')
+    if kv_heads < heads:
+        return tuple(repeat(t, 'b kvh n d -> b (r kvh) n d', r = heads // kv_heads) for t in (k, v))
+
+    return k, v
+
+def assert_flash_fn_available(fn):
+    if fn in (mps_flash_attention, mps_lucid_attention):
+        assert_mps_flash_available()
+        return
+
+    module_names = tuple((getattr(obj, '__module__', '') or '') for obj in (fn, type(fn)))
+
+    if any(name.startswith(('flash_attn', 'flashinfer', 'sageattention')) for name in module_names):
+        assert torch.cuda.is_available(), 'CUDA is required for CUDA flash attention backends'
+
+    if any(name.startswith('triton') for name in module_names):
+        has_gpu = torch.cuda.is_available() or (hasattr(torch, 'xpu') and torch.xpu.is_available())
+        assert has_gpu or os.environ.get('TRITON_INTERPRET') == '1', 'CUDA / ROCm / XPU (or TRITON_INTERPRET=1) is required for Triton flash attention'
+
+def import_tri_dao_flash_attn():
+    for module_name in ('flash_attn.cute', 'flash_attn_interface', 'flash_attn'):
+        try:
+            return getattr(__import__(module_name, fromlist = ['flash_attn_func']), 'flash_attn_func')
+        except (ImportError, AttributeError):
+            continue
+
+    raise AssertionError('could not import flash_attn_func from flash_attn.cute (FA4), flash_attn_interface (FA3), or flash_attn (FA2)')
+
+def tri_dao_flash_attn(fn: Callable | None = None, require_cuda: bool | None = None):
+    """ adapts Tri Dao's flash_attn_func (FA2 / FA3 / FA4) from (b, n, h, d) to x-transformers' (b, h, n, d) """
+    require_cuda = default(require_cuda, not exists(fn) or (getattr(fn, '__module__', '') or '').startswith('flash_attn'))
+
+    if require_cuda:
+        assert torch.cuda.is_available(), 'CUDA is required for Tri Dao flash attention'
+
+    if not exists(fn):
+        fn = import_tri_dao_flash_attn()
+    params, has_var_kw = inspect_fn_params(fn)
+
+    def accepts(name):
+        return name in params or has_var_kw
+
+    def wrapped(
+        q, k, v,
+        *,
+        causal = False,
+        scale = None,
+        dropout_p = 0.,
+        softclamp_value = None,
+        window_size = None
+    ):
+        if require_cuda:
+            assert q.is_cuda and k.is_cuda and v.is_cuda, f'Tri Dao flash attention expects CUDA tensors, got {q.device}'
+
+        q, k, v = tuple(rearrange(t, 'b h n d -> b n h d') for t in (q, k, v))
+        kwargs = dict(causal = causal)
+
+        if exists(scale) and accepts('softmax_scale'):
+            kwargs['softmax_scale'] = scale
+
+        assert accepts('dropout_p') or dropout_p == 0., 'supplied Tri Dao flash_attn_func does not support dropout_p > 0'
+        if accepts('dropout_p'):
+            kwargs['dropout_p'] = dropout_p
+
+        if exists(softclamp_value) and softclamp_value > 0.:
+            assert accepts('softcap'), 'supplied Tri Dao flash_attn_func does not support softcap'
+            kwargs['softcap'] = softclamp_value
+
+        if exists(window_size):
+            assert accepts('window_size'), 'supplied Tri Dao flash_attn_func does not support window_size'
+            kwargs['window_size'] = (window_size - 1, 0) if isinstance(window_size, int) else window_size
+
+        out = fn(q, k, v, **kwargs)
+        out = out[0] if isinstance(out, tuple) else out
+        return rearrange(out, 'b n h d -> b h n d')
+
+    return wrapped
+
+def call_flash_fn(
+    fn, params, has_var_kw,
+    q, k, v,
+    *,
+    heads,
+    causal = False,
+    scale = None,
+    dropout_p = 0.,
+    mask = None,
+    attn_bias = None,
+    softclamp_value = None,
+    sink_logits = None,
+    pre_talking_heads = None,
+    post_talking_heads = None,
+    pre_scale_post_talking_heads = None
+):
+    supports_gqa_mod = 'gqa_mod_layout' in params
+
+    if not supports_gqa_mod:
+        k, v = expand_kv(k, v, heads)
+
+    attn_scale = default(scale, size(q, 'b h n [d]') ** -0.5)
+    kwargs = dict()
+
+    causal_key = pick_param(params, has_var_kw, 'causal', 'is_causal')
+    assert exists(causal_key) or not causal, 'custom flash_fn does not accept causal or is_causal'
+    if exists(causal_key):
+        kwargs[causal_key] = causal
+
+    scale_key = pick_param(params, has_var_kw, 'scale', 'softmax_scale', 'sm_scale')
+    if exists(scale_key):
+        kwargs[scale_key] = attn_scale
+    elif exists(scale):
+        q = q * (scale / (size(q, 'b h n [d]') ** -0.5))
+
+    dropout_key = pick_param(params, has_var_kw, 'dropout_p', 'dropout')
+    assert exists(dropout_key) or dropout_p == 0., 'custom flash_fn does not accept dropout'
+    if exists(dropout_key):
+        kwargs[dropout_key] = dropout_p
+
+    if supports_gqa_mod:
+        kwargs['gqa_mod_layout'] = True
+
+    optional_args = (
+        (mask,                         'mask',                         ('key_mask', 'mask', 'attn_mask')),
+        (attn_bias,                    'attn_bias',                    ('attn_bias',)),
+        (softclamp_value,              'softclamp',                    ('softclamp_value', 'softcap')),
+        (sink_logits,                  'sink_logits',                  ('sink_logits',)),
+        (pre_talking_heads,            'pre_talking_heads',            ('pre_talking_heads',)),
+        (post_talking_heads,           'post_talking_heads',           ('post_talking_heads',)),
+        (pre_scale_post_talking_heads, 'pre_scale_post_talking_heads', ('pre_scale_post_talking_heads',))
+    )
+
+    for value, label, names in optional_args:
+        if not exists(value):
+            continue
+
+        param_key = pick_param(params, has_var_kw, *names)
+        assert exists(param_key), f'custom flash_fn does not accept {label}'
+        kwargs[param_key] = value
+
+    out = fn(q, k, v, **kwargs)
+
+    if not isinstance(out, tuple):
+        return out, Intermediates()
+
+    intermediates = out[1] if len(out) > 1 and isinstance(out[1], Intermediates) else Intermediates()
+    return out[0], intermediates
+
 # main class
 
 class Attend(Module):
@@ -217,6 +397,7 @@ class Attend(Module):
         cog_signed = False,
         custom_attn_fn: Callable | None = None,
         flash = False,
+        flash_fn: Callable | None = None,
         softclamp_logits = False,
         logit_softclamp_value = 50.,
         add_zero_kv = False,
@@ -235,6 +416,14 @@ class Attend(Module):
     ):
         super().__init__()
         self.scale = scale
+
+        flash = flash or exists(flash_fn)
+
+        if exists(flash_fn):
+            assert_flash_fn_available(flash_fn)
+
+        self.flash_fn = flash_fn
+        self.flash_fn_params, self.flash_fn_has_var_kw = inspect_fn_params(flash_fn) if exists(flash_fn) else ({}, False)
 
         # causal related
 
@@ -276,7 +465,11 @@ class Attend(Module):
 
         # talking heads
 
-        assert not (flash and (pre_talking_heads or post_talking_heads or pre_scale_post_talking_heads)), 'talking heads not compatible with flash attention'
+        auto_mps = not exists(self.flash_fn) and is_mps_flash_available()
+
+        self.has_talking_heads = pre_talking_heads or post_talking_heads or pre_scale_post_talking_heads
+        supports_flash_talking_heads = auto_mps or exists(pick_param(self.flash_fn_params, self.flash_fn_has_var_kw, 'pre_talking_heads'))
+        assert not (flash and self.has_talking_heads and not supports_flash_talking_heads), 'talking heads not supported for this flash attention backend'
 
         self.pre_softmax_talking_heads = nn.Conv2d(heads, heads, 1, bias = False) if pre_talking_heads else None
         self.post_softmax_talking_heads = nn.Conv2d(heads, heads, 1, bias = False) if post_talking_heads else None
@@ -315,15 +508,17 @@ class Attend(Module):
 
         # learned sink concatted pre-softmax, working solution from gpt-oss
 
-        assert not (head_learned_sink and flash), f'not supported for flash attention yet'
+        supports_flash_sink = auto_mps or exists(pick_param(self.flash_fn_params, self.flash_fn_has_var_kw, 'sink_logits'))
+        assert not (head_learned_sink and flash and not supports_flash_sink), 'head_learned_sink not supported for this flash attention backend'
 
         self.head_learned_sink = head_learned_sink
         self.head_attn_sink = Parameter(torch.zeros(heads)) if head_learned_sink else None
 
         # soft clamp attention logit value
 
+        supports_flash_softclamp = auto_mps or exists(pick_param(self.flash_fn_params, self.flash_fn_has_var_kw, 'softclamp_value', 'softcap'))
         if softclamp_logits:
-            assert not flash, 'flash attention not compatible with logit softclamp value yet'
+            assert not (flash and not supports_flash_softclamp), 'logit softclamp not supported for this flash attention backend'
             assert logit_softclamp_value > 0.
 
         self.softclamp_logits = softclamp_logits
@@ -343,6 +538,7 @@ class Attend(Module):
 
         if self.flash:
             if self.flash_pack_seq:
+                assert torch.cuda.is_available(), 'CUDA is required for flash_pack_seq'
                 try:
                     from flash_attn import flash_attn_varlen_func
                     self.flash_attn_varlen_func = flash_attn_varlen_func
@@ -366,21 +562,29 @@ class Attend(Module):
             else:
                 self.sdp_context_manager = partial(torch.backends.cuda.sdp_kernel, **sdp_kwargs)
 
+    def get_talking_heads_weights(self):
+        def conv_weight(conv):
+            return rearrange(conv.weight, 'h1 h2 1 1 -> h1 h2') if exists(conv) else None
+
+        pre_w = conv_weight(self.pre_softmax_talking_heads)
+        post_w = conv_weight(self.post_softmax_talking_heads)
+        pre_scale_post_w = conv_weight(self.pre_scale_post_talking_heads)
+
+        if exists(pre_w):
+            pre_w = pre_w + torch.eye(size(pre_w, '[h] _'), device = pre_w.device, dtype = pre_w.dtype)
+
+        return pre_w, post_w, pre_scale_post_w
+
     def flash_attn(
         self,
         q, k, v,
         mask = None,
         attn_bias = None,
+        sink_logits = None,
         flash_pack_seq_kwargs = None,
         causal = None,
     ):
         batch, heads, q_len, _, k_len, device = *q.shape, k.shape[-2], q.device
-
-        if k.ndim == 3:
-            k = repeat(k, 'b ... -> b h ...', h = q.shape[1])
-
-        if v.ndim == 3:
-            v = repeat(v, 'b ... -> b h ...', h = q.shape[1])
 
         # handle maybe l2 distance
 
@@ -393,10 +597,6 @@ class Attend(Module):
             q = cat((2 * q, q_norm_sq), dim = -1)
             q = F.pad(q, (0, 1), value = -1.)
 
-        if exists(self.scale):
-            default_scale = q.shape[-1] ** -0.5
-            q = q * (self.scale / default_scale)
-
         causal = default(causal, self.causal)
 
         # in the case of kv caching with one token (q_len == 1), just turn off causal masking
@@ -404,6 +604,61 @@ class Attend(Module):
 
         if q_len == 1 and causal:
             causal = False
+
+        pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads = self.get_talking_heads_weights()
+
+        # custom pluggable flash attention backend (Tri Dao FA2/3/4 via tri_dao_flash_attn, Triton, MPS, etc.)
+
+        if exists(self.flash_fn) and self.flash_fn is not F.scaled_dot_product_attention:
+            return call_flash_fn(
+                self.flash_fn, self.flash_fn_params, self.flash_fn_has_var_kw,
+                q, k, v,
+                heads = heads,
+                causal = causal,
+                scale = self.scale,
+                dropout_p = self.dropout if self.training else 0.,
+                mask = mask,
+                attn_bias = attn_bias,
+                softclamp_value = self.logit_softclamp_value if self.softclamp_logits else None,
+                sink_logits = default(sink_logits, self.head_attn_sink),
+                pre_talking_heads = pre_talking_heads,
+                post_talking_heads = post_talking_heads,
+                pre_scale_post_talking_heads = pre_scale_post_talking_heads
+            )
+
+        # native metal flash attention 2/3/4 on apple silicon mps
+
+        needs_grad = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
+        resolved_sink = default(sink_logits, self.head_attn_sink)
+        has_mps_only_feature = self.has_talking_heads or self.softclamp_logits or exists(resolved_sink)
+
+        if (
+            not exists(self.flash_fn)
+            and not self.flash_pack_seq
+            and can_use_mps_flash(q, k, v, mask = mask, attn_bias = attn_bias, dropout = self.dropout, training = self.training, talking_heads = self.has_talking_heads)
+            and (needs_grad or exists(mask) or q_len > 1 or has_mps_only_feature)
+        ):
+            out = mps_flash_attention(
+                q, k, v,
+                causal = causal,
+                scale = self.scale,
+                key_mask = mask,
+                softclamp_value = self.logit_softclamp_value if self.softclamp_logits else None,
+                sink_logits = resolved_sink,
+                gqa_mod_layout = True,
+                pre_talking_heads = pre_talking_heads,
+                post_talking_heads = post_talking_heads,
+                pre_scale_post_talking_heads = pre_scale_post_talking_heads
+            )
+            return out, Intermediates()
+
+        assert not has_mps_only_feature, 'talking heads, softclamp, and sink logits with flash = True require MPS flash attention or a compatible flash_fn'
+
+        k, v = expand_kv(k, v, heads)
+
+        if exists(self.scale):
+            default_scale = q.shape[-1] ** -0.5
+            q = q * (self.scale / default_scale)
 
         # expand key padding mask
 
@@ -537,10 +792,19 @@ class Attend(Module):
             causal = False
 
         # handle grouped multi-query attention
+        # keep kv heads compact when the flash backend supports modulo GQA natively with zero copies
+
+        native_gqa = (
+            self.flash
+            and not is_block_mask
+            and not exists(attn_delta)
+            and num_unrotated_kv == 0
+            and ((not exists(self.flash_fn) and device.type == 'mps') or 'gqa_mod_layout' in self.flash_fn_params)
+        )
 
         if kv_heads == 1:
             k, v = tuple(rearrange(t, 'b 1 n d -> b n d') for t in (k, v))
-        elif kv_heads < heads:
+        elif kv_heads < heads and not native_gqa:
             k, v = tuple(repeat(t, 'b kvh n d -> b (r kvh) n d', r = heads // kv_heads) for t in (k, v))
 
         # handle flex attention BlockMask
@@ -572,7 +836,7 @@ class Attend(Module):
 
         if self.flash and not exists(attn_delta) and num_unrotated_kv == 0:
             assert not exists(prev_attn), 'residual attention not compatible with flash attention'
-            return self.flash_attn(q, k, v, mask = mask, attn_bias = attn_bias, flash_pack_seq_kwargs = flash_pack_seq_kwargs)
+            return self.flash_attn(q, k, v, mask = mask, attn_bias = attn_bias, sink_logits = sink_logits, flash_pack_seq_kwargs = flash_pack_seq_kwargs, causal = causal)
 
         kv_einsum_eq = 'b j d' if k.ndim == 3 else 'b h j d'
 

@@ -1,0 +1,619 @@
+import pytest
+param = pytest.mark.parametrize
+
+import torch
+from einops import rearrange
+from torch_einops_utils.shape import shape
+
+from x_transformers import Attend, CrossAttender, Decoder, Encoder, TransformerWrapper
+from x_transformers.attend import exists
+from x_transformers.lucid_attend import lucid_precondition_torch
+from x_transformers.mps_flash import (
+    is_mps_flash_available,
+    mps_flash_attention,
+    mps_lucid_attention,
+    mps_lucid_decode,
+    mps_lucid_precondition
+)
+
+pytestmark = pytest.mark.skipif(
+    not is_mps_flash_available(),
+    reason = 'MPS with torch.mps.compile_shader not available'
+)
+
+DTYPE_TOLS = {
+    torch.float32:  1e-4,
+    torch.float16:  5e-3,
+    torch.bfloat16: 5e-2,
+}
+
+def make_qkv(batch, heads, kv_heads, seq_len, dim_qk, dim_v = None, dtype = torch.float32):
+    dim_v = dim_qk if not exists(dim_v) else dim_v
+    q = torch.randn(batch, heads, seq_len, dim_qk, device = 'mps', dtype = dtype, requires_grad = True)
+    k = torch.randn(batch, kv_heads, seq_len, dim_qk, device = 'mps', dtype = dtype, requires_grad = True)
+    v = torch.randn(batch, kv_heads, seq_len, dim_v, device = 'mps', dtype = dtype, requires_grad = True)
+    return q, k, v
+
+def clone_for_grad(*tensors):
+    return tuple(t.detach().clone().requires_grad_(True) for t in tensors)
+
+def assert_grads_close(actual, expected, atol, rtol = 0.):
+    for a, b in zip(actual, expected):
+        assert torch.isfinite(a).all()
+        assert torch.allclose(a.float(), b.float(), atol = atol, rtol = rtol)
+
+# flash attention 2-4 e2e forward & backward
+
+@param('dtype', (torch.float32, torch.float16, torch.bfloat16))
+@param('causal', (False, True))
+@param('dim_head', (64, 128))
+@param('kv_heads', (2, 4))
+def test_mps_flash_attention(dtype, causal, dim_head, kv_heads):
+    torch.manual_seed(0)
+
+    q, k, v = make_qkv(2, 4, kv_heads, 137, dim_head, dtype = dtype)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    grad_out = torch.randn_like(q)
+
+    out, _ = Attend(causal = causal, flash = True)(q, k, v)
+    out.backward(grad_out)
+
+    ref, _ = Attend(causal = causal, flash = False)(q_ref, k_ref, v_ref)
+    ref.backward(grad_out)
+    torch.mps.synchronize()
+
+    assert_grads_close(
+        (out, q.grad, k.grad, v.grad),
+        (ref, q_ref.grad, k_ref.grad, v_ref.grad),
+        DTYPE_TOLS[dtype]
+    )
+
+@param('dim_qk,dim_v', ((128, 64), (66, 66), (256, 256)))
+def test_mps_flash_head_dims(dim_qk, dim_v):
+    torch.manual_seed(1)
+
+    q, k, v = make_qkv(2, 4, 2, 96, dim_qk, dim_v, dtype = torch.float16)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    grad_out = torch.randn(2, 4, 96, dim_v, device = 'mps', dtype = torch.float16)
+
+    out, _ = Attend(causal = True, flash = True)(q, k, v)
+    out.backward(grad_out)
+
+    ref, _ = Attend(causal = True, flash = False)(q_ref, k_ref, v_ref)
+    ref.backward(grad_out)
+    torch.mps.synchronize()
+
+    assert_grads_close(
+        (out, q.grad, k.grad, v.grad),
+        (ref, q_ref.grad, k_ref.grad, v_ref.grad),
+        DTYPE_TOLS[torch.float16]
+    )
+
+@param('softclamp', (False, True))
+@param('sink_mode', ('none', '1d', '3d'))
+@param('use_mask', (False, True))
+def test_mps_flash_fused_features(softclamp, sink_mode, use_mask):
+    torch.manual_seed(2)
+
+    q, k, v = make_qkv(2, 4, 2, 96, 64)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    grad_out = torch.randn_like(q)
+
+    mask = None
+    if use_mask:
+        mask = torch.ones(2, 96, device = 'mps', dtype = torch.bool)
+        mask[0, 50:] = False
+        mask[1, :] = False
+
+    sink = torch.randn(2, 4, 96, device = 'mps', requires_grad = True) if sink_mode == '3d' else None
+    sink_ref = sink.detach().clone().requires_grad_(True) if exists(sink) else None
+
+    attend_kwargs = dict(
+        heads = 4,
+        causal = True,
+        head_learned_sink = (sink_mode == '1d'),
+        softclamp_logits = softclamp,
+        logit_softclamp_value = 20.,
+    )
+
+    flash_attend = Attend(flash_fn = mps_flash_attention, **attend_kwargs).to('mps')
+    eager_attend = Attend(flash = False, **attend_kwargs).to('mps')
+
+    if sink_mode == '1d':
+        with torch.no_grad():
+            flash_attend.head_attn_sink.normal_()
+            eager_attend.head_attn_sink.copy_(flash_attend.head_attn_sink)
+
+    out, _ = flash_attend(q, k, v, mask = mask, sink_logits = sink)
+    out.backward(grad_out)
+
+    ref, _ = eager_attend(q_ref, k_ref, v_ref, mask = mask, sink_logits = sink_ref)
+    ref.backward(grad_out)
+    torch.mps.synchronize()
+
+    assert_grads_close(
+        (out, q.grad, k.grad, v.grad),
+        (ref, q_ref.grad, k_ref.grad, v_ref.grad),
+        1e-4
+    )
+
+    if sink_mode == '1d':
+        assert_grads_close((flash_attend.head_attn_sink.grad,), (eager_attend.head_attn_sink.grad,), 1e-4)
+    elif sink_mode == '3d':
+        assert_grads_close((sink.grad,), (sink_ref.grad,), 1e-4)
+
+def test_mps_flash_sliding_window():
+    torch.manual_seed(3)
+
+    q, k, v = make_qkv(2, 4, 4, 128, 64)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    grad_out = torch.randn_like(q)
+
+    out = mps_flash_attention(q, k, v, causal = True, window_size = 32)
+    out.backward(grad_out)
+
+    pos = torch.arange(128, device = 'mps')
+    window_mask = (pos[None, :] <= pos[:, None]) & (pos[None, :] >= pos[:, None] - 31)
+    ref, _ = Attend(causal = False, flash = False)(q_ref, k_ref, v_ref, mask = rearrange(window_mask, 'i j -> 1 1 i j'))
+    ref.backward(grad_out)
+    torch.mps.synchronize()
+
+    assert_grads_close(
+        (out, q.grad, k.grad, v.grad),
+        (ref, q_ref.grad, k_ref.grad, v_ref.grad),
+        1e-4
+    )
+
+# full 2D / 3D / 4D attn_mask & cross-attention e2e forward & backward
+
+@param('mask_kind', ('2d', '3d_batch', '3d_heads', '4d_shared', '4d_full'))
+@param('causal', (False, True))
+@param('dim_head', (64, 128))
+def test_mps_flash_full_attn_mask(mask_kind, causal, dim_head):
+    torch.manual_seed(9)
+
+    batch, heads, kv_heads, seq_len = 2, 4, 2, 73
+    q, k, v = make_qkv(batch, heads, kv_heads, seq_len, dim_head)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    grad_out = torch.randn_like(q)
+
+    # prefix-LM / block-diagonal + random masks with an entirely masked row
+    if mask_kind == '2d':
+        attn_mask = torch.rand(seq_len, seq_len, device = 'mps') > 0.35
+        attn_mask[17, :] = False
+        ref_mask = rearrange(attn_mask, 'i j -> 1 1 i j')
+    elif mask_kind == '3d_batch':
+        attn_mask = torch.rand(batch, seq_len, seq_len, device = 'mps') > 0.35
+        attn_mask[0, 11, :] = False
+        ref_mask = rearrange(attn_mask, 'b i j -> b 1 i j')
+    elif mask_kind == '3d_heads':
+        attn_mask = torch.rand(heads, seq_len, seq_len, device = 'mps') > 0.35
+        attn_mask[2, 19, :] = False
+        ref_mask = rearrange(attn_mask, 'h i j -> 1 h i j')
+    elif mask_kind == '4d_shared':
+        attn_mask = torch.rand(batch, 1, seq_len, seq_len, device = 'mps') > 0.35
+        attn_mask[1, 0, 23, :] = False
+        ref_mask = attn_mask
+    else:
+        attn_mask = torch.rand(batch, heads, seq_len, seq_len, device = 'mps') > 0.35
+        attn_mask[0, 1, 29, :] = False
+        ref_mask = attn_mask
+
+    if causal:
+        # ensure non-empty rows have at least one causal key so eager softmax is finite
+        eye = torch.eye(seq_len, device = 'mps', dtype = torch.bool)
+        if mask_kind == '2d':
+            alive = attn_mask.any(dim = -1, keepdim = True)
+            attn_mask = attn_mask | (eye & alive)
+            ref_mask = rearrange(attn_mask, 'i j -> 1 1 i j')
+        elif mask_kind == '3d_batch':
+            alive = attn_mask.any(dim = -1, keepdim = True)
+            attn_mask = attn_mask | (eye[None] & alive)
+            ref_mask = rearrange(attn_mask, 'b i j -> b 1 i j')
+        elif mask_kind == '3d_heads':
+            alive = attn_mask.any(dim = -1, keepdim = True)
+            attn_mask = attn_mask | (eye[None] & alive)
+            ref_mask = rearrange(attn_mask, 'h i j -> 1 h i j')
+        else:
+            alive = attn_mask.any(dim = -1, keepdim = True)
+            attn_mask = attn_mask | (eye[None, None] & alive)
+            ref_mask = attn_mask
+
+    out = mps_flash_attention(q, k, v, causal = causal, attn_mask = attn_mask, gqa_mod_layout = True)
+    out.backward(grad_out)
+
+    ref, _ = Attend(causal = causal, flash = False)(q_ref, k_ref, v_ref, mask = ref_mask)
+    ref.backward(grad_out)
+    torch.mps.synchronize()
+
+    assert_grads_close(
+        (out, q.grad, k.grad, v.grad),
+        (ref, q_ref.grad, k_ref.grad, v_ref.grad),
+        1e-4
+    )
+
+@param('q_len,k_len', ((37, 83), (65, 29)))
+@param('mask_mode', ('none', 'key_mask', 'full_mask', 'both'))
+def test_mps_flash_cross_attention(q_len, k_len, mask_mode):
+    torch.manual_seed(10)
+
+    batch, heads, kv_heads, dim_qk, dim_v = 2, 4, 2, 64, 48
+    q = torch.randn(batch, heads, q_len, dim_qk, device = 'mps', requires_grad = True)
+    k = torch.randn(batch, kv_heads, k_len, dim_qk, device = 'mps', requires_grad = True)
+    v = torch.randn(batch, kv_heads, k_len, dim_v, device = 'mps', requires_grad = True)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    grad_out = torch.randn(batch, heads, q_len, dim_v, device = 'mps')
+
+    key_mask = None
+    attn_mask = None
+    if mask_mode in ('key_mask', 'both'):
+        key_mask = torch.ones(batch, k_len, device = 'mps', dtype = torch.bool)
+        key_mask[0, k_len // 2:] = False
+    if mask_mode in ('full_mask', 'both'):
+        attn_mask = torch.rand(batch, heads, q_len, k_len, device = 'mps') > 0.35
+        attn_mask[1, 2, 5, :] = False
+
+    ref_mask = None
+    if exists(key_mask):
+        ref_mask = rearrange(key_mask, 'b j -> b 1 1 j')
+    if exists(attn_mask):
+        ref_mask = (ref_mask & attn_mask) if exists(ref_mask) else attn_mask
+
+    out = mps_flash_attention(q, k, v, causal = False, key_mask = key_mask, attn_mask = attn_mask, gqa_mod_layout = True)
+    out.backward(grad_out)
+
+    ref, _ = Attend(causal = False, flash = False)(q_ref, k_ref, v_ref, mask = ref_mask)
+    ref.backward(grad_out)
+    torch.mps.synchronize()
+
+    assert_grads_close(
+        (out, q.grad, k.grad, v.grad),
+        (ref, q_ref.grad, k_ref.grad, v_ref.grad),
+        1e-4
+    )
+
+@param('per_head', (False, True))
+@param('q_len,k_len,causal', ((53, 53, False), (53, 53, True), (37, 61, False)))
+def test_mps_flash_talking_heads_full_mask(per_head, q_len, k_len, causal):
+    torch.manual_seed(11)
+
+    batch, heads, kv_heads, dim_head = 2, 4, 2, 64
+    q = torch.randn(batch, heads, q_len, dim_head, device = 'mps', requires_grad = True)
+    k = torch.randn(batch, kv_heads, k_len, dim_head, device = 'mps', requires_grad = True)
+    v = torch.randn(batch, kv_heads, k_len, dim_head, device = 'mps', requires_grad = True)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    grad_out = torch.randn_like(q)
+
+    mh = heads if per_head else 1
+    mask = torch.rand(batch, mh, q_len, k_len, device = 'mps') > 0.35
+    mask[0, :, 7, :] = False
+    if causal:
+        eye = torch.eye(q_len, device = 'mps', dtype = torch.bool)[None, None]
+        mask = mask | (eye & mask.any(dim = -1, keepdim = True))
+
+    attend_kwargs = dict(
+        heads = heads,
+        causal = causal,
+        pre_talking_heads = True,
+        post_talking_heads = True,
+        pre_scale_post_talking_heads = True
+    )
+    flash_attend = Attend(flash = True, **attend_kwargs).to('mps')
+    eager_attend = Attend(flash = False, **attend_kwargs).to('mps')
+
+    with torch.no_grad():
+        for p_flash, p_eager in zip(flash_attend.parameters(), eager_attend.parameters()):
+            p_flash.normal_(0., 0.3)
+            p_eager.copy_(p_flash)
+
+    out, _ = flash_attend(q, k, v, mask = mask)
+    out.backward(grad_out)
+
+    ref, _ = eager_attend(q_ref, k_ref, v_ref, mask = mask)
+    ref.backward(grad_out)
+    torch.mps.synchronize()
+
+    assert_grads_close(
+        (out, q.grad, k.grad, v.grad, *(p.grad for p in flash_attend.parameters())),
+        (ref, q_ref.grad, k_ref.grad, v_ref.grad, *(p.grad for p in eager_attend.parameters())),
+        atol = 2e-4,
+        rtol = 1e-4
+    )
+
+@param('mode', ('encoder', 'decoder', 'cross'))
+def test_mps_flash_e2e_self_cross_and_masks(mode):
+    torch.manual_seed(12)
+
+    dim, heads, kv_heads = 128, 4, 2
+    layer_kwargs = dict(dim = dim, depth = 2, heads = heads, attn_kv_heads = kv_heads, rotary_pos_emb = (mode != 'cross'))
+
+    if mode == 'encoder':
+        flash_net = Encoder(attn_flash = True, **layer_kwargs).to('mps')
+        eager_net = Encoder(attn_flash = False, **layer_kwargs).to('mps')
+        x = torch.randn(2, 48, dim, device = 'mps')
+        mask = torch.ones(2, 48, device = 'mps', dtype = torch.bool)
+        mask[0, 36:] = False
+        attn_mask = torch.rand(2, heads, 48, 48, device = 'mps') > 0.3
+        attn_mask[1, 0, 5, :] = False
+        call_kwargs = dict(mask = mask, attn_mask = attn_mask)
+    elif mode == 'decoder':
+        flash_net = Decoder(attn_flash = True, attn_max_attend_past = 24, **layer_kwargs).to('mps')
+        eager_net = Decoder(attn_flash = False, attn_max_attend_past = 24, **layer_kwargs).to('mps')
+        x = torch.randn(2, 48, dim, device = 'mps')
+        mask = torch.ones(2, 48, device = 'mps', dtype = torch.bool)
+        mask[0, 40:] = False
+        attn_mask = torch.ones(48, 48, device = 'mps', dtype = torch.bool)
+        attn_mask[24:, :24] = False
+        call_kwargs = dict(mask = mask, attn_mask = attn_mask)
+    else:
+        flash_net = CrossAttender(attn_flash = True, **layer_kwargs).to('mps')
+        eager_net = CrossAttender(attn_flash = False, **layer_kwargs).to('mps')
+        x = torch.randn(2, 37, dim, device = 'mps')
+        context = torch.randn(2, 61, dim, device = 'mps')
+        context_mask = torch.ones(2, 61, device = 'mps', dtype = torch.bool)
+        context_mask[0, 45:] = False
+        attn_mask = torch.rand(37, 61, device = 'mps') > 0.3
+        call_kwargs = dict(context = context, context_mask = context_mask, attn_mask = attn_mask)
+
+    eager_net.load_state_dict(flash_net.state_dict())
+    grad_out = torch.randn_like(x)
+
+    x_flash = x.clone().requires_grad_(True)
+    x_eager = x.clone().requires_grad_(True)
+
+    out_flash = flash_net(x_flash, **call_kwargs)
+    out_flash.backward(grad_out)
+
+    out_eager = eager_net(x_eager, **call_kwargs)
+    out_eager.backward(grad_out)
+    torch.mps.synchronize()
+
+    assert (out_flash - out_eager).abs().max().item() < 5e-4
+    assert (x_flash.grad - x_eager.grad).abs().max().item() < 5e-4
+
+    for (name, p_f), (_, p_e) in zip(flash_net.named_parameters(), eager_net.named_parameters()):
+        assert exists(p_f.grad) and exists(p_e.grad), f'missing grad for {name}'
+        assert (p_f.grad - p_e.grad).abs().max().item() < 1e-3, f'grad mismatch for {name}'
+
+# fused talking heads (pre, post, pre_scale_post) e2e forward & backward
+
+@param('pre,post,pre_scale_post', (
+    (True, False, False),
+    (False, True, False),
+    (False, False, True),
+    (True, True, False),
+    (True, True, True),
+))
+@param('causal', (False, True))
+@param('kv_heads', (2, 4))
+@param('dtype', (torch.float32, torch.float16))
+def test_mps_flash_talking_heads(pre, post, pre_scale_post, causal, kv_heads, dtype):
+    torch.manual_seed(7)
+
+    q, k, v = make_qkv(2, 4, kv_heads, 65, 64, dtype = dtype)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    grad_out = torch.randn_like(q)
+
+    mask = torch.ones(2, 65, device = 'mps', dtype = torch.bool)
+    mask[0, 40:] = False
+
+    attend_kwargs = dict(
+        heads = 4,
+        causal = causal,
+        pre_talking_heads = pre,
+        post_talking_heads = post,
+        pre_scale_post_talking_heads = pre_scale_post
+    )
+
+    flash_attend = Attend(flash = True, **attend_kwargs).to(device = 'mps', dtype = dtype)
+    eager_attend = Attend(flash = False, **attend_kwargs).to(device = 'mps', dtype = dtype)
+
+    with torch.no_grad():
+        for p_flash, p_eager in zip(flash_attend.parameters(), eager_attend.parameters()):
+            p_flash.normal_(0., 0.3)
+            p_eager.copy_(p_flash)
+
+    out, _ = flash_attend(q, k, v, mask = mask)
+    out.backward(grad_out)
+
+    ref, _ = eager_attend(q_ref, k_ref, v_ref, mask = mask)
+    ref.backward(grad_out)
+    torch.mps.synchronize()
+
+    atol, rtol = (2e-4, 1e-4) if dtype == torch.float32 else (5e-2, 1e-2)
+    assert_grads_close(
+        (out, q.grad, k.grad, v.grad, *(p.grad for p in flash_attend.parameters())),
+        (ref, q_ref.grad, k_ref.grad, v_ref.grad, *(p.grad for p in eager_attend.parameters())),
+        atol = atol,
+        rtol = rtol
+    )
+
+# fused metal lucid attention & single-pass decode
+
+@param('use_beta', (False, True))
+@param('chunk_size', (None, 32, 20))
+@param('use_mask', (False, True))
+@param('dtype', (torch.float32, torch.float16))
+def test_mps_lucid_attention(use_beta, chunk_size, use_mask, dtype):
+    torch.manual_seed(4)
+
+    q, k, v = make_qkv(2, 8, 2, 97, 64, dtype = dtype)
+    beta = (2. * torch.randn(2, 2, 97, device = 'mps', dtype = dtype).sigmoid()).detach().requires_grad_(True) if use_beta else None
+
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    beta_ref = beta.detach().clone().requires_grad_(True) if use_beta else None
+    grad_out = torch.randn_like(q)
+
+    key_mask = None
+    if use_mask:
+        key_mask = torch.ones(2, 97, device = 'mps', dtype = torch.bool)
+        key_mask[0, 50:] = False
+        key_mask[1, :] = False
+
+    out = mps_lucid_attention(q, k, v, beta = beta, chunk_size = chunk_size, key_mask = key_mask, gqa_mod_layout = True)
+    out.backward(grad_out)
+
+    precond_ref = lucid_precondition_torch(k_ref, v_ref, beta = beta_ref, scale = 64 ** -0.5, chunk_size = chunk_size, key_mask = key_mask)
+    ref, _ = Attend(causal = True, flash = False)(q_ref, k_ref, precond_ref, mask = key_mask)
+    ref.backward(grad_out)
+    torch.mps.synchronize()
+
+    tol = 5e-4 if dtype == torch.float32 else 2e-2
+    assert_grads_close(
+        (out, q.grad, k.grad, v.grad),
+        (ref, q_ref.grad, k_ref.grad, v_ref.grad),
+        tol
+    )
+
+    if use_beta:
+        assert_grads_close((beta.grad,), (beta_ref.grad,), tol)
+
+@param('use_beta', (False, True))
+@param('chunk_size', (None, 32))
+@param('gqa_mod_layout', (False, True))
+def test_mps_lucid_decode(use_beta, chunk_size, gqa_mod_layout):
+    torch.manual_seed(5)
+
+    q = torch.randn(2, 8, 48, 64, device = 'mps')
+    k = torch.randn(2, 2, 48, 64, device = 'mps')
+    v = torch.randn(2, 2, 48, 64, device = 'mps')
+    beta = 2. * torch.randn(2, 2, 48, device = 'mps').sigmoid() if use_beta else None
+
+    with torch.no_grad():
+        out_full = mps_lucid_attention(q, k, v, beta = beta, chunk_size = chunk_size, gqa_mod_layout = gqa_mod_layout)
+
+        k_cache = k[:, :, :30]
+        y_cache = mps_lucid_precondition(k_cache, v[:, :, :30], beta = beta[:, :, :30] if use_beta else None, chunk_size = chunk_size)
+        outputs = [mps_flash_attention(q[:, :, :30], k_cache, y_cache, causal = True, gqa_mod_layout = gqa_mod_layout)]
+
+        for t in range(30, 48):
+            out_step, y_step = mps_lucid_decode(
+                q[:, :, t : t + 1],
+                k[:, :, t : t + 1],
+                v[:, :, t : t + 1],
+                k_cache,
+                y_cache,
+                beta_new = beta[:, :, t : t + 1] if use_beta else None,
+                chunk_size = chunk_size,
+                gqa_mod_layout = gqa_mod_layout
+            )
+            k_cache = torch.cat((k_cache, k[:, :, t : t + 1]), dim = -2)
+            y_cache = torch.cat((y_cache, y_step), dim = -2)
+            outputs.append(out_step)
+
+        assert (out_full - torch.cat(outputs, dim = -2)).abs().max().item() < 1e-4
+
+# talking heads + LUCID e2e transformer: regular mps vs flash mps
+
+@param('pre,post,pre_scale_post', (
+    (True, True, False),
+    (True, True, True),
+))
+@param('chunk_size', (None, 32))
+def test_mps_talking_heads_lucid_e2e_equivalence(pre, post, pre_scale_post, chunk_size):
+    torch.manual_seed(8)
+
+    decoder_kwargs = dict(
+        dim = 128,
+        depth = 2,
+        heads = 4,
+        attn_kv_heads = 2,
+        rotary_pos_emb = True,
+        attn_lucid = True,
+        attn_lucid_beta = True,
+        attn_lucid_chunk_size = chunk_size,
+        attn_pre_talking_heads = pre,
+        attn_post_talking_heads = post,
+        attn_pre_scale_post_talking_heads = pre_scale_post,
+        verbose = False
+    )
+
+    flash_model = TransformerWrapper(
+        num_tokens = 128,
+        max_seq_len = 128,
+        attn_layers = Decoder(attn_flash = True, **decoder_kwargs)
+    ).to('mps')
+
+    eager_model = TransformerWrapper(
+        num_tokens = 128,
+        max_seq_len = 128,
+        attn_layers = Decoder(attn_flash = False, **decoder_kwargs)
+    ).to('mps')
+
+    with torch.no_grad():
+        for name, param in flash_model.named_parameters():
+            if 'talking_heads' in name or 'to_lucid_beta' in name:
+                param.normal_(0., 0.3)
+        eager_model.load_state_dict(flash_model.state_dict())
+
+    tokens = torch.randint(0, 128, (2, 48), device = 'mps')
+    grad_out = torch.randn(2, 48, 128, device = 'mps')
+
+    flash_logits = flash_model(tokens)
+    flash_logits.backward(grad_out)
+
+    eager_logits = eager_model(tokens)
+    eager_logits.backward(grad_out)
+    torch.mps.synchronize()
+
+    assert (flash_logits - eager_logits).abs().max().item() < 5e-4
+
+    for (name, p_flash), (_, p_eager) in zip(flash_model.named_parameters(), eager_model.named_parameters()):
+        assert exists(p_flash.grad) and exists(p_eager.grad), f'missing grad for {name}'
+        assert (p_flash.grad - p_eager.grad).abs().max().item() < 1e-3, f'grad mismatch for {name}'
+
+    # cached decode equivalence on flash mps
+
+    flash_model.eval()
+    eager_model.eval()
+
+    with torch.no_grad():
+        full_eager = eager_model(tokens)
+        prefix, cache = flash_model(tokens[:, :30], return_intermediates = True)
+        steps = [prefix]
+
+        for t in range(30, 48):
+            step_logits, cache = flash_model(tokens[:, :t + 1], cache = cache, return_intermediates = True)
+            steps.append(step_logits[:, -1:])
+
+        torch.mps.synchronize()
+        assert (full_eager - torch.cat(steps, dim = 1)).abs().max().item() < 5e-4
+
+# end-to-end transformer forward, backward, and cached decode on mps
+
+@param('lucid', (False, True))
+@param('polar_pos_emb', (False, True))
+def test_mps_flash_e2e_transformer(lucid, polar_pos_emb):
+    torch.manual_seed(6)
+
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 256,
+        attn_layers = Decoder(
+            dim = 256,
+            depth = 2,
+            heads = 4,
+            attn_kv_heads = 2,
+            attn_flash = True,
+            attn_lucid = lucid,
+            attn_lucid_beta = lucid,
+            rotary_pos_emb = not polar_pos_emb,
+            polar_pos_emb = polar_pos_emb
+        )
+    ).to(device = 'mps', dtype = torch.float16)
+
+    tokens = torch.randint(0, 256, (2, 128), device = 'mps')
+    logits = model(tokens)
+    logits.float().mean().backward()
+    torch.mps.synchronize()
+
+    shape(logits, 'b n d', b = 2, n = 128, d = 256)
+    assert torch.isfinite(logits).all()
+    assert all(exists(p.grad) and torch.isfinite(p.grad).all() for p in model.parameters())
+
+    model.eval()
+    with torch.no_grad():
+        _, cache = model(tokens[:, :16], return_intermediates = True)
+        step_logits, _ = model(tokens[:, :17], cache = cache, return_intermediates = True)
+        torch.mps.synchronize()
+        assert torch.isfinite(step_logits).all()
