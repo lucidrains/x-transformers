@@ -2794,7 +2794,10 @@ class Attention(Module):
         # https://arxiv.org/abs/2410.17897v1
 
         if exists(value_residual):
-            value_residual_mix = self.to_value_residual_mix(x)
+            # values include the xl memories, so the mix needs to cover them too
+
+            mix_input = cat((mem, x), dim = -2) if exists(mem) else x
+            value_residual_mix = self.to_value_residual_mix(mix_input)
             v = value_residual.lerp(v, value_residual_mix)
 
         # qk normalization
