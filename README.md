@@ -105,8 +105,8 @@ import torch
 from x_transformers import ViTransformerWrapper, Encoder
 
 model = ViTransformerWrapper(
-    image_size = 256,
-    patch_size = 32,
+    image_size = (256, 384), # (height, width), or a single integer for square images
+    patch_size = 32,         # or (patch_height, patch_width)
     num_classes = 1000,
     attn_layers = Encoder(
         dim = 512,
@@ -115,7 +115,7 @@ model = ViTransformerWrapper(
     )
 )
 
-img = torch.randn(1, 3, 256, 256)
+img = torch.randn(1, 3, 256, 384)
 model(img) # (1, 1000)
 ```
 
@@ -2990,6 +2990,18 @@ ids_out, num_out, is_number_mask = model.generate(start_ids, start_nums, 17)
     archivePrefix = {arXiv},
     primaryClass  = {cs.LG},
     url           = {https://arxiv.org/abs/1805.09786}
+}
+```
+
+```bibtex
+@misc{duvvuri2026lucid,
+    title         = {LUCID: Attention with Preconditioned Representations},
+    author        = {Sai Surya Duvvuri and Nirmal Patel and Nilesh Gupta and Inderjit S. Dhillon},
+    year          = {2026},
+    eprint        = {2602.10410},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.LG},
+    url           = {https://arxiv.org/abs/2602.10410}
 }
 ```
 

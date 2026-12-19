@@ -22,6 +22,8 @@ from torch.nn.attention.flex_attention import BlockMask
 from loguru import logger
 
 from x_transformers.attend import Attend, Intermediates, pack_one, unpack_one, log_prob_from_hard_attend, default_device
+from x_transformers.hyperbolic_attend import HyperbolicAttend
+from x_transformers.lucid_attend import LucidAttend, LucidPreconditioner
 from x_transformers.causal_seq_cond import apply_scale_offset, SeqCondRouter
 
 import einx
@@ -2068,6 +2070,7 @@ class Attention(Module):
         heads = 8,
         causal = False,
         flash = False,
+        flash_fn: Callable | None = None,
         pre_talking_heads = False,
         post_talking_heads = False,
         pre_scale_post_talking_heads = False,
@@ -2100,8 +2103,15 @@ class Attention(Module):
         value_rmsnorm = False,      # used in alphagenome and bytedance's GR3 for further stability
         l2_distance = False,
         hyperbolic = False,                         # https://arxiv.org/abs/2610.20009
-        hyperbolic_type: Literal['minkowski', 'geodesic', 'dot'] | None = None,
+        hyperbolic_type: Literal['minkowski', 'geodesic'] | None = None,
         hyperbolic_curvature = None,
+        lucid = False,                              # https://arxiv.org/abs/2602.10410
+        lucid_beta = False,                         # DeltaNet-style per-token per-kv-head beta in (0, 2)
+        lucid_chunk_size: int | None = None,        # optional block-diagonal chunk size for O(N C d) preconditioning
+        lucid_eps = 1e-6,
+        lucid_kernel_fn: Callable | None = None,    # swap key-key similarity kernel in LUCID preconditioner
+        lucid_key_norm_fn: Callable | None = None,  # swap key normalization in LUCID preconditioner
+        value_preconditioner: Callable | Module | None = None, # custom (k, v) -> y value preconditioner
         sigmoid = False,
         gumbel_softmax = False,
         gumbel_softmax_temp = 1.,
@@ -2109,6 +2119,7 @@ class Attention(Module):
         selective = False,
         cog_signed = False,
         custom_attn_fn: Callable | None = None,
+        custom_attend: Module | None = None,
         hybrid_module: Module | None = None,
         hybrid_mask_kwarg: str | None = None,
         hybrid_fold_axial_dim: int | None = None,
@@ -2169,7 +2180,7 @@ class Attention(Module):
 
         assert not (head_learned_sink_input_dependent and not head_learned_sink)
         assert not (head_learned_sink_add_gain and not head_learned_sink)
-        assert not (head_learned_sink_input_dependent and flash)
+        assert not (head_learned_sink_input_dependent and flash and not exists(flash_fn))
         assert not (head_learned_sink_input_dependent and inverted_attention)
         assert not (head_learned_sink_input_dependent and (sigmoid or hard or exists(sparse_topk) or gumbel_softmax or exists(custom_attn_fn)))
 
@@ -2385,45 +2396,98 @@ class Attention(Module):
 
         # attend class - includes core attention algorithm + talking heads
 
-        self.attend = Attend(
-            heads = heads,
-            kv_heads = (kv_heads - latent_rope_subheads) if exists(latent_rope_subheads) else kv_heads,
-            dim_head = dim_head,
-            causal = causal,
-            pre_talking_heads = pre_talking_heads,
-            post_talking_heads = post_talking_heads,
-            pre_scale_post_talking_heads = pre_scale_post_talking_heads,
-            dropout = dropout,
-            sparse_topk = sparse_topk,
-            sparse_topk_straight_through = sparse_topk_straight_through,
-            hard = hard,
-            qk_norm = qk_norm,
-            scale = qk_norm_scale if qk_norm else self.scale,
-            l2_distance = l2_distance,
-            hyperbolic = hyperbolic,
-            hyperbolic_type = hyperbolic_type,
-            hyperbolic_curvature = hyperbolic_curvature,
-            sigmoid = sigmoid,
-            gumbel_softmax = gumbel_softmax,
-            gumbel_softmax_temp = gumbel_softmax_temp,
-            gumbel_softmax_hard = gumbel_softmax_hard,
-            selective = selective,
-            cog_signed = cog_signed,
-            custom_attn_fn = custom_attn_fn,
-            add_zero_kv = add_zero_kv,
-            head_learned_sink = head_learned_sink and not head_learned_sink_input_dependent,
-            flash = flash,
-            softclamp_logits = softclamp_logits,
-            logit_softclamp_value = logit_softclamp_value,
-            cope = cope,
-            onnxable = onnxable,
-            inverted_attention = inverted_attention,
-            sdp_kwargs = attend_sdp_kwargs,
-            flash_pack_seq=flash_pack_seq,
-        )
+        use_value_precond = any((lucid, lucid_beta, exists(value_preconditioner), exists(lucid_kernel_fn), exists(lucid_key_norm_fn)))
+        self.is_lucid = False
+        self.to_lucid_beta = None
+
+        if exists(custom_attend):
+            self.attend = deepcopy(custom_attend)
+        elif hyperbolic or exists(hyperbolic_type):
+            assert not l2_distance
+            assert not use_value_precond, 'cannot combine value preconditioning and hyperbolic attention'
+            self.attend = HyperbolicAttend(
+                heads = heads,
+                dim_head = dim_head,
+                kv_heads = (kv_heads - latent_rope_subheads) if exists(latent_rope_subheads) else kv_heads,
+                mode = default(hyperbolic_type, 'minkowski'),
+                curvature = hyperbolic_curvature,
+                scale = qk_norm_scale if qk_norm else None,
+                causal = causal,
+                dropout = dropout,
+            )
+        elif use_value_precond:
+            self.is_lucid = True
+            assert not self.use_latent_kv, 'value preconditioning is not compatible with multi-latent attention'
+            assert not l2_distance, 'cannot combine value preconditioning and l2_distance'
+            assert not qkvo_rope, 'value preconditioning is not compatible with qkvo_rope'
+            assert not any((
+                exists(custom_attn_fn), hard, sigmoid, gumbel_softmax,
+                selective, cog_signed, add_zero_kv, head_learned_sink,
+                head_learned_sink_input_dependent, use_cope, softclamp_logits, inverted_attention
+            )), 'unsupported attend modifier combined with value preconditioning'
+
+            if lucid_beta:
+                self.to_lucid_beta = init_zero_(nn.Linear(dim_kv_input, kv_heads))
+
+            if exists(value_preconditioner):
+                preconditioner = deepcopy(value_preconditioner) if isinstance(value_preconditioner, Module) else value_preconditioner
+            else:
+                assert causal, 'lucid attention currently requires causal = True'
+                preconditioner = LucidPreconditioner(
+                    chunk_size = lucid_chunk_size,
+                    eps = lucid_eps,
+                    kernel_fn = deepcopy(lucid_kernel_fn) if isinstance(lucid_kernel_fn, Module) else lucid_kernel_fn,
+                    key_norm_fn = deepcopy(lucid_key_norm_fn) if isinstance(lucid_key_norm_fn, Module) else lucid_key_norm_fn
+                )
+
+            self.attend = LucidAttend(
+                heads = heads,
+                causal = causal,
+                scale = qk_norm_scale if qk_norm else self.scale,
+                dropout = dropout,
+                flash = flash,
+                flash_fn = flash_fn,
+                pre_talking_heads = pre_talking_heads,
+                post_talking_heads = post_talking_heads,
+                pre_scale_post_talking_heads = pre_scale_post_talking_heads,
+                preconditioner = preconditioner
+            )
+        else:
+            self.attend = Attend(
+                heads = heads,
+                causal = causal,
+                pre_talking_heads = pre_talking_heads,
+                post_talking_heads = post_talking_heads,
+                pre_scale_post_talking_heads = pre_scale_post_talking_heads,
+                dropout = dropout,
+                sparse_topk = sparse_topk,
+                sparse_topk_straight_through = sparse_topk_straight_through,
+                hard = hard,
+                qk_norm = qk_norm,
+                scale = qk_norm_scale if qk_norm else self.scale,
+                l2_distance = l2_distance,
+                sigmoid = sigmoid,
+                gumbel_softmax = gumbel_softmax,
+                gumbel_softmax_temp = gumbel_softmax_temp,
+                gumbel_softmax_hard = gumbel_softmax_hard,
+                selective = selective,
+                cog_signed = cog_signed,
+                custom_attn_fn = custom_attn_fn,
+                add_zero_kv = add_zero_kv,
+                head_learned_sink = head_learned_sink and not head_learned_sink_input_dependent,
+                flash = flash,
+                flash_fn = flash_fn,
+                softclamp_logits = softclamp_logits,
+                logit_softclamp_value = logit_softclamp_value,
+                cope = cope,
+                onnxable = onnxable,
+                inverted_attention = inverted_attention,
+                sdp_kwargs = attend_sdp_kwargs,
+                flash_pack_seq = flash_pack_seq,
+            )
 
         can_share_qk = (
-            self.attend.share_qk_proj
+            getattr(self.attend, 'share_qk_proj', False)
             and not exists(dim_context)
             and not exists(latent_rope_subheads)
             and dim_q_input == dim_kv_input
@@ -2454,7 +2518,7 @@ class Attention(Module):
         # maybe learned value residual mixer per token
 
         self.to_value_residual_mix = nn.Sequential(
-            nn.Linear(dim, heads),
+            nn.Linear(dim, kv_heads),
             nn.Sigmoid(),
             Rearrange('b n h -> b h n 1')
         ) if learned_value_residual_mix else always(0.5)
@@ -2705,7 +2769,8 @@ class Attention(Module):
         k = q if same_qk else self.split_k_heads(k)
         v = self.split_v_heads(v)
 
-        q, k = self.attend.transform_qk(q, k)
+        if hasattr(self.attend, 'transform_qk'):
+            q, k = self.attend.transform_qk(q, k)
 
         # take care of decoupled rope from multi-latent attention
 
@@ -2747,7 +2812,14 @@ class Attention(Module):
 
         # take care of caching
 
-        if not is_multi_latent_attn:
+        lucid_cached_k = lucid_cached_y = None
+
+        if self.is_lucid:
+            cached_kv = None
+            if exists(cache):
+                assert not exists(mem) and num_mem_kv == 0 and not exists(additional_key_values), 'lucid cached decoding does not support mem, num_mem_kv, or additional_key_values'
+                lucid_cached_k, lucid_cached_y = cache.cached_kv
+        elif not is_multi_latent_attn:
             if exists(cache):
                 ck, cv = cache.cached_kv
 
@@ -2822,7 +2894,8 @@ class Attention(Module):
 
         # i, j determined for relative positional bias, excluding prefix key / values
 
-        i, j = size(q, 'b h [i] d'), size(k, 'b h [j] d')
+        lucid_past_len = size(lucid_cached_k, 'b h [n] d') if exists(lucid_cached_k) else 0
+        i, j = size(q, 'b h [i] d'), size(k, 'b h [j] d') + lucid_past_len
 
         # maybe append memory key / values
 
@@ -2870,7 +2943,7 @@ class Attention(Module):
 
         # number of key / values prepended to the sequence
 
-        num_prefix_kv = size(k, 'b h [j] d') - j
+        num_prefix_kv = size(k, 'b h [j] d') + lucid_past_len - j
 
         # determine masking
 
@@ -2954,7 +3027,24 @@ class Attention(Module):
         num_unrotated_kv = num_prefix_kv if is_qkvo else 0
         split_qkvo_values = num_unrotated_kv > 0
 
-        out, intermediates = self.attend(
+        attend_kwargs = dict()
+
+        if self.is_lucid:
+            lucid_beta = None
+
+            if exists(self.to_lucid_beta):
+                beta_input = k_input[0] if k_input.ndim == 4 else k_input
+                lucid_beta = rearrange(2. * self.to_lucid_beta(beta_input).sigmoid(), 'b n h -> b h n')
+
+                if num_prefix_kv > 0:
+                    lucid_beta = pad_at_dim(lucid_beta, (num_prefix_kv, 0), dim = -1, value = 1.)
+
+            attend_kwargs.update(
+                beta = lucid_beta,
+                cached_kv = (lucid_cached_k, lucid_cached_y) if exists(lucid_cached_k) else None
+            )
+
+        out = self.attend(
             q, k, v,
             mask = final_attn_mask,
             attn_bias = attn_bias,
@@ -2965,7 +3055,17 @@ class Attention(Module):
             flash_pack_seq_kwargs = flash_pack_seq_kwargs,
             causal = causal,
             num_unrotated_kv = num_unrotated_kv,
+            **attend_kwargs
         )
+
+        out, intermediates = (out, Intermediates()) if is_tensor(out) else out
+
+        if self.is_lucid and return_intermediates:
+            if exists(lucid_cached_k):
+                cached_kv = (cat((lucid_cached_k, k), dim = -2), cat((lucid_cached_y, intermediates.values), dim = -2))
+            else:
+                offset = num_prefix_kv + (size(mem, '... [n] d') if exists(mem) else 0)
+                cached_kv = (k[..., offset:, :], intermediates.values[..., offset:, :])
 
         # inverse-rotate only values that were rotated forward
 
@@ -3312,7 +3412,7 @@ class AttentionLayers(Module):
 
         # relative positional bias
 
-        flash_attn = attn_kwargs.get('flash', False)
+        flash_attn = attn_kwargs.get('flash', False) or exists(attn_kwargs.get('flash_fn', None))
         assert at_most_one_of(rel_pos_bias, dynamic_pos_bias, alibi_pos_bias), 'you can only choose up to one of t5, alibi, or dynamic positional bias'
 
         self.rel_pos = None
@@ -4464,8 +4564,8 @@ class ViTransformerWrapper(Module):
     def __init__(
         self,
         *,
-        image_size,
-        patch_size,
+        image_size: int | tuple[int, int],
+        patch_size: int | tuple[int, int],
         attn_layers: Encoder,
         channels = 3,
         num_classes = None,
@@ -4474,12 +4574,21 @@ class ViTransformerWrapper(Module):
         emb_dropout = 0.
     ):
         super().__init__()
-        assert divisible_by(image_size, patch_size), 'image dimensions must be divisible by the patch size'
-        dim = attn_layers.dim
-        num_patches = (image_size // patch_size) ** 2
-        patch_dim = channels * patch_size ** 2
+        image_height, image_width = cast_tuple(image_size, 2)
+        patch_height, patch_width = cast_tuple(patch_size, 2)
 
-        self.patch_size = patch_size
+        assert divisible_by(image_height, patch_height) and divisible_by(image_width, patch_width), 'image dimensions must be divisible by the patch size'
+
+        dim = attn_layers.dim
+        num_patches_h = image_height // patch_height
+        num_patches_w = image_width // patch_width
+        num_patches = num_patches_h * num_patches_w
+        patch_dim = channels * patch_height * patch_width
+
+        self.channels = channels
+        self.image_size = (image_height, image_width)
+        self.patch_size = (patch_height, patch_width)
+        self.patch_grid = (num_patches_h, num_patches_w)
 
         self.pos_embedding = nn.Parameter(torch.randn(1, num_patches, dim))
 
@@ -4508,13 +4617,23 @@ class ViTransformerWrapper(Module):
         return_embeddings = False,
         return_logits_and_embeddings = False
     ):
-        b, p = img.shape[0], self.patch_size
+        b, _, height, width = shape(img, 'b c h w', c = self.channels)
+        max_height, max_width = self.image_size
+        p1, p2 = self.patch_size
 
-        x = rearrange(img, 'b c (h p1) (w p2) -> b (h w) (p1 p2 c)', p1 = p, p2 = p)
+        assert height <= max_height and width <= max_width, f'input dimensions {height} x {width} exceed the configured image size {max_height} x {max_width}'
+        assert divisible_by(height, p1) and divisible_by(width, p2), f'input dimensions {height} x {width} must be divisible by the patch size {p1} x {p2}'
+
+        x = rearrange(img, 'b c (h p1) (w p2) -> b h w (p1 p2 c)', p1 = p1, p2 = p2)
         x = self.patch_to_embedding(x)
-        n = x.shape[1]
 
-        x = x + self.pos_embedding[:, :n]
+        _, h, w, _ = x.shape
+
+        max_h, max_w = self.patch_grid
+        pos_emb = rearrange(self.pos_embedding, '1 (h w) d -> 1 h w d', h = max_h, w = max_w)
+        x = x + pos_emb[:, :h, :w]
+
+        x = rearrange(x, 'b h w d -> b (h w) d')
 
         x = self.post_emb_norm(x)
         x = self.dropout(x)

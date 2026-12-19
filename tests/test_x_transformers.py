@@ -10,6 +10,7 @@ from einops import rearrange
 
 from x_transformers.x_transformers import (
     XTransformer,
+    ViTransformerWrapper,
     TransformerWrapper,
     Encoder,
     Decoder,
@@ -40,9 +41,9 @@ def with_seed(seed):
     return decorator
 
 @param('query_len', (1, 5))
-@param('hyperbolic_type', (None, 'minkowski', 'geodesic'))
-def test_grouped_attention_matches_repeated_kv(query_len, hyperbolic_type):
-    attend = Attend(heads = 6, causal = True, add_zero_kv = True, hyperbolic_type = hyperbolic_type)
+@param('l2_distance', (False, True))
+def test_grouped_attention_matches_repeated_kv(query_len, l2_distance):
+    attend = Attend(heads = 6, causal = True, add_zero_kv = True, l2_distance = l2_distance)
     q = torch.randn(2, 6, query_len, 8, requires_grad = True)
     k = torch.randn(2, 2, 9, 8, requires_grad = True)
     v = torch.randn(2, 2, 9, 4, requires_grad = True)
@@ -100,6 +101,42 @@ def test_readme():
 
     loss = model(src, tgt, mask = src_mask)
     loss.backward()
+
+@param('image_size', (16, (16, 24), (24, 16)))
+@param('patch_size', (4, (4, 8)))
+def test_vision_transformer(image_size, patch_size):
+    model = ViTransformerWrapper(
+        image_size = image_size,
+        patch_size = patch_size,
+        num_classes = 3,
+        attn_layers = Encoder(dim = 16, depth = 1, heads = 2)
+    )
+
+    h, w = model.image_size
+    ph, pw = model.patch_size
+    nh, nw = model.patch_grid
+
+    logits, embeds = model(torch.randn(2, 3, h, w), return_logits_and_embeddings = True)
+    assert embeds.shape == (2, nh * nw, 16) and logits.shape == (2, 3)
+
+    # smaller input slices 2d pos emb independently
+
+    smaller_embeds = model(torch.randn(2, 3, h - ph, w - pw), return_embeddings = True)
+    assert smaller_embeds.shape == (2, (nh - 1) * (nw - 1), 16)
+
+    (smaller_embeds * torch.randn_like(smaller_embeds)).sum().backward()
+    pos_grad = rearrange(model.pos_embedding.grad, '1 (h w) d -> h w d', h = nh, w = nw)
+    assert (pos_grad[-1, :] == 0).all() and (pos_grad[:, -1] == 0).all()
+
+    if h != w:
+        with pytest.raises(AssertionError):
+            model(torch.randn(2, 3, w, h))
+
+    with pytest.raises(AssertionError):
+        model(torch.randn(2, 3, h - 1, w))
+
+    with pytest.raises(AssertionError):
+        ViTransformerWrapper(image_size = (h + 1, w), patch_size = patch_size, attn_layers = Encoder(dim = 16, depth = 1, heads = 2))
 
 def test_kv_cache():
     torch.manual_seed(0)
@@ -380,7 +417,7 @@ def test_l2_distance(attn_one_kv_head, attn_qk_norm_dim_scale):
 
     model(x)
 
-@param('attn_hyperbolic_type', ('minkowski', 'geodesic', 'dot'))
+@param('attn_hyperbolic_type', ('minkowski', 'geodesic'))
 @param('attn_one_kv_head', (True, False))
 @param('attn_flash', (False, True))
 def test_hyperbolic(attn_hyperbolic_type, attn_one_kv_head, attn_flash):
@@ -408,6 +445,82 @@ def test_hyperbolic_geodesic_attn():
     x = torch.randn(2, 32, 128)
     out = attn(x)
     assert out.shape == x.shape
+
+def test_custom_attend_hyperbolic():
+    from x_transformers import HyperbolicAttend
+
+    attend = HyperbolicAttend(heads = 4, dim_head = 32)
+
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 64,
+        attn_layers = Decoder(
+            dim = 128,
+            depth = 2,
+            heads = 4,
+            attn_dim_head = 32,
+            rotary_pos_emb = True,
+            attn_custom_attend = attend
+        )
+    )
+
+    attends = [layer.attend for _, layer, _ in model.attn_layers.layers if isinstance(layer, Attention)]
+    assert attends[0] is not attends[1] and attends[0] is not attend
+    assert attends[0].q_weight is not attends[1].q_weight
+
+    x = torch.randint(0, 256, (2, 32))
+    logits = model(x)
+    logits.sum().backward()
+
+    assert all(a.log_scale.grad is not None for a in attends)
+
+def test_custom_attend_fisher_rao():
+    from einops import einsum
+    from x_transformers.attend import create_causal_mask
+
+    class FisherRaoAttend(Module):
+        def __init__(self, heads):
+            super().__init__()
+            self.scale = nn.Parameter(torch.full((1, heads, 1, 1), 4.))
+
+        def forward(self, q, k, v, causal = False, **kwargs):
+            q, k = (F.rms_norm(t, (t.shape[-1],)) for t in (q, k))
+            q, k = (t.softmax(dim = -1).clamp(min = 1e-5).sqrt() for t in (q, k))
+
+            fidelity = einsum(q, k, 'b h i d, b h j d -> b h i j').clamp(max = 1. - 1e-5)
+            sim = -2. * fidelity.acos() * self.scale
+
+            if causal:
+                i, j = sim.shape[-2:]
+                causal_mask = create_causal_mask(i, j, device = q.device)
+                sim = sim.masked_fill(causal_mask, -torch.finfo(sim.dtype).max)
+
+            attn = sim.softmax(dim = -1)
+            return einsum(attn, v, 'b h i j, b h j d -> b h i d')
+
+    attend = FisherRaoAttend(heads = 4)
+
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 64,
+        attn_layers = Decoder(
+            dim = 128,
+            depth = 2,
+            heads = 4,
+            attn_dim_head = 32,
+            attn_custom_attend = attend
+        )
+    )
+
+    attends = [layer.attend for _, layer, _ in model.attn_layers.layers if isinstance(layer, Attention)]
+    assert attends[0] is not attends[1] and attends[0] is not attend
+    assert attends[0].scale is not attends[1].scale
+
+    x = torch.randint(0, 256, (2, 32))
+    logits = model(x)
+    logits.sum().backward()
+
+    assert all(a.scale.grad is not None for a in attends)
 
 def test_reinject_input():
 
@@ -447,6 +560,39 @@ def test_value_residual(
     x = torch.randint(0, 20000, (2, 1024))
 
     model(x)
+
+def test_value_residual_with_gqa():
+
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 1024,
+        attn_layers = Decoder(
+            dim = 128,
+            depth = 4,
+            heads = 8,
+            attn_kv_heads = 2,
+            add_value_residual = True
+        )
+    )
+
+    model.eval()
+
+    x = torch.randint(0, 256, (2, 12))
+
+    logits = model(x)
+
+    # cached decoding matches the full forward
+
+    seq_logits, cache = model(x[:, :8], return_intermediates = True)
+    all_seq_logits = [seq_logits[:, -1:]]
+
+    for i in range(8, 12):
+        seq_logits, cache = model(x[:, :(i + 1)], cache = cache, return_intermediates = True)
+        all_seq_logits.append(seq_logits[:, -1:])
+
+    seq_logits = torch.cat(all_seq_logits, dim = 1)
+
+    assert torch.allclose(seq_logits, logits[:, 7:], atol = 1e-5)
 
 @param('has_num_mem_kv', (False, True))
 def test_forgetting_transformer(
@@ -3246,6 +3392,52 @@ def test_ttt_write_batch_size_independent(batch_size):
 
     assert torch.allclose(mem_batched, mem_single, atol = 1e-4)
 
+@param('ttt_decay_to_init', (False, True))
+@param('ttt_use_muon', (False, True))
+def test_ttt_adaptive_e2e(ttt_decay_to_init, ttt_use_muon):
+    from x_transformers.xl_autoregressive_wrapper import XLAutoregressiveWrapper, TTTModuleWrapper
+    from x_transformers import Decoder, TransformerWrapper
+
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 32,
+        max_mem_len = 32,
+        attn_layers = Decoder(
+            dim = 64,
+            depth = 2,
+            heads = 4
+        )
+    )
+
+    wrapper = XLAutoregressiveWrapper(
+        model,
+        tbptt_steps = 2,
+        ttt_module_paths = ('attn_layers.layers.3.1.ff.0.0', 'attn_layers.layers.3.1.ff.2'),
+        ttt_lr = 1e-1,
+        ttt_wd = 0.05,
+        ttt_decay_to_init = ttt_decay_to_init,
+        ttt_learn_lr_wd = True,
+        ttt_data_gated_lr_wd = True,
+        ttt_grad_clip = 1.0,
+        ttt_use_muon = ttt_use_muon,
+        ttt_muon_lr = 1e-1
+    )
+
+    x = torch.randint(0, 256, (2, 97))
+    loss = wrapper(x)
+    loss.backward()
+
+    assert exists(wrapper.ttt_learned_log_lr_wd.grad)
+    assert exists(wrapper.ttt_gate.proj.weight.grad)
+
+    out = wrapper.generate(x[:, :40], 10, temperature = 0.9, eos_token = 1)
+    assert out.shape == (2, 10)
+
+    TTTModuleWrapper.reset_all(wrapper)
+    for mod in wrapper.ttt_wrappers.values():
+        assert not exists(mod.batch_params)
+        assert not exists(mod.init_batch_params)
+
 @param('dynamics_type', ('residual', 'gru', 'custom'))
 @param('loss_type', ('smooth_l1', 'mse_and_cosine_sim'))
 def test_next_latent(dynamics_type, loss_type):
@@ -4381,3 +4573,227 @@ def test_flung(block_size, tie_embedding, norm_pred_embed, xm_candidates):
 
         assert (dense_train - flex_train).abs().max().item() < 1e-4
         assert (dense_sample - flex_sample).abs().max().item() < 1e-4
+
+@param('lucid_beta', (False, True))
+@param('chunk_size', (None, 16))
+@param('polar_pos_emb', (False, True))
+def test_lucid_attend(lucid_beta, chunk_size, polar_pos_emb):
+    from torch_einops_utils.shape import shape
+    from x_transformers import AutoregressiveWrapper
+
+    torch.manual_seed(42)
+
+    model = TransformerWrapper(
+        num_tokens = 64,
+        max_seq_len = 64,
+        use_abs_pos_emb = False,
+        attn_layers = Decoder(
+            dim = 64,
+            depth = 2,
+            heads = 4,
+            attn_kv_heads = 2,
+            attn_dim_head = 16,
+            rotary_pos_emb = not polar_pos_emb,
+            polar_pos_emb = polar_pos_emb,
+            attn_qk_rmsnorm = True,
+            attn_lucid = True,
+            attn_lucid_beta = lucid_beta,
+            attn_lucid_chunk_size = chunk_size,
+            verbose = False,
+        )
+    )
+
+    tokens = torch.randint(0, 64, (2, 36))
+    logits = model(tokens)
+    logits.sum().backward()
+
+    shape(logits, 'b n d', b = 2, n = 36, d = 64)
+    assert all(exists(p.grad) and torch.isfinite(p.grad).all() for p in model.parameters())
+
+    # cached vs uncached decode equivalence (1-token steps + multi-token chunk)
+
+    model.eval()
+    with torch.no_grad():
+        full_logits = model(tokens)
+
+        prefix_logits, cache = model(tokens[:, :20], return_intermediates = True)
+        chunks = [prefix_logits]
+
+        for t in range(20, 32):
+            step_logits, cache = model(tokens[:, :t + 1], cache = cache, return_intermediates = True)
+            chunks.append(step_logits[:, -1:])
+
+        spec_logits, cache = model(tokens, cache = cache, cache_age = 4, return_intermediates = True)
+        chunks.append(spec_logits[:, -4:])
+
+        assert torch.allclose(full_logits, torch.cat(chunks, dim = 1), atol = 5e-4)
+
+    # autoregressive generation parity and padded suffix non-leakage
+
+    if lucid_beta and not exists(chunk_size) and not polar_pos_emb:
+        ar = AutoregressiveWrapper(model)
+        prompts = torch.randint(0, 64, (2, 12))
+
+        torch.manual_seed(0)
+        cached = ar.generate(prompts, seq_len = 8, temperature = 0., cache_kv = True)
+        torch.manual_seed(0)
+        uncached = ar.generate(prompts, seq_len = 8, temperature = 0., cache_kv = False)
+        assert torch.equal(cached, uncached)
+
+        other = tokens.clone()
+        other[:, 20:] = (other[:, 20:] + 5) % 64
+        mask = torch.ones((2, 36), dtype = torch.bool)
+        mask[:, 20:] = False
+
+        with torch.no_grad():
+            assert torch.allclose(model(tokens, mask = mask)[:, :20], model(other, mask = mask)[:, :20], atol = 1e-5)
+
+def test_custom_value_preconditioner():
+    from einops import einsum
+    from x_transformers import Encoder, LucidPreconditioner
+
+    torch.manual_seed(0)
+    tokens = torch.randint(0, 32, (2, 20))
+
+    # 1. swap kernel_fn + key_norm_fn inside LucidPreconditioner (keeps triangular solve, chunking, beta, kv-cache)
+
+    rbf_kernel = lambda qk, kk, scale: (-torch.cdist(qk, kk).pow(2) * 0.5 * scale).exp()
+    l2_norm = lambda k: F.normalize(k, dim = -1)
+
+    model_rbf = TransformerWrapper(
+        num_tokens = 32, max_seq_len = 32,
+        attn_layers = Decoder(
+            dim = 64, depth = 2, heads = 4, attn_kv_heads = 2, rotary_pos_emb = True,
+            attn_lucid = True, attn_lucid_beta = True, attn_lucid_chunk_size = 8,
+            attn_lucid_kernel_fn = rbf_kernel, attn_lucid_key_norm_fn = l2_norm, verbose = False
+        )
+    )
+    logits = model_rbf(tokens)
+    logits.sum().backward()
+    assert all(exists(p.grad) and torch.isfinite(p.grad).all() for p in model_rbf.parameters())
+
+    model_rbf.eval()
+    with torch.no_grad():
+        full = model_rbf(tokens)
+        p0, cache = model_rbf(tokens[:, :12], return_intermediates = True)
+        steps = [p0]
+        for t in range(12, 20):
+            s, cache = model_rbf(tokens[:, :t + 1], cache = cache, return_intermediates = True)
+            steps.append(s[:, -1:])
+        assert torch.allclose(full, torch.cat(steps, dim = 1), atol = 5e-4)
+
+    # 2. swap entire preconditioner with a plain callable (e.g. 1st-order Neumann) + cached decode parity
+
+    def neumann(k, v):
+        kn = F.normalize(k, dim = -1)
+        lower = einsum(kn, kn, 'b h i d, b h j d -> b h i j').tril(-1)
+        return v - 0.1 * einsum(lower, v, 'b h i j, b h j d -> b h i d')
+
+    model_fn = TransformerWrapper(
+        num_tokens = 32, max_seq_len = 32,
+        attn_layers = Decoder(dim = 64, depth = 2, heads = 4, rotary_pos_emb = True, attn_value_preconditioner = neumann, verbose = False)
+    )
+    model_fn(tokens).sum().backward()
+    assert all(exists(p.grad) and torch.isfinite(p.grad).all() for p in model_fn.parameters())
+
+    model_fn.eval()
+    with torch.no_grad():
+        full = model_fn(tokens)
+        p0, cache = model_fn(tokens[:, :12], return_intermediates = True)
+        steps = [p0]
+        for t in range(12, 20):
+            s, cache = model_fn(tokens[:, :t + 1], cache = cache, return_intermediates = True)
+            steps.append(s[:, -1:])
+        assert torch.allclose(full, torch.cat(steps, dim = 1), atol = 1e-5)
+
+    # 3. learned nn.Module preconditioner is deep-copied per layer + bidirectional Encoder works without causal
+
+    class LearnedPrecond(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.alpha = nn.Parameter(torch.tensor(0.1))
+
+        def forward(self, k, v):
+            kn = F.normalize(k, dim = -1)
+            gram = einsum(kn, kn, 'b h i d, b h j d -> b h i j')
+            return v - self.alpha * einsum(gram, v, 'b h i j, b h j d -> b h i d')
+
+    enc = Encoder(dim = 64, depth = 2, heads = 4, attn_value_preconditioner = LearnedPrecond(), verbose = False)
+    preconds = [layer[1].attend.preconditioner for lt, layer in zip(enc.layer_types, enc.layers) if lt == 'a']
+    assert preconds[0] is not preconds[1]
+    assert isinstance(LucidPreconditioner(), nn.Module)
+
+    enc(torch.randn(2, 16, 64)).sum().backward()
+    assert all(exists(p.alpha.grad) and torch.isfinite(p.alpha.grad).all() for p in preconds)
+
+def test_custom_flash_fn(monkeypatch):
+    import x_transformers.mps_flash as mps_flash_mod
+    from x_transformers import Attend, tri_dao_flash_attn, mps_flash_attention
+
+    calls = []
+
+    def mock_triton(q, k, v, causal = False, sm_scale = None):
+        calls.append('triton')
+        return F.scaled_dot_product_attention(q, k, v, is_causal = causal, scale = sm_scale)
+
+    def mock_tri_dao(q, k, v, softmax_scale = None, causal = False):
+        calls.append('tri_dao')
+        q, k, v = (rearrange(t, 'b n h d -> b h n d') for t in (q, k, v))
+        out = F.scaled_dot_product_attention(q, k, v, is_causal = causal, scale = softmax_scale)
+        return rearrange(out, 'b h n d -> b n h d'), None
+
+    tokens = torch.randint(0, 32, (2, 24))
+
+    for name, fn, lucid in (
+        ('triton',  mock_triton, False),
+        ('triton',  mock_triton, True),
+        ('tri_dao', tri_dao_flash_attn(mock_tri_dao), False),
+        ('sdpa',    F.scaled_dot_product_attention, False),
+    ):
+        calls.clear()
+        decoder_kwargs = dict(dim = 64, depth = 2, heads = 4, attn_kv_heads = 2, rotary_pos_emb = True, attn_lucid = lucid, verbose = False)
+
+        torch.manual_seed(0)
+        eager = TransformerWrapper(num_tokens = 32, max_seq_len = 32, attn_layers = Decoder(**decoder_kwargs))
+        torch.manual_seed(0)
+        plugged = TransformerWrapper(num_tokens = 32, max_seq_len = 32, attn_layers = Decoder(attn_flash_fn = fn, **decoder_kwargs))
+
+        out_eager = eager(tokens)
+        out_plugged = plugged(tokens)
+        out_plugged.sum().backward()
+
+        assert torch.allclose(out_eager, out_plugged, atol = 1e-5)
+        assert all(exists(p.grad) and torch.isfinite(p.grad).all() for p in plugged.parameters())
+
+        if name != 'sdpa':
+            assert calls == [name, name]
+
+    # fail-fast backend availability guards
+
+    q_cpu = torch.randn(1, 2, 8, 16)
+    with pytest.raises(AssertionError):
+        mps_flash_attention(q_cpu, q_cpu, q_cpu)
+
+    monkeypatch.setattr(mps_flash_mod, 'is_mps_flash_available', lambda: False)
+    with pytest.raises(AssertionError):
+        Attend(flash_fn = mps_flash_attention)
+
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    monkeypatch.delenv('TRITON_INTERPRET', raising = False)
+
+    def fake_triton(q, k, v, causal = False):
+        return v
+    fake_triton.__module__ = 'triton.runtime.jit'
+
+    def fake_flash_attn(q, k, v, causal = False):
+        return v
+    fake_flash_attn.__module__ = 'flash_attn.flash_attn_interface'
+
+    for call in (
+        lambda: tri_dao_flash_attn(),
+        lambda: Attend(flash_fn = fake_flash_attn),
+        lambda: Attend(flash_fn = fake_triton),
+        lambda: Attend(flash = True, flash_pack_seq = True),
+    ):
+        with pytest.raises(AssertionError):
+            call()
