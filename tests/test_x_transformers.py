@@ -5011,3 +5011,39 @@ def test_cached_inference_past_max_seq_len_and_chunk_boundaries():
     ).eval()
     with torch.no_grad():
         assert torch.isfinite(qkvo_model(torch.randint(0, 32, (2, 12)))).all()
+
+@param('head_kwargs', (
+    dict(euclidean_logits = True),
+    dict(euclidean_logits = True, logits_head_kwargs = dict(squared = True)),
+    dict(minkowski_logits = True),
+    dict(minkowski_logits = True, logits_head_kwargs = dict(curvature = 4., learned_curvature = True)),
+    dict(minkowski_logits = True, logits_head_kwargs = dict(curvature = 4., squared = True)),
+))
+def test_euclidean_and_minkowski_logits(head_kwargs):
+    from x_transformers import EuclideanLinear, MinkowskiLinear
+
+    model = TransformerWrapper(
+        num_tokens = 64,
+        max_seq_len = 16,
+        attn_layers = Decoder(dim = 32, depth = 2, heads = 4, rotary_pos_emb = True),
+        **head_kwargs
+    )
+
+    x = torch.randint(0, 64, (2, 10))
+    logits = model(x)
+    assert logits.shape == (2, 10, 64)
+    assert torch.isfinite(logits).all()
+
+    logits.sum().backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters() if p.requires_grad)
+
+    # verify MinkowskiLinear smoothly converges to EuclideanLinear as c -> 0+
+
+    euc = EuclideanLinear(32, 16)
+    mink = MinkowskiLinear(32, 16, curvature = 1e-5, curvature_eps = 1e-8)
+    with torch.no_grad():
+        mink.weight.copy_(euc.weight)
+        mink.scale.copy_(euc.scale)
+
+    h = torch.randn(4, 32)
+    assert torch.allclose(mink(h), euc(h), atol = 1e-4, rtol = 1e-4)

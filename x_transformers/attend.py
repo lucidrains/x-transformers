@@ -167,6 +167,11 @@ def qk_l2_dist_squared(q, k):
     dot, q_sq, k_sq = qk_dot_and_norms(q, k)
     return (q_sq + k_sq - 2. * dot).to(q.dtype)
 
+def minkowski_hyp_term(x_sq, y_sq, curvature):
+    u_x = (1. + curvature * x_sq).sqrt()
+    u_y = (1. + curvature * y_sq).sqrt()
+    return (x_sq + y_sq + curvature * x_sq * y_sq) / (1. + u_x * u_y)
+
 def qk_minkowski_sim(q, k, curvature):
     dot, q_sq, k_sq = qk_dot_and_norms(q, k)
 
@@ -176,9 +181,7 @@ def qk_minkowski_sim(q, k, curvature):
     else:
         c = float(curvature)
 
-    u_q = (1. + c * q_sq).sqrt()
-    u_k = (1. + c * k_sq).sqrt()
-    hyp_term = (q_sq + k_sq + c * q_sq * k_sq) / (1. + u_q * u_k)
+    hyp_term = minkowski_hyp_term(q_sq, k_sq, c)
     return (dot - hyp_term).to(q.dtype)
 
 def augment_l2_distance_qk(q, k):

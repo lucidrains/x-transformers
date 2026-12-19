@@ -12,6 +12,8 @@ from x_transformers.x_transformers import (
     TransformerWrapper,
     ViTransformerWrapper,
     TransformerBlock,
+    EuclideanLinear,
+    MinkowskiLinear,
     layer_schedule,
     variable_width_schedule,
     default_device
