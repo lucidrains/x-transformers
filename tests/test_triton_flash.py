@@ -1230,18 +1230,18 @@ def test_triton_sm80_bf16_ptx_compilation():
         "    'Q_ptr': '*bf16', 'K_ptr': '*bf16', 'V_ptr': '*bf16', 'O_ptr': '*bf16', 'L_ptr': '*fp32',\n"
         "    'Mask_ptr': '*u8', 'Bias_ptr': '*fp32', 'Sink_ptr': '*fp32',\n"
         "    'PosQ0_ptr': '*fp32', 'PosQ1_ptr': '*fp32', 'PosK0_ptr': '*fp32', 'PosK1_ptr': '*fp32',\n"
-        "    'RelW_ptr': '*fp32', 'RelBank_ptr': '*fp32',\n"
+        "    'RelW_ptr': '*fp32', 'RelBank_ptr': '*fp32', 'Curv_ptr': '*fp32',\n"
         "    'N_q': 'i32', 'N_k': 'i32', 'H_q': 'i32', 'H_kv': 'i32',\n"
         "    'scale': 'fp32', 'softclamp': 'fp32', 'inv_softclamp': 'fp32', 'window_size': 'i32',\n"
         "    'mask_sb': 'i64', 'mask_sh': 'i64', 'mask_sq': 'i64',\n"
         "    'bias_sb': 'i64', 'bias_sh': 'i64', 'bias_sq': 'i64',\n"
         "    'dropout_p': 'fp32', 'inv_keep_prob': 'fp32', 'rng_seed': 'i32',\n"
-        "    'pos_q_sb': 'i64', 'pos_k_sb': 'i64', 'rel_max_dist': 'i32', 'prefix_kv': 'i32',\n"
+        "    'pos_q_sb': 'i64', 'pos_k_sb': 'i64', 'rel_max_dist': 'i32', 'prefix_kv': 'i32', 'curv_scalar': 'fp32',\n"
         "}\n"
         "for extra in (\n"
-        "    dict(HAS_ROTARY = False, HAS_POPE = False, HAS_POPE_BIAS = False, HAS_REL_PROJ = False, REL_R = 1),\n"
-        "    dict(HAS_ROTARY = True,  HAS_POPE = False, HAS_POPE_BIAS = False, HAS_REL_PROJ = False, REL_R = 1),\n"
-        "    dict(HAS_ROTARY = False, HAS_POPE = True,  HAS_POPE_BIAS = True,  HAS_REL_PROJ = True,  REL_R = 16),\n"
+        "    dict(HAS_ROTARY = False, HAS_POPE = False, HAS_POPE_BIAS = False, HAS_REL_PROJ = False, REL_R = 1, SCORE_MODE = 0, CURV_IS_TENSOR = False, CURV_PER_HEAD = False),\n"
+        "    dict(HAS_ROTARY = True,  HAS_POPE = False, HAS_POPE_BIAS = False, HAS_REL_PROJ = False, REL_R = 1, SCORE_MODE = 1, CURV_IS_TENSOR = False, CURV_PER_HEAD = False),\n"
+        "    dict(HAS_ROTARY = False, HAS_POPE = True,  HAS_POPE_BIAS = True,  HAS_REL_PROJ = True,  REL_R = 16, SCORE_MODE = 2, CURV_IS_TENSOR = True, CURV_PER_HEAD = True),\n"
         "):\n"
         "    c = triton_compile(ASTSource(fn = tf._flash_fwd_kernel, signature = sig, constexprs = dict(\n"
         "        D_QK = 64, D_V = 64, D_QK_PAD = 64, D_V_PAD = 64, BLOCK_M = 64, BLOCK_N = 32,\n"
@@ -1258,3 +1258,426 @@ def test_triton_sm80_bf16_ptx_compilation():
     env = dict(os.environ, TRITON_INTERPRET = '0')
     res = subprocess.run([sys.executable, '-c', code], env = env, capture_output = True, text = True)
     assert res.returncode == 0, f'SM80 bf16 PTX compilation failed:\n{res.stderr}'
+
+# euclidean distance & minkowski hyperbolic (including learned per-head softplus curvature)
+
+@param('score_kind', ('euclidean', 'minkowski_scalar', 'minkowski_zero', 'minkowski_tiny', 'minkowski_learned_scalar', 'minkowski_learned_per_head'))
+@param('dtype', (torch.float32, torch.float16, torch.bfloat16))
+@param('causal', (False, True))
+def test_triton_flash_euclidean_and_minkowski_dtypes(score_kind, dtype, causal):
+    if dtype == torch.bfloat16 and is_triton_interpret():
+        pytest.skip('Triton interpreter does not unpack bfloat16 uint16 storage')
+
+    torch.manual_seed(40)
+    dev = triton_device()
+    seq_len = 35 if is_triton_interpret() else 97
+
+    q, k, v = make_qkv(2, 4, 2, seq_len, 64, dtype = dtype)
+    q_ref, k_ref, v_ref = (t.detach().float().clone().requires_grad_(True) for t in (q, k, v))
+    grad_out = torch.randn_like(q)
+
+    l2_distance = score_kind == 'euclidean'
+    raw_c = raw_c_ref = None
+
+    if score_kind == 'euclidean':
+        curv = curv_ref = None
+    elif score_kind == 'minkowski_scalar':
+        curv = curv_ref = 1.25
+    elif score_kind == 'minkowski_zero':
+        curv = curv_ref = 0.0
+    elif score_kind == 'minkowski_tiny':
+        curv = curv_ref = 1e-6
+    elif score_kind == 'minkowski_learned_scalar':
+        raw_c = torch.tensor(-0.3, device = dev, dtype = torch.float32, requires_grad = True)
+        raw_c_ref = raw_c.detach().clone().requires_grad_(True)
+        curv = torch.nn.functional.softplus(raw_c)
+        curv_ref = torch.nn.functional.softplus(raw_c_ref)
+    else:
+        raw_c = torch.tensor([-2.0, -0.2, 0.5, 1.5], device = dev, dtype = torch.float32, requires_grad = True)
+        raw_c_ref = raw_c.detach().clone().requires_grad_(True)
+        curv = torch.nn.functional.softplus(raw_c)
+        curv_ref = torch.nn.functional.softplus(raw_c_ref)
+
+    out, _ = Attend(causal = causal, l2_distance = l2_distance, flash = True)(q, k, v, minkowski_curvature = curv)
+    out.backward(grad_out)
+
+    ref, _ = Attend(causal = causal, l2_distance = l2_distance, flash = False)(q_ref, k_ref, v_ref, minkowski_curvature = curv_ref)
+    ref.backward(grad_out.float())
+
+    tol = DTYPE_TOLS[dtype]
+    assert_grads_close(
+        (out, q.grad, k.grad, v.grad),
+        (ref, q_ref.grad, k_ref.grad, v_ref.grad),
+        tol,
+        rtol = 1e-2 if dtype != torch.float32 else 0.
+    )
+
+    if exists(raw_c):
+        assert_grads_close((raw_c.grad,), (raw_c_ref.grad,), tol * 4., rtol = 2e-2 if dtype != torch.float32 else 1e-3)
+
+@param('l2_distance', (True, False))
+@param('shape_cfg', (
+    (4, 1, 64, 64, 64, 64),    # MQA
+    (4, 2, 40, 73, 7, 15),     # cross-attn + tiny non-pow2 dims
+    (4, 2, 40, 73, 37, 51),    # cross-attn + odd non-square dims
+    (4, 2, 96, 96, 128, 128),  # dim = 128
+    (4, 2, 64, 64, 256, 256),  # dim = 256
+    (4, 2, 0, 16, 64, 64),     # empty q
+    (4, 2, 16, 0, 64, 64),     # empty k
+))
+def test_triton_flash_euclidean_and_minkowski_shapes(l2_distance, shape_cfg):
+    torch.manual_seed(41)
+    dev = triton_device()
+    heads, kv_heads, q_len, k_len, dim_qk, dim_v = shape_cfg
+
+    q = torch.randn(2, heads, q_len, dim_qk, device = dev, requires_grad = True)
+    k = torch.randn(2, kv_heads, k_len, dim_qk, device = dev, requires_grad = True)
+    v = torch.randn(2, kv_heads, k_len, dim_v, device = dev, requires_grad = True)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    grad_out = torch.randn(2, heads, q_len, dim_v, device = dev)
+
+    raw_c = raw_c_ref = curv = curv_ref = None
+    if not l2_distance:
+        raw_c = torch.linspace(-1.5, 1.0, heads, device = dev, requires_grad = True)
+        raw_c_ref = raw_c.detach().clone().requires_grad_(True)
+        curv = torch.nn.functional.softplus(raw_c)
+        curv_ref = torch.nn.functional.softplus(raw_c_ref)
+
+    out = triton_flash_attention(
+        q, k, v,
+        causal = (q_len == k_len and q_len > 0),
+        gqa_mod_layout = True,
+        l2_distance = l2_distance,
+        minkowski_curvature = curv,
+    )
+    out.backward(grad_out)
+
+    if q_len == 0 or k_len == 0:
+        assert out.shape == (2, heads, q_len, dim_v)
+        assert (out == 0).all()
+        assert all(torch.isfinite(t.grad).all() and (t.grad == 0).all() for t in (q, k, v))
+        if exists(raw_c):
+            assert torch.isfinite(raw_c.grad).all() and (raw_c.grad == 0).all()
+        return
+
+    ref, _ = Attend(causal = (q_len == k_len), l2_distance = l2_distance, flash = False)(q_ref, k_ref, v_ref, minkowski_curvature = curv_ref)
+    ref.backward(grad_out)
+
+    assert_grads_close(
+        (out, q.grad, k.grad, v.grad),
+        (ref, q_ref.grad, k_ref.grad, v_ref.grad),
+        2e-4
+    )
+    if exists(raw_c):
+        assert_grads_close((raw_c.grad,), (raw_c_ref.grad,), 5e-4, rtol = 1e-3)
+
+def test_triton_flash_minkowski_zero_curvature_matches_euclidean():
+    torch.manual_seed(42)
+    dev = triton_device()
+
+    q, k, v = make_qkv(2, 4, 2, 80, 64)
+    q2, k2, v2 = clone_for_grad(q, k, v)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    grad_out = torch.randn_like(q)
+
+    scale = 64 ** -0.5
+    c_zero = torch.zeros(4, device = dev, requires_grad = True)
+    c_zero_ref = torch.zeros(4, device = dev, requires_grad = True)
+
+    out_e = triton_flash_attention(q, k, v, causal = True, scale = scale, gqa_mod_layout = True, l2_distance = True)
+    out_e.backward(grad_out)
+
+    out_m = triton_flash_attention(q2, k2, v2, causal = True, scale = 2. * scale, gqa_mod_layout = True, minkowski_curvature = c_zero)
+    out_m.backward(grad_out)
+
+    ref_m, _ = Attend(causal = True, scale = 2. * scale, flash = False)(q_ref, k_ref, v_ref, minkowski_curvature = c_zero_ref)
+    ref_m.backward(grad_out)
+
+    assert_grads_close((out_m, q2.grad, k2.grad, v2.grad), (out_e, q.grad, k.grad, v.grad), 1e-5)
+    assert_grads_close((c_zero.grad,), (c_zero_ref.grad,), 2e-4, rtol = 1e-3)
+
+@param('l2_distance', (True, False))
+@param('feature_cfg', ('mask_sink_clamp_bias', 'window_4d_mask', 'dropout_fd', 'talking_heads', 'talking_heads_dropout_fd', 'rotary_xpos', 'pope_rel_proj'))
+def test_triton_flash_euclidean_and_minkowski_features(l2_distance, feature_cfg):
+    from x_transformers.x_transformers import RotaryEmbedding, PolarEmbedding, RelativeProjPositionalBias, apply_rotary_to_qk, apply_polar_to_qk
+
+    torch.manual_seed(43)
+    dev = triton_device()
+    b, h, kvh, n, d = (1, 4, 2, 32, 32) if 'fd' in feature_cfg else (2, 4, 2, 64, 64)
+    q, k, v = make_qkv(b, h, kvh, n, d)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    grad_out = torch.randn_like(q)
+
+    raw_c = raw_c_ref = curv = curv_ref = None
+    if not l2_distance:
+        raw_c = torch.tensor([-1.2, 0.0, 0.7, 1.8], device = dev, requires_grad = True)
+        raw_c_ref = raw_c.detach().clone().requires_grad_(True)
+        curv = torch.nn.functional.softplus(raw_c)
+        curv_ref = torch.nn.functional.softplus(raw_c_ref)
+
+    if feature_cfg == 'mask_sink_clamp_bias':
+        mask = torch.ones(b, n, device = dev, dtype = torch.bool)
+        mask[0, 40:] = False
+        mask[1, :] = False
+        sink = torch.randn(b, h, n, device = dev, requires_grad = True)
+        sink_ref = sink.detach().clone().requires_grad_(True)
+        bias = torch.randn(1, h, n, n, device = dev, requires_grad = True)
+        bias_ref = bias.detach().clone().requires_grad_(True)
+
+        out = triton_flash_attention(
+            q, k, v,
+            causal = True,
+            key_mask = mask,
+            attn_bias = bias,
+            softclamp_value = 15.,
+            sink_logits = sink,
+            gqa_mod_layout = True,
+            l2_distance = l2_distance,
+            minkowski_curvature = curv,
+        )
+        out.backward(grad_out)
+
+        ref, _ = Attend(causal = True, softclamp_logits = True, logit_softclamp_value = 15., l2_distance = l2_distance, flash = False)(
+            q_ref, k_ref, v_ref, mask = mask, attn_bias = bias_ref, sink_logits = sink_ref, minkowski_curvature = curv_ref
+        )
+        ref.backward(grad_out)
+
+        assert_grads_close(
+            (out, q.grad, k.grad, v.grad, sink.grad, bias.grad),
+            (ref, q_ref.grad, k_ref.grad, v_ref.grad, sink_ref.grad, bias_ref.grad),
+            3e-4, rtol = 1e-3
+        )
+
+    elif feature_cfg == 'window_4d_mask':
+        pos = torch.arange(n, device = dev)
+        win_mask = (pos[None, :] <= pos[:, None]) & (pos[None, :] >= pos[:, None] - 23)
+        m4 = torch.rand(b, h, n, n, device = dev) > 0.25
+        m4[:, :, :, 0] = True
+
+        out = triton_flash_attention(
+            q, k, v,
+            causal = True,
+            window_size = 24,
+            attn_mask = m4,
+            gqa_mod_layout = True,
+            l2_distance = l2_distance,
+            minkowski_curvature = curv,
+        )
+        out.backward(grad_out)
+
+        ref, _ = Attend(causal = False, l2_distance = l2_distance, flash = False)(
+            q_ref, k_ref, v_ref, mask = m4 & rearrange(win_mask, 'i j -> 1 1 i j'), minkowski_curvature = curv_ref
+        )
+        ref.backward(grad_out)
+
+        assert_grads_close((out, q.grad, k.grad, v.grad), (ref, q_ref.grad, k_ref.grad, v_ref.grad), 2e-4)
+
+    elif feature_cfg in ('dropout_fd', 'talking_heads_dropout_fd'):
+        th_kwargs = {}
+        if feature_cfg == 'talking_heads_dropout_fd':
+            w_pre = (torch.eye(h, device = dev) + 0.1 * torch.randn(h, h, device = dev)).requires_grad_(True)
+            w_post = (torch.eye(h, device = dev) + 0.1 * torch.randn(h, h, device = dev)).requires_grad_(True)
+            th_kwargs = dict(pre_talking_heads = w_pre, post_talking_heads = w_post)
+
+        def loss_fn():
+            torch.manual_seed(999)
+            c_val = torch.nn.functional.softplus(raw_c) if exists(raw_c) else None
+            o = triton_flash_attention(
+                q, k, v,
+                causal = True,
+                dropout_p = 0.25,
+                gqa_mod_layout = True,
+                l2_distance = l2_distance,
+                minkowski_curvature = c_val,
+                **th_kwargs
+            )
+            return (o * grad_out).sum()
+
+        loss_fn().backward()
+        checks = [(q, (0, 1, 5, 3)), (k, (0, 1, 4, 7)), (v, (0, 0, 2, 5))]
+        if exists(raw_c):
+            checks.extend([(raw_c, (0,)), (raw_c, (2,))])
+        assert_fd_close(loss_fn, checks, eps = 1e-3, tol = 5e-3)
+        return
+
+    elif feature_cfg == 'talking_heads':
+        kw = dict(
+            heads = h,
+            causal = True,
+            pre_talking_heads = True,
+            post_talking_heads = True,
+            pre_scale_post_talking_heads = True,
+            l2_distance = l2_distance,
+        )
+        flash_attend = Attend(flash_fn = triton_flash_attention, **kw).to(dev)
+        eager_attend = Attend(flash = False, **kw).to(dev)
+        with torch.no_grad():
+            for p in flash_attend.parameters():
+                p.normal_(0., 0.2)
+            eager_attend.load_state_dict(flash_attend.state_dict())
+
+        bias = torch.randn(1, h, n, n, device = dev, requires_grad = True)
+        bias_ref = bias.detach().clone().requires_grad_(True)
+
+        out, _ = flash_attend(q, k, v, attn_bias = bias, minkowski_curvature = curv)
+        out.backward(grad_out)
+
+        ref, _ = eager_attend(q_ref, k_ref, v_ref, attn_bias = bias_ref, minkowski_curvature = curv_ref)
+        ref.backward(grad_out)
+
+        assert_grads_close((out, q.grad, k.grad, v.grad, bias.grad), (ref, q_ref.grad, k_ref.grad, v_ref.grad, bias_ref.grad), 3e-4, rtol = 1e-3)
+        for pf, pe in zip(flash_attend.parameters(), eager_attend.parameters()):
+            assert_grads_close((pf.grad,), (pe.grad,), 3e-4, rtol = 1e-3)
+
+    elif feature_cfg == 'rotary_xpos':
+        rope = RotaryEmbedding(d, use_xpos = True).to(dev)
+        rotary_emb = rope.forward_from_seq_len(n)
+
+        out = triton_flash_attention(
+            q, k, v,
+            causal = True,
+            rotary_pos_emb = rotary_emb,
+            pos_emb_prefix_kv = 4,
+            gqa_mod_layout = True,
+            l2_distance = l2_distance,
+            minkowski_curvature = curv,
+        )
+        out.backward(grad_out)
+
+        qr, kr = apply_rotary_to_qk(q_ref, k_ref, rotary_emb, prefix_kv = 4)
+        ref, _ = Attend(causal = True, l2_distance = l2_distance, flash = False)(qr, kr, v_ref, minkowski_curvature = curv_ref)
+        ref.backward(grad_out)
+
+        assert_grads_close((out, q.grad, k.grad, v.grad), (ref, q_ref.grad, k_ref.grad, v_ref.grad), 3e-4, rtol = 1e-3)
+
+    else:  # pope_rel_proj
+        pope = PolarEmbedding(d, heads = h).to(dev)
+        pope_ref = PolarEmbedding(d, heads = h).to(dev)
+        with torch.no_grad():
+            pope.learned_bias.uniform_(-1.0, 0.0)
+            pope_ref.load_state_dict(pope.state_dict())
+
+        rel_proj = RelativeProjPositionalBias(dim = 32, heads = h, num_distance_basis = 8, max_dist = n).to(dev)
+        rel_proj_ref = RelativeProjPositionalBias(dim = 32, heads = h, num_distance_basis = 8, max_dist = n).to(dev)
+        with torch.no_grad():
+            rel_proj.distance_bank.normal_(0., 0.2)
+            rel_proj_ref.load_state_dict(rel_proj.state_dict())
+
+        x_in = torch.randn(b, n, 32, device = dev)
+        rel_w = rel_proj.to_distance_weights(x_in)
+        pos = torch.arange(n, device = dev)
+        polar_emb = pope(pos)
+
+        out = triton_flash_attention(
+            q, k, v,
+            causal = True,
+            polar_pos_emb = polar_emb,
+            rel_proj_pos_bias = (rel_w, rel_proj.distance_bank),
+            gqa_mod_layout = True,
+            l2_distance = l2_distance,
+            minkowski_curvature = curv,
+        )
+        out.backward(grad_out)
+
+        qp, kp = apply_polar_to_qk(q_ref, k_ref, pope_ref(pos))
+        rel_bias = rel_proj_ref(x_in, seq_len_k = n)
+        ref, _ = Attend(causal = True, scale = d ** -0.5, l2_distance = l2_distance, flash = False)(qp, kp, v_ref, attn_bias = rel_bias, minkowski_curvature = curv_ref)
+        ref.backward(grad_out)
+
+        assert_grads_close(
+            (out, q.grad, k.grad, v.grad, pope.learned_bias.grad, rel_proj.distance_bank.grad),
+            (ref, q_ref.grad, k_ref.grad, v_ref.grad, pope_ref.learned_bias.grad, rel_proj_ref.distance_bank.grad),
+            3e-4, rtol = 1e-3
+        )
+
+    if exists(raw_c):
+        assert_grads_close((raw_c.grad,), (raw_c_ref.grad,), 5e-4, rtol = 2e-3)
+
+@param('mode', ('l2_rotary', 'l2_pope', 'minkowski_rotary', 'minkowski_pope_rel_proj'))
+def test_triton_flash_e2e_euclidean_and_hyperbolic(mode, monkeypatch):
+    if is_triton_interpret():
+        pytest.skip('E2E suite runs on real GPU')
+
+    import x_transformers.x_transformers as xt
+
+    torch.manual_seed(44)
+    dev = triton_device()
+    is_l2 = mode.startswith('l2_')
+    use_pope = 'pope' in mode
+    use_rel_proj = 'rel_proj' in mode
+
+    decoder_kwargs = dict(
+        dim = 128,
+        depth = 2,
+        heads = 4,
+        attn_kv_heads = 2,
+        attn_num_mem_kv = 0 if use_pope else 4,
+        rotary_pos_emb = not use_pope,
+        polar_pos_emb = use_pope,
+        attn_use_rel_proj_pos_bias = use_rel_proj,
+        attn_rel_proj_max_dist = 48,
+        attn_l2_distance = is_l2,
+        attn_hyperbolic = not is_l2,
+        attn_hyperbolic_curvature = 0.8,
+        attn_hyperbolic_learned_curvature = not is_l2,
+        verbose = False
+    )
+
+    flash_model = TransformerWrapper(
+        num_tokens = 128,
+        max_seq_len = 128,
+        attn_layers = Decoder(attn_flash = True, **decoder_kwargs)
+    ).to(dev)
+
+    eager_model = TransformerWrapper(
+        num_tokens = 128,
+        max_seq_len = 128,
+        attn_layers = Decoder(attn_flash = False, **decoder_kwargs)
+    ).to(dev)
+
+    with torch.no_grad():
+        for name, param in flash_model.named_parameters():
+            if 'raw_curvature' in name:
+                param.copy_(torch.linspace(-1.0, 1.0, param.numel(), device = dev))
+            elif 'learned_bias' in name or 'distance_bank' in name:
+                param.uniform_(-0.5, 0.5)
+        eager_model.load_state_dict(flash_model.state_dict())
+
+    tokens = torch.randint(0, 128, (2, 48), device = dev)
+    grad_out = torch.randn(2, 48, 128, device = dev)
+
+    with monkeypatch.context() as mp:
+        def forbid(name):
+            def _boom(*args, **kwargs):
+                raise AssertionError(f'{name} should have been fused into triton_flash_attention')
+            return _boom
+
+        if not use_pope:
+            mp.setattr(xt, 'apply_rotary_pos_emb', forbid('apply_rotary_pos_emb'))
+        if use_pope:
+            mp.setattr(xt, 'apply_polar_pos_emb', forbid('apply_polar_pos_emb'))
+        if use_rel_proj:
+            mp.setattr(xt.RelativeProjPositionalBias, 'forward', forbid('RelativeProjPositionalBias.forward'))
+
+        flash_logits = flash_model(tokens)
+        flash_logits.backward(grad_out)
+
+    eager_logits = eager_model(tokens)
+    eager_logits.backward(grad_out)
+
+    assert (flash_logits - eager_logits).abs().max().item() < 5e-4
+    for (name, p_flash), (_, p_eager) in zip(flash_model.named_parameters(), eager_model.named_parameters()):
+        assert exists(p_flash.grad) and exists(p_eager.grad), f'missing grad for {name}'
+        assert torch.allclose(p_flash.grad, p_eager.grad, atol = 2e-3, rtol = 5e-3), f'grad mismatch for {name}'
+
+    # cached autoregressive decode equivalence
+    flash_model.eval()
+    eager_model.eval()
+    with torch.no_grad():
+        full_eager = eager_model(tokens)
+        prefix, cache = flash_model(tokens[:, :30], return_intermediates = True)
+        steps = [prefix]
+        for t in range(30, 48):
+            step_logits, cache = flash_model(tokens[:, :t + 1], cache = cache, return_intermediates = True)
+            steps.append(step_logits[:, -1:])
+        assert (full_eager - torch.cat(steps, dim = 1)).abs().max().item() < 5e-4

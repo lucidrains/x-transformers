@@ -380,7 +380,8 @@ def test_mos():
 
 @param('attn_one_kv_head', (True, False))
 @param('attn_qk_norm_dim_scale', (False, True))
-def test_l2_distance(attn_one_kv_head, attn_qk_norm_dim_scale):
+@param('attn_flash', (False, True))
+def test_l2_distance(attn_one_kv_head, attn_qk_norm_dim_scale, attn_flash):
 
     model = TransformerWrapper(
         num_tokens = 20000,
@@ -393,6 +394,7 @@ def test_l2_distance(attn_one_kv_head, attn_qk_norm_dim_scale):
             attn_qk_norm_dim_scale = attn_qk_norm_dim_scale,
             attn_l2_distance = True,
             attn_one_kv_head = attn_one_kv_head,
+            attn_flash = attn_flash,
         )
     )
 
@@ -400,10 +402,45 @@ def test_l2_distance(attn_one_kv_head, attn_qk_norm_dim_scale):
 
     model(x)
 
+def test_l2_distance_flash_parity():
+    from x_transformers.attend import Attend
+
+    torch.manual_seed(0)
+    q = torch.randn(2, 4, 32, 24, requires_grad = True)
+    k = torch.randn(2, 4, 32, 24, requires_grad = True)
+    v = torch.randn(2, 4, 32, 24, requires_grad = True)
+
+    eager = Attend(l2_distance = True, causal = True, flash = False)
+    flash = Attend(l2_distance = True, causal = True, flash = True)
+
+    out_e, _ = eager(q, k, v)
+    dq_e, dk_e, dv_e = torch.autograd.grad(out_e.square().sum(), (q, k, v))
+
+    out_f, _ = flash(q, k, v)
+    dq_f, dk_f, dv_f = torch.autograd.grad(out_f.square().sum(), (q, k, v))
+
+    assert torch.allclose(out_f, out_e, atol = 1e-5, rtol = 1e-5)
+    assert torch.allclose(dq_f, dq_e, atol = 1e-4, rtol = 1e-4)
+    assert torch.allclose(dk_f, dk_e, atol = 1e-4, rtol = 1e-4)
+    assert torch.allclose(dv_f, dv_e, atol = 1e-4, rtol = 1e-4)
+
 @param('attn_hyperbolic_type', ('minkowski', 'geodesic'))
 @param('attn_one_kv_head', (True, False))
 @param('attn_flash', (False, True))
 def test_hyperbolic(attn_hyperbolic_type, attn_one_kv_head, attn_flash):
+
+    if attn_hyperbolic_type == 'geodesic' and attn_flash:
+        with pytest.raises(AssertionError):
+            Decoder(
+                dim = 128,
+                depth = 2,
+                heads = 4,
+                rotary_pos_emb = True,
+                attn_flash = True,
+                attn_one_kv_head = attn_one_kv_head,
+                attn_hyperbolic_type = 'geodesic',
+            )
+        return
 
     model = TransformerWrapper(
         num_tokens = 256,
@@ -422,6 +459,86 @@ def test_hyperbolic(attn_hyperbolic_type, attn_one_kv_head, attn_flash):
     x = torch.randint(0, 256, (1, 64))
 
     model(x)
+
+def test_hyperbolic_learned_curvature():
+    from x_transformers import HyperbolicAttend
+
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 64,
+        attn_layers = Decoder(
+            dim = 128,
+            depth = 2,
+            heads = 4,
+            rotary_pos_emb = True,
+            attn_hyperbolic_curvature = 0.75,
+            attn_hyperbolic_learned_curvature = True,
+        )
+    )
+
+    attends = [layer.attend for _, layer, _ in model.attn_layers.layers if isinstance(layer, Attention)]
+    assert len(attends) == 2
+
+    for attend in attends:
+        assert isinstance(attend, HyperbolicAttend)
+        assert attend.mode == 'minkowski'
+        assert attend.raw_curvature is not None
+        assert attend.raw_curvature.shape == (4,)
+        assert torch.allclose(attend.get_curvature(), torch.full((4,), 0.75), atol = 1e-6)
+
+    x = torch.randint(0, 256, (2, 32))
+    logits = model(x)
+    logits.sum().backward()
+
+    for attend in attends:
+        assert attend.raw_curvature.grad is not None
+        assert torch.isfinite(attend.raw_curvature.grad).all()
+        assert attend.raw_curvature.grad.abs().sum() > 0
+
+    with torch.no_grad():
+        attends[0].raw_curvature.fill_(-100.)
+        assert (attends[0].get_curvature() >= 0.).all()
+
+def test_hyperbolic_geodesic_assertions():
+    from x_transformers import HyperbolicAttend
+
+    with pytest.raises(AssertionError):
+        HyperbolicAttend(heads = 4, dim_head = 32, mode = 'geodesic', learned_curvature = True)
+
+    with pytest.raises(AssertionError):
+        HyperbolicAttend(heads = 4, dim_head = 32, mode = 'geodesic', flash = True)
+
+    with pytest.raises(AssertionError):
+        HyperbolicAttend(heads = 4, dim_head = 32, mode = 'geodesic', flash_fn = F.scaled_dot_product_attention)
+
+    with pytest.raises(AssertionError):
+        Decoder(dim = 128, depth = 1, heads = 4, attn_hyperbolic_type = 'geodesic', attn_hyperbolic_learned_curvature = True)
+
+def test_hyperbolic_minkowski_zero_curvature_is_euclidean():
+    from x_transformers import HyperbolicAttend
+    from x_transformers.attend import Attend, qk_l2_dist_squared, qk_minkowski_sim
+
+    torch.manual_seed(0)
+    q = torch.randn(2, 4, 24, 32, requires_grad = True)
+    k = torch.randn(2, 4, 24, 32, requires_grad = True)
+    v = torch.randn(2, 4, 24, 32, requires_grad = True)
+
+    assert torch.allclose(qk_minkowski_sim(q, k, 0.), -0.5 * qk_l2_dist_squared(q, k), atol = 1e-5, rtol = 1e-5)
+
+    scale = 32 ** -0.5
+    euclid = Attend(l2_distance = True, causal = True, scale = scale)
+    mink = HyperbolicAttend(heads = 4, dim_head = 32, mode = 'minkowski', curvature = 0., causal = True, scale = 2. * scale)
+
+    out_e, _ = euclid(q, k, v)
+    dq_e, dk_e, dv_e = torch.autograd.grad(out_e.square().sum(), (q, k, v))
+
+    out_m = mink(q, k, v)
+    dq_m, dk_m, dv_m = torch.autograd.grad(out_m.square().sum(), (q, k, v))
+
+    assert torch.allclose(out_m, out_e, atol = 1e-6, rtol = 1e-6)
+    assert torch.allclose(dq_m, dq_e, atol = 1e-5, rtol = 1e-5)
+    assert torch.allclose(dk_m, dk_e, atol = 1e-5, rtol = 1e-5)
+    assert torch.allclose(dv_m, dv_e, atol = 1e-5, rtol = 1e-5)
 
 def test_hyperbolic_geodesic_attn():
     attn = Attention(dim = 128, dim_head = 32, heads = 4, causal = True, hyperbolic_type = 'geodesic')

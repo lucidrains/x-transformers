@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from typing import Literal
+from typing import Callable, Literal
 
 import torch
 from torch import nn, cat
@@ -11,12 +11,16 @@ import torch.nn.functional as F
 import einx
 from einops import rearrange, repeat, einsum
 
-from x_transformers.attend import exists, default, create_causal_mask
+from x_transformers.attend import Attend, exists, default, create_causal_mask
 
 # helpers
 
 def safe_norm(t, dim = -1, keepdim = False, eps = 1e-6):
     return (t.square().sum(dim = dim, keepdim = keepdim) + eps ** 2).sqrt()
+
+def inv_softplus(x: float) -> float:
+    assert x > 0., f'initial curvature must be positive for softplus, got {x}'
+    return x + math.log(-math.expm1(-x)) if x < 20. else float(x)
 
 # hyperbolic geometry primitives
 # https://arxiv.org/abs/2610.20009, https://arxiv.org/abs/1805.09786
@@ -68,21 +72,37 @@ class HyperbolicAttend(Module):
         kv_heads = None,
         mode: Literal['geodesic', 'minkowski'] = 'geodesic',
         curvature = None,
+        learned_curvature = False,
         scale = None,
+        qk_norm = False,
         causal = False,
         dropout = 0.,
-        eps = 1e-6
+        eps = 1e-6,
+        flash = False,
+        flash_fn: Callable | None = None,
+        pre_talking_heads = False,
+        post_talking_heads = False,
+        pre_scale_post_talking_heads = False,
+        softclamp_logits = False,
+        logit_softclamp_value = 50.,
+        head_learned_sink = False,
+        add_zero_kv = False,
     ):
         super().__init__()
         assert mode in ('geodesic', 'minkowski')
 
         is_geodesic = mode == 'geodesic'
+        flash = flash or exists(flash_fn)
+
+        assert not (is_geodesic and learned_curvature), 'learned per-head curvature is only supported for minkowski mode'
+        assert not (is_geodesic and flash), 'flash attention is only supported for minkowski mode'
+
         curvature = default(curvature, 0.5 if is_geodesic else 1.)
-        assert curvature > 0.
+        assert curvature > 0. if is_geodesic else curvature >= 0.
 
         self.mode = mode
         self.curvature = curvature
-        self.inv_c = 1. / curvature
+        self.learned_curvature = learned_curvature
         self.eps = eps
         self.causal = causal
         self.scale = scale
@@ -90,6 +110,8 @@ class HyperbolicAttend(Module):
 
         self.share_qk_proj = is_geodesic
         self.log_scale = None
+        self.raw_curvature = None
+        self.attend = None
 
         if is_geodesic:
             assert exists(heads) and exists(dim_head)
@@ -103,6 +125,51 @@ class HyperbolicAttend(Module):
 
             init_scale = default(scale, 2.)
             self.log_scale = Parameter(torch.full((1, heads, 1, 1), math.log(init_scale)))
+        else:
+            if learned_curvature:
+                assert exists(heads), 'heads must be specified when learned_curvature is enabled'
+                self.raw_curvature = Parameter(torch.full((heads,), inv_softplus(float(curvature))))
+
+            self.attend = Attend(
+                heads = heads,
+                causal = causal,
+                dropout = dropout,
+                scale = scale,
+                qk_norm = qk_norm,
+                flash = flash,
+                flash_fn = flash_fn,
+                pre_talking_heads = pre_talking_heads,
+                post_talking_heads = post_talking_heads,
+                pre_scale_post_talking_heads = pre_scale_post_talking_heads,
+                softclamp_logits = softclamp_logits,
+                logit_softclamp_value = logit_softclamp_value,
+                head_learned_sink = head_learned_sink,
+                add_zero_kv = add_zero_kv,
+            )
+
+    def get_curvature(self):
+        if exists(self.raw_curvature):
+            return F.softplus(self.raw_curvature)
+        return self.curvature
+
+    def can_fuse_pos_emb(
+        self,
+        q, k, v,
+        *,
+        mask = None,
+        attn_bias = None,
+        **pos_emb_kwargs
+    ) -> bool:
+        if self.mode != 'minkowski':
+            return False
+
+        return self.attend.can_fuse_pos_emb(
+            q, k, v,
+            mask = mask,
+            attn_bias = attn_bias,
+            minkowski_curvature = self.get_curvature(),
+            **pos_emb_kwargs
+        )
 
     def transform_qk(self, q, k):
         if self.mode != 'geodesic':
@@ -123,6 +190,17 @@ class HyperbolicAttend(Module):
         causal = None,
         **kwargs
     ):
+        if self.mode == 'minkowski':
+            out, _ = self.attend(
+                q, k, v,
+                mask = mask,
+                attn_bias = attn_bias,
+                causal = causal,
+                minkowski_curvature = self.get_curvature(),
+                **kwargs
+            )
+            return out
+
         n, heads, kv_heads, device, dtype = q.shape[-2], q.shape[1], k.shape[1], q.device, q.dtype
         causal = default(causal, self.causal) and n > 1
 
@@ -131,11 +209,7 @@ class HyperbolicAttend(Module):
 
         scale = self.log_scale.exp().to(dtype) if exists(self.log_scale) else default(self.scale, q.shape[-1] ** -0.5)
 
-        if self.mode == 'geodesic':
-            sim = -hyperboloid_geodesic_dist(q, k, self.curvature, eps = self.eps) * scale
-        else:
-            q_hyp, k_hyp = qk_hyperboloid(q, k, self.inv_c)
-            sim = (einsum(q_hyp, k_hyp, 'b h i d, b h j d -> b h i j') + self.inv_c) * scale
+        sim = -hyperboloid_geodesic_dist(q, k, self.curvature, eps = self.eps) * scale
 
         if exists(attn_bias):
             sim = sim + attn_bias

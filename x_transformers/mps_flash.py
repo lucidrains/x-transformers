@@ -13,6 +13,10 @@ from torch_einops_utils.shape import shape, size, exists, default, divisible_by
 from x_transformers.flash_utils import (
     LOG2E,
     PreparedPosEmb,
+    PreparedScoreMode,
+    SCORE_MODE_DOT,
+    SCORE_MODE_EUCLIDEAN,
+    SCORE_MODE_MINKOWSKI,
     apply_pos_emb_fallback,
     ceil_div,
     check_flash_shapes,
@@ -26,6 +30,8 @@ from x_transformers.flash_utils import (
     pos_emb_buffers,
     prepare_lucid_decode,
     prepare_pos_emb,
+    prepare_score_mode,
+    restore_curv_grad,
     restore_grad,
     round_up_multiple,
     tensor_meta,
@@ -86,6 +92,9 @@ class FlashSpec:
     q_pos_batched: bool = False
     k_pos_batched: bool = False
     rel_r: int = 0
+    score_mode: int = SCORE_MODE_DOT
+    curv_is_tensor: bool = False
+    curv_per_head: bool = False
 
 @dataclass(frozen = True)
 class TalkingHeadsSpec(FlashSpec):
@@ -173,6 +182,8 @@ def can_use_mps_flash(
     dropout: float = 0.,
     training: bool = False,
     talking_heads: bool = False,
+    l2_distance: bool = False,
+    minkowski_curvature: float | Tensor | None = None,
     rotary_pos_emb = None,
     context_rotary_pos_emb = None,
     polar_pos_emb = None,
@@ -193,6 +204,8 @@ def can_use_mps_flash(
         mask = mask,
         allow_bias = False,
         allow_rel_proj_talking = False,
+        l2_distance = l2_distance,
+        minkowski_curvature = minkowski_curvature,
         rotary_pos_emb = rotary_pos_emb,
         context_rotary_pos_emb = context_rotary_pos_emb,
         polar_pos_emb = polar_pos_emb,
@@ -222,7 +235,8 @@ def select_flash_tiles(
     dim_qk_pad: int,
     dim_v_pad: int,
     elem_bytes: int,
-    has_pope: bool = False
+    has_pope: bool = False,
+    score_mode: int = SCORE_MODE_DOT
 ) -> tuple[TileSpec, TileSpec, bool, TileSpec]:
     dim_max = max(dim_qk_pad, dim_v_pad)
     assert dim_max <= 256, f'mps_flash_attention supports head_dim <= 256, got {dim_max}'
@@ -231,6 +245,7 @@ def select_flash_tiles(
     qk_row_bytes = (dim_qk_pad + bank_pad) * elem_bytes
     v_row_bytes = (dim_v_pad + bank_pad) * elem_bytes
     max_row_bytes = max(qk_row_bytes, v_row_bytes)
+    stat_bytes = 0 if score_mode == SCORE_MODE_DOT else (4 if score_mode == SCORE_MODE_EUCLIDEAN else 8)
 
     def make_tile(num_simds, block_inner, extra_bytes, has_diag = False):
         sg_scratch = max(8 * (block_inner + 4) * elem_bytes, 256 if has_diag else 0)
@@ -253,9 +268,9 @@ def select_flash_tiles(
         fwd_simds, fwd_inner = (2, 16) if elem_bytes == 2 else (2, 8)
         bwd_simds, bwd_inner, split_dkv = fwd_simds, fwd_inner, True
 
-    fwd = make_tile(fwd_simds, fwd_inner, fwd_inner, has_diag = True)
-    dq  = make_tile(bwd_simds, bwd_inner, bwd_inner)
-    dkv = make_tile(bwd_simds, bwd_inner, 2 * bwd_inner * 4)
+    fwd = make_tile(fwd_simds, fwd_inner, fwd_inner + fwd_inner * stat_bytes, has_diag = True)
+    dq  = make_tile(bwd_simds, bwd_inner, bwd_inner + bwd_inner * stat_bytes + (bwd_simds * 4 if score_mode == SCORE_MODE_MINKOWSKI else 0))
+    dkv = make_tile(bwd_simds, bwd_inner, 2 * bwd_inner * 4 + bwd_inner * stat_bytes)
 
     assert split_dkv or not dkv.alias_sram
     return fwd, dq, split_dkv, dkv
@@ -328,6 +343,9 @@ constant constexpr bool HAS_REL_PROJ   = {msl_bool(spec.has_rel_proj)};
 constant constexpr bool Q_POS_BATCHED  = {msl_bool(spec.q_pos_batched)};
 constant constexpr bool K_POS_BATCHED  = {msl_bool(spec.k_pos_batched)};
 constant constexpr uint REL_R          = {spec.rel_r};
+constant constexpr uint SCORE_MODE     = {spec.score_mode};
+constant constexpr bool CURV_IS_TENSOR = {msl_bool(spec.curv_is_tensor)};
+constant constexpr bool CURV_PER_HEAD  = {msl_bool(spec.curv_per_head)};
 #define USE_POPE {int(spec.has_pope)}
 
 template <bool IS_V> struct Dim {{
@@ -539,15 +557,17 @@ inline void load_sg_frags_rotary(
 
 inline void store_sg_tile_rotary(
     thread const simdgroup_matrix<float, 8, 8> acc[DK_QK],
+    device const T* src,
     device T* dst,
     device const float* cos_ptr,
     device const float* sin_ptr,
-    uint row_base, uint max_rows, uint2 coord, float post_scale
+    uint row_base, uint max_rows, uint2 coord, float post_scale, float row_coef = 0.0f
 ) {{
     constexpr uint HALF_PAD = D_QK_PAD / 2u;
     const uint global_row = row_base + coord.x;
     if (global_row >= max_rows) return;
 
+    device const T* row_src = src + (ulong)global_row * D_QK;
     device T* row_dst = dst + (ulong)global_row * D_QK;
     device const float* c_row = cos_ptr + (ulong)global_row * HALF_PAD;
     device const float* s_row = sin_ptr + (ulong)global_row * HALF_PAD;
@@ -556,13 +576,21 @@ inline void store_sg_tile_rotary(
     for (uint dk = 0; dk < DK_QK; ++dk) {{
         uint col = dk * 8u + coord.y;
         uint m = col >> 1u;
-        float g0 = acc[dk].thread_elements()[0] * post_scale;
-        float g1 = acc[dk].thread_elements()[1] * post_scale;
+        float g0 = acc[dk].thread_elements()[0];
+        float g1 = acc[dk].thread_elements()[1];
         float cv = c_row[m];
         float sv = s_row[m];
+        float r0 = g0 * cv + g1 * sv;
+        float r1 = g1 * cv - g0 * sv;
 
-        if (col < D_QK)      row_dst[col]      = T(g0 * cv + g1 * sv);
-        if (col + 1u < D_QK) row_dst[col + 1u] = T(g1 * cv - g0 * sv);
+        if (SCORE_MODE != 0u) {{
+            float c_eff = row_coef * fma(cv, cv, sv * sv);
+            if (col < D_QK)      r0 = fma(-c_eff, float(row_src[col]), r0);
+            if (col + 1u < D_QK) r1 = fma(-c_eff, float(row_src[col + 1u]), r1);
+        }}
+
+        if (col < D_QK)      row_dst[col]      = T(r0 * post_scale);
+        if (col + 1u < D_QK) row_dst[col + 1u] = T(r1 * post_scale);
     }}
 }}
 
@@ -664,7 +692,7 @@ inline void store_sg_tile_pope(
     device T* dst,
     device float* d_bias_row,
     uint row_base, uint max_rows, uint2 coord, float post_scale,
-    bool do_dx, bool do_dbias
+    bool do_dx, bool do_dbias, float row_coef = 0.0f
 ) {{
     if (row_base >= max_rows) return;
     const uint global_row = row_base + coord.x;
@@ -682,12 +710,16 @@ inline void store_sg_tile_pope(
                 float phi = freqs_ptr[idx] - (USE_BIAS ? bias_row[col] : 0.0f);
                 float sv, cv;
                 fast_sincos(phi, sv, cv);
+                float mu = softplus_f(x);
                 float gc = acc_c[dk].thread_elements()[e] * post_scale;
                 float gs = acc_s[dk].thread_elements()[e] * post_scale;
-                if (do_dx)
-                    dst[idx] = T(sigmoid_f(x) * (gc * cv + gs * sv));
+                if (do_dx) {{
+                    float proj = gc * cv + gs * sv;
+                    if (SCORE_MODE != 0u) proj = fma(-(row_coef * post_scale), mu, proj);
+                    dst[idx] = T(sigmoid_f(x) * proj);
+                }}
                 if (USE_BIAS && do_dbias)
-                    db = softplus_f(x) * (gc * sv - gs * cv);
+                    db = mu * (gc * sv - gs * cv);
             }}
             if (USE_BIAS && do_dbias) {{
                 db = sg_col_sum(db);
@@ -868,7 +900,7 @@ inline void store_sg_tile(
     const uint global_row = row_base + coord.x;
     if (global_row >= max_rows) return;
 
-    device T* row_dst = dst + global_row * EXACT;
+    device T* row_dst = dst + (ulong)global_row * EXACT;
 
     #pragma unroll
     for (uint dk = 0; dk < TILES; ++dk) {{
@@ -878,6 +910,117 @@ inline void store_sg_tile(
         if (col < EXACT) row_dst[col] = T(v0);
         if (col + 1u < EXACT) row_dst[col + 1u] = T(v1);
     }}
+}}
+
+inline void store_sg_tile_qk(
+    thread const simdgroup_matrix<float, 8, 8> acc[DK_QK],
+    device const T* src, device T* dst,
+    uint row_base, uint max_rows, uint2 coord, float post_scale, float row_coef
+) {{
+    const uint global_row = row_base + coord.x;
+    if (global_row >= max_rows) return;
+
+    device const T* row_src = src + (ulong)global_row * D_QK;
+    device T* row_dst = dst + (ulong)global_row * D_QK;
+
+    #pragma unroll
+    for (uint dk = 0; dk < DK_QK; ++dk) {{
+        uint col = dk * 8u + coord.y;
+        float a0 = acc[dk].thread_elements()[0];
+        float a1 = acc[dk].thread_elements()[1];
+        if (SCORE_MODE != 0u) {{
+            if (col < D_QK)      a0 = fma(-row_coef, float(row_src[col]), a0);
+            if (col + 1u < D_QK) a1 = fma(-row_coef, float(row_src[col + 1u]), a1);
+        }}
+        if (col < D_QK)      row_dst[col]      = T(a0 * post_scale);
+        if (col + 1u < D_QK) row_dst[col + 1u] = T(a1 * post_scale);
+    }}
+}}
+
+// euclidean & minkowski hyperbolic score helpers
+
+inline float get_curv(device const float* curv_ptr, uint head_q, float curv_scalar) {{
+    if (SCORE_MODE != 2u) return 0.0f;
+    return CURV_IS_TENSOR ? curv_ptr[CURV_PER_HEAD ? head_q : 0u] : curv_scalar;
+}}
+
+inline float eval_raw_score(float dot, float a_sq, float u_a, float b_sq, float u_b, float curv) {{
+    if (SCORE_MODE == 1u)
+        return fma(2.0f, dot, -(a_sq + b_sq));
+    if (SCORE_MODE == 2u) {{
+        float num = fma(curv * a_sq, b_sq, a_sq + b_sq);
+        float den = fma(u_a, u_b, 1.0f);
+        return dot - num / den;
+    }}
+    return dot;
+}}
+
+inline float minkowski_dc_factor(float a_sq, float u_a, float b_sq, float u_b) {{
+    float diff = fma(a_sq, u_b, -b_sq * u_a);
+    float prod = u_a * u_b;
+    float p1 = prod + 1.0f;
+    return (diff * diff) / (2.0f * prod * p1 * p1);
+}}
+
+inline void load_stat_tile(
+    device const float* sq_ptr, threadgroup float* smem_sq, threadgroup float* smem_u,
+    int start, uint max_rows, uint len, float curv, uint tid
+) {{
+    if (SCORE_MODE == 0u || tid >= len) return;
+    uint gr = (uint)start + tid;
+    float sq = (gr < max_rows) ? sq_ptr[gr] : 0.0f;
+    smem_sq[tid] = sq;
+    if (SCORE_MODE == 2u)
+        smem_u[tid] = sqrt(fma(curv, sq, 1.0f));
+}}
+
+// rowwise squared L2 norm (supports plain, rotary/xpos, and pope)
+
+kernel void flash_row_norm_sq(
+    device const T* X [[buffer(0)]],
+    device const float* pos0 [[buffer(1)]],
+    device const float* pos1 [[buffer(2)]],
+    device float* out_sq [[buffer(3)]],
+    constant ulong4& cfg [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {{
+    const uint N = (uint)cfg.x, H = (uint)cfg.y, pos_mode = (uint)cfg.z;
+    const bool pos_batched = (cfg.w != 0ul);
+    if (tg.x >= N) return;
+
+    const uint row = tg.x, head = tg.y, batch = tg.z;
+    const ulong row_idx = (ulong)(batch * H + head) * N + row;
+    device const T* x_row = X + row_idx * D_QK;
+    float sum_sq = 0.0f;
+
+    if (pos_mode == 2u) {{
+        for (uint d = lane; d < D_QK; d += 32u) {{
+            float mu = softplus_f(float(x_row[d]));
+            sum_sq = fma(mu, mu, sum_sq);
+        }}
+    }} else if (pos_mode == 1u) {{
+        constexpr uint HALF_PAD = D_QK_PAD / 2u;
+        const ulong pos_off = (pos_batched ? (ulong)batch * N * HALF_PAD : 0ul) + (ulong)row * HALF_PAD;
+        for (uint m = lane; m < HALF_PAD; m += 32u) {{
+            uint c0 = m * 2u;
+            if (c0 >= D_QK) break;
+            float x0 = float(x_row[c0]);
+            float x1 = (c0 + 1u < D_QK) ? float(x_row[c0 + 1u]) : 0.0f;
+            float cv = pos0[pos_off + m];
+            float sv = pos1[pos_off + m];
+            float scale_sq = fma(cv, cv, sv * sv);
+            sum_sq = fma(scale_sq, fma(x0, x0, x1 * x1), sum_sq);
+        }}
+    }} else {{
+        for (uint d = lane; d < D_QK; d += 32u) {{
+            float v = float(x_row[d]);
+            sum_sq = fma(v, v, sum_sq);
+        }}
+    }}
+
+    sum_sq = simd_sum(sum_sq);
+    if (lane == 0u) out_sq[row_idx] = sum_sq;
 }}
 
 // diagonal 8x8 matrix multiply rescale (keeps accumulators in hardware matrix registers)
@@ -1011,14 +1154,17 @@ kernel void flash_fwd(
     device const float* pos_q0 [[buffer(7)]], device const float* pos_q1 [[buffer(8)]],
     device const float* pos_k0 [[buffer(9)]], device const float* pos_k1 [[buffer(10)]],
     device const float* rel_w [[buffer(11)]], device const float* rel_bank [[buffer(12)]],
-    constant uint& N_q [[buffer(13)]], constant uint& N_k [[buffer(14)]],
-    constant uint& H_q [[buffer(15)]], constant uint& H_kv [[buffer(16)]],
-    constant float& scale [[buffer(17)]], constant float& softclamp [[buffer(18)]], constant uint& window_size [[buffer(19)]],
-    constant uint& mask_sb [[buffer(20)]], constant uint& mask_sh [[buffer(21)]], constant uint& mask_sq [[buffer(22)]],
-    constant uint& rel_max_dist [[buffer(23)]], constant uint& prefix_kv [[buffer(24)]],
+    device const float* Q_sq [[buffer(13)]], device const float* K_sq [[buffer(14)]], device const float* curv_ptr [[buffer(15)]],
+    constant ulong4& dims [[buffer(16)]], constant ulong4& mask_cfg [[buffer(17)]],
+    constant ulong4& aux_cfg [[buffer(18)]], constant float4& f_cfg [[buffer(19)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
+    const uint N_q = (uint)dims.x, N_k = (uint)dims.y, H_q = (uint)dims.z, H_kv = (uint)dims.w;
+    const uint window_size = (uint)mask_cfg.x, mask_sb = (uint)mask_cfg.y, mask_sh = (uint)mask_cfg.z, mask_sq = (uint)mask_cfg.w;
+    const uint rel_max_dist = (uint)aux_cfg.x, prefix_kv = (uint)aux_cfg.y;
+    const float scale = f_cfg.x, softclamp = f_cfg.y, curv_scalar = f_cfg.z;
+
     const uint q_start = lpt_q_block(tg.x, N_q, FWD_BO) * FWD_BO;
     if (q_start >= N_q) return;
 
@@ -1044,6 +1190,8 @@ kernel void flash_fwd(
     alignas(16) threadgroup T smem_ps[(HAS_POPE && FWD_DUAL_POPE) ? (FWD_BI * D_QK_STRIDE) : 1];
     threadgroup T* smem_v = FWD_ALIAS ? smem_a : smem_b;
     threadgroup uchar smem_mask[HAS_KEY_MASK ? FWD_BI : 1];
+    threadgroup float smem_k_sq[(SCORE_MODE != 0u) ? FWD_BI : 1];
+    threadgroup float smem_u_k[(SCORE_MODE == 2u) ? FWD_BI : 1];
     threadgroup union {{ T probs[8 * FWD_SS]; float diag[64]; }} sg_scratch[FWD_NSG];
 
     simdgroup_matrix<T, 8, 8> q_frag[DK_QK];
@@ -1062,6 +1210,9 @@ kernel void flash_fwd(
     const uint2 coord = sg_lane_coord(lane);
     const uint q_row = q_start + sg * 8u + coord.x;
     const ulong full_mask_row = HAS_FULL_MASK ? ((ulong)batch_idx * mask_sb + (ulong)head_q * mask_sh + (ulong)min(q_row, N_q - 1u) * mask_sq) : 0;
+    const float curv = get_curv(curv_ptr, head_q, curv_scalar);
+    const float a_sq = (SCORE_MODE != 0u && q_row < N_q) ? Q_sq[q_off + q_row] : 0.0f;
+    const float u_q = (SCORE_MODE == 2u) ? sqrt(fma(curv, a_sq, 1.0f)) : 1.0f;
     float run_max = -INFINITY, run_sum = 0.0f;
 
     if (HAS_SINK && q_row < N_q) {{
@@ -1079,6 +1230,7 @@ kernel void flash_fwd(
         load_qk_tile<FWD_BI, FWD_TG, false, FWD_DUAL_POPE>(K_ptr, k_pos0, k_pos1, smem_a, smem_ps, (uint)k_start, N_k, tid);
         if (!FWD_ALIAS) load_tile<FWD_BI, FWD_TG, true>(V_ptr, smem_v, (uint)k_start, N_k, tid);
         load_key_mask_tile(mask_ptr, smem_mask, k_start, N_k, FWD_BI, tid);
+        load_stat_tile(K_sq + kv_off, smem_k_sq, smem_u_k, k_start, N_k, FWD_BI, curv, tid);
         SYNC();
 
         simdgroup_matrix<float, 8, 8> s_frag[FWD_BT];
@@ -1093,7 +1245,7 @@ kernel void flash_fwd(
         }}
 
         const bool interior = tile_interior((int)q_start, FWD_BO, k_start, FWD_BI, N_q, N_k, causal_offset, window_size);
-        const bool fast_path = interior && !HAS_SOFTCLAMP && !HAS_REL_PROJ;
+        const bool fast_path = interior && !HAS_SOFTCLAMP && !HAS_REL_PROJ && (SCORE_MODE == 0u);
         float local_max = -INFINITY;
         float tile_scores[FWD_BT * 2];
 
@@ -1113,8 +1265,13 @@ kernel void flash_fwd(
                         tile_scores[t * 2u + e] = -INFINITY;
                         continue;
                     }}
+                    float raw = eval_raw_score(
+                        s_frag[t].thread_elements()[e], a_sq, u_q,
+                        (SCORE_MODE != 0u) ? smem_k_sq[c] : 0.0f,
+                        (SCORE_MODE == 2u) ? smem_u_k[c] : 1.0f, curv
+                    );
                     float bias = eval_rel_proj(rel_w, rel_bank, q_off + q_row, (int)q_row, gk, causal_offset, rel_max_dist, prefix_kv);
-                    float sc = score_log2(s_frag[t].thread_elements()[e], score_scale, softclamp, inv_softclamp, bias);
+                    float sc = score_log2(raw, score_scale, softclamp, inv_softclamp, bias);
                     tile_scores[t * 2u + e] = sc;
                     local_max = max(local_max, sc);
                 }}
@@ -1190,7 +1347,7 @@ kernel void flash_bwd_delta(
     if (lane == 0u) D_out[row_idx] = sum;
 }}
 
-// backward dQ (parallel across query blocks -> zero atomics on dQ and d_rel_w)
+// backward dQ (parallel across query blocks -> zero atomics on dQ, d_rel_w, and d_curv)
 
 kernel void flash_bwd_dq(
     device const T* Q [[buffer(0)]], device const T* K [[buffer(1)]], device const T* V [[buffer(2)]],
@@ -1200,21 +1357,28 @@ kernel void flash_bwd_dq(
     device const float* pos_k0 [[buffer(10)]], device const float* pos_k1 [[buffer(11)]],
     device const float* rel_w [[buffer(12)]], device const float* rel_bank [[buffer(13)]],
     device float* d_pope_bias [[buffer(14)]], device float* d_rel_w [[buffer(15)]], device float* d_rel_bank [[buffer(16)]],
-    constant uint& N_q [[buffer(17)]], constant uint& N_k [[buffer(18)]],
-    constant uint& H_q [[buffer(19)]], constant uint& H_kv [[buffer(20)]],
-    constant float& scale [[buffer(21)]], constant float& softclamp [[buffer(22)]], constant uint& window_size [[buffer(23)]],
-    constant uint& mask_sb [[buffer(24)]], constant uint& mask_sh [[buffer(25)]], constant uint& mask_sq [[buffer(26)]],
-    constant uint& rel_max_dist [[buffer(27)]], constant uint& prefix_kv [[buffer(28)]], constant uint& grad_flags [[buffer(29)]],
+    device const float* Q_sq [[buffer(17)]], device const float* K_sq [[buffer(18)]],
+    device const float* curv_ptr [[buffer(19)]], device float* d_curv_partials [[buffer(20)]],
+    constant ulong4& dims [[buffer(21)]], constant ulong4& mask_cfg [[buffer(22)]],
+    constant ulong4& aux_cfg [[buffer(23)]], constant float4& f_cfg [[buffer(24)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
-    const uint q_start = lpt_q_block(tg.x, N_q, DQ_BO) * DQ_BO;
+    const uint N_q = (uint)dims.x, N_k = (uint)dims.y, H_q = (uint)dims.z, H_kv = (uint)dims.w;
+    const uint window_size = (uint)mask_cfg.x, mask_sb = (uint)mask_cfg.y, mask_sh = (uint)mask_cfg.z, mask_sq = (uint)mask_cfg.w;
+    const uint rel_max_dist = (uint)aux_cfg.x, prefix_kv = (uint)aux_cfg.y, grad_flags = (uint)aux_cfg.z;
+    const float scale = f_cfg.x, softclamp = f_cfg.y, curv_scalar = f_cfg.z;
+
+    const uint num_q_blocks = (N_q + DQ_BO - 1u) / DQ_BO;
+    const uint q_block = lpt_q_block(tg.x, N_q, DQ_BO);
+    const uint q_start = q_block * DQ_BO;
     if (q_start >= N_q) return;
 
     const bool do_dq        = (grad_flags & 1u) != 0u;
     const bool do_pope_bias = HAS_POPE_BIAS && ((grad_flags & 2u) != 0u);
     const bool do_rel_w     = HAS_REL_PROJ  && ((grad_flags & 4u) != 0u);
     const bool do_rel_bank  = HAS_REL_PROJ  && ((grad_flags & 8u) != 0u);
+    const bool do_dcurv     = (SCORE_MODE == 2u) && ((grad_flags & 16u) != 0u);
 
     const uint head_q = tg.y, batch_idx = tg.z;
     const uint head_kv = map_q_to_kv(head_q, H_kv, H_q / H_kv);
@@ -1238,6 +1402,9 @@ kernel void flash_bwd_dq(
     alignas(16) threadgroup T smem_ps[(HAS_POPE && DQ_DUAL_POPE) ? (DQ_BI * D_QK_STRIDE) : 1];
     threadgroup T* smem_v = DQ_ALIAS ? smem_a : smem_b;
     threadgroup uchar smem_mask[HAS_KEY_MASK ? DQ_BI : 1];
+    threadgroup float smem_k_sq[(SCORE_MODE != 0u) ? DQ_BI : 1];
+    threadgroup float smem_u_k[(SCORE_MODE == 2u) ? DQ_BI : 1];
+    threadgroup float smem_dc[(SCORE_MODE == 2u) ? DQ_NSG : 1];
     threadgroup T smem_p[DQ_NSG * 8 * DQ_SS];
 
     simdgroup_matrix<T, 8, 8> q_frag[DK_QK], do_frag[DK_V];
@@ -1261,6 +1428,11 @@ kernel void flash_bwd_dq(
     const ulong full_mask_row = HAS_FULL_MASK ? ((ulong)batch_idx * mask_sb + (ulong)head_q * mask_sh + (ulong)min(q_row, N_q - 1u) * mask_sq) : 0;
     const float lse_i = (q_row < N_q) ? L[q_off + q_row] : INFINITY;
     const float delta_i = (q_row < N_q) ? D_vec[q_off + q_row] : 0.0f;
+    const float curv = get_curv(curv_ptr, head_q, curv_scalar);
+    const float a_sq = (SCORE_MODE != 0u && q_row < N_q) ? Q_sq[q_off + q_row] : 0.0f;
+    const float u_q = (SCORE_MODE == 2u) ? sqrt(fma(curv, a_sq, 1.0f)) : 1.0f;
+    float row_coef_local = 0.0f;
+    float dcurv_local = 0.0f;
 
     const int causal_offset = (int)N_k - (int)N_q;
     const int2 k_bounds = k_loop_bounds(q_start, DQ_BO, DQ_BI, N_q, N_k, causal_offset, window_size);
@@ -1274,6 +1446,7 @@ kernel void flash_bwd_dq(
         if (!DQ_ALIAS)
             load_qk_tile<DQ_BI, DQ_TG, false, DQ_DUAL_POPE>(K_ptr, k_pos0, k_pos1, smem_a, smem_ps, (uint)k_start, N_k, tid);
         load_key_mask_tile(mask_ptr, smem_mask, k_start, N_k, DQ_BI, tid);
+        load_stat_tile(K_sq + kv_off, smem_k_sq, smem_u_k, k_start, N_k, DQ_BI, curv, tid);
         SYNC();
 
         simdgroup_matrix<float, 8, 8> dp_frag[DQ_BT], s_frag[DQ_BT];
@@ -1304,12 +1477,23 @@ kernel void flash_bwd_dq(
                     ds_vals[t * 2u + e] = 0.0f;
                     continue;
                 }}
+                float b_sq = (SCORE_MODE != 0u) ? smem_k_sq[c] : 0.0f;
+                float u_k = (SCORE_MODE == 2u) ? smem_u_k[c] : 1.0f;
+                float raw = eval_raw_score(s_frag[t].thread_elements()[e], a_sq, u_q, b_sq, u_k, curv);
                 float sec2;
                 float bias = eval_rel_proj(rel_w, rel_bank, q_off + q_row, (int)q_row, gk, causal_offset, rel_max_dist, prefix_kv);
-                float prob = prob_and_sec2(s_frag[t].thread_elements()[e], lse_i, score_scale, softclamp, inv_softclamp, sec2, bias);
+                float prob = prob_and_sec2(raw, lse_i, score_scale, softclamp, inv_softclamp, sec2, bias);
                 float ds = prob * (dp_frag[t].thread_elements()[e] - delta_i) * sec2;
                 p_row[t * 8u + e] = T(ds);
                 ds_vals[t * 2u + e] = ds;
+
+                if (SCORE_MODE == 1u) {{
+                    row_coef_local += ds;
+                }} else if (SCORE_MODE == 2u) {{
+                    row_coef_local = fma(ds, u_k, row_coef_local);
+                    if (do_dcurv)
+                        dcurv_local = fma(ds, minkowski_dc_factor(a_sq, u_q, b_sq, u_k), dcurv_local);
+                }}
             }}
         }}
 
@@ -1331,21 +1515,35 @@ kernel void flash_bwd_dq(
         SYNC();
     }}
 
+    const float post_scale = (SCORE_MODE == 1u) ? (2.0f * scale) : scale;
+    const float row_coef = (SCORE_MODE == 0u) ? 0.0f : ((SCORE_MODE == 2u) ? (sg_row_sum(row_coef_local) / u_q) : sg_row_sum(row_coef_local));
+
 #if USE_POPE
     if (do_dq || do_pope_bias)
         store_sg_tile_pope<HAS_POPE_BIAS>(
             dq_acc, dq_s_acc, Q_ptr, q_pos0, q_pos1, dQ_ptr,
             HAS_POPE_BIAS ? (d_pope_bias + (ulong)head_q * D_QK) : nullptr,
-            q_start + sg * 8u, N_q, coord, scale, do_dq, do_pope_bias
+            q_start + sg * 8u, N_q, coord, post_scale, do_dq, do_pope_bias, row_coef
         );
 #else
     if (do_dq) {{
         if (HAS_ROTARY)
-            store_sg_tile_rotary(dq_acc, dQ_ptr, q_pos0, q_pos1, q_start + sg * 8u, N_q, coord, scale);
+            store_sg_tile_rotary(dq_acc, Q_ptr, dQ_ptr, q_pos0, q_pos1, q_start + sg * 8u, N_q, coord, post_scale, row_coef);
         else
-            store_sg_tile<false>(dq_acc, dQ_ptr, q_start + sg * 8u, N_q, coord, scale);
+            store_sg_tile_qk(dq_acc, Q_ptr, dQ_ptr, q_start + sg * 8u, N_q, coord, post_scale, row_coef);
     }}
 #endif
+
+    if (SCORE_MODE == 2u && do_dcurv) {{
+        float dc_sg = simd_sum(dcurv_local) * scale;
+        if (lane == 0u) smem_dc[sg] = dc_sg;
+        SYNC();
+        if (tid == 0u) {{
+            float total = 0.0f;
+            for (uint s = 0; s < DQ_NSG; ++s) total += smem_dc[s];
+            d_curv_partials[((ulong)batch_idx * num_q_blocks + q_block) * H_q + head_q] = total;
+        }}
+    }}
 }}
 
 // backward dK / dV (parallel across KV blocks -> zero atomics; combined for D <= 64 non-PoPE, split for D > 64 or PoPE)
@@ -1359,19 +1557,23 @@ kernel void flash_bwd_dkv(
     device const float* pos_q0 [[buffer(9)]], device const float* pos_q1 [[buffer(10)]],
     device const float* pos_k0 [[buffer(11)]], device const float* pos_k1 [[buffer(12)]],
     device const float* rel_w [[buffer(13)]], device const float* rel_bank [[buffer(14)]],
-    constant uint& N_q [[buffer(15)]], constant uint& N_k [[buffer(16)]],
-    constant uint& H_q [[buffer(17)]], constant uint& H_kv [[buffer(18)]],
-    constant float& scale [[buffer(19)]], constant float& softclamp [[buffer(20)]], constant uint& window_size [[buffer(21)]],
-    constant uint& mask_sb [[buffer(22)]], constant uint& mask_sh [[buffer(23)]], constant uint& mask_sq [[buffer(24)]],
-    constant uint& rel_max_dist [[buffer(25)]], constant uint& prefix_kv [[buffer(26)]],
+    device const float* Q_sq [[buffer(15)]], device const float* K_sq [[buffer(16)]], device const float* curv_ptr [[buffer(17)]],
+    constant ulong4& dims [[buffer(18)]], constant ulong4& mask_cfg [[buffer(19)]],
+    constant ulong4& aux_cfg [[buffer(20)]], constant float4& f_cfg [[buffer(21)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
+    const uint N_q = (uint)dims.x, N_k = (uint)dims.y, H_q = (uint)dims.z, H_kv = (uint)dims.w;
+    const uint window_size = (uint)mask_cfg.x, mask_sb = (uint)mask_cfg.y, mask_sh = (uint)mask_cfg.z, mask_sq = (uint)mask_cfg.w;
+    const uint rel_max_dist = (uint)aux_cfg.x, prefix_kv = (uint)aux_cfg.y;
+    const float scale = f_cfg.x, softclamp = f_cfg.y, curv_scalar = f_cfg.z;
+
     const uint k_start = tg.x * DKV_BO;
     if (k_start >= N_k) return;
 
     const uint head_kv = tg.y, batch_idx = tg.z, group_size = H_q / H_kv;
     const ulong kv_off = (ulong)(batch_idx * H_kv + head_kv) * N_k;
+    device const T* K_ptr = K + kv_off * D_QK;
     device const uchar* mask_ptr = key_mask + (HAS_KEY_MASK ? (ulong)batch_idx * N_k : 0);
 
     device const float* q_pos0 = batch_pos_ptr(pos_q0, Q_POS_BATCHED, batch_idx, N_q);
@@ -1382,14 +1584,16 @@ kernel void flash_bwd_dkv(
     alignas(16) threadgroup T smem_q[DKV_BI * D_QK_STRIDE];
     alignas(16) threadgroup T smem_do[DKV_BI * D_V_STRIDE];
     threadgroup float smem_lse[DKV_BI], smem_delta[DKV_BI];
+    threadgroup float smem_q_sq[(SCORE_MODE != 0u) ? DKV_BI : 1];
+    threadgroup float smem_u_q[(SCORE_MODE == 2u) ? DKV_BI : 1];
     threadgroup T smem_p[DKV_NSG * 8 * DKV_SS];
 
     simdgroup_matrix<T, 8, 8> k_frag[DK_QK], v_frag[DK_V];
     simdgroup_matrix<float, 8, 8> dv_acc[DK_V], dk_acc[DK_QK];
     if (HAS_ROTARY)
-        load_sg_frags_rotary<DKV_BO, DKV_BI, DKV_TG>(K + kv_off * D_QK, k_pos0, k_pos1, smem_q, k_frag, k_start, N_k, sg, tid);
+        load_sg_frags_rotary<DKV_BO, DKV_BI, DKV_TG>(K_ptr, k_pos0, k_pos1, smem_q, k_frag, k_start, N_k, sg, tid);
     else
-        load_sg_frags<DKV_BO, DKV_BI, DKV_TG, false>(K + kv_off * D_QK, smem_q, k_frag, k_start, N_k, sg, tid);
+        load_sg_frags<DKV_BO, DKV_BI, DKV_TG, false>(K_ptr, smem_q, k_frag, k_start, N_k, sg, tid);
     load_sg_frags<DKV_BO, DKV_BI, DKV_TG, true>(V  + kv_off * D_V,  smem_do, v_frag, k_start, N_k, sg, tid);
     zero_acc<DK_V>(dv_acc);
     zero_acc<DK_QK>(dk_acc);
@@ -1397,6 +1601,9 @@ kernel void flash_bwd_dkv(
     const uint2 coord = sg_lane_coord(lane);
     const uint k_row = k_start + sg * 8u + coord.x;
     const bool k_valid = (k_row < N_k) && (!HAS_KEY_MASK || mask_ptr[k_row] != 0);
+    const float b_sq = (SCORE_MODE != 0u && k_row < N_k) ? K_sq[kv_off + k_row] : 0.0f;
+    float col_coef_total = 0.0f;
+
     const int causal_offset = (int)N_k - (int)N_q;
     const int2 q_bounds = q_loop_bounds(k_start, DKV_BO, DKV_BI, N_q, N_k, causal_offset, window_size);
     const float score_scale = (HAS_SOFTCLAMP || HAS_REL_PROJ) ? scale : (scale * LOG2E_F);
@@ -1409,6 +1616,9 @@ kernel void flash_bwd_dkv(
         const ulong q_off = (ulong)(batch_idx * H_q + head_q) * N_q;
         device const T* Q_ptr = Q + q_off * D_QK;
         device const T* dO_ptr = dO + q_off * D_V;
+        const float curv = get_curv(curv_ptr, head_q, curv_scalar);
+        const float u_k = (SCORE_MODE == 2u) ? sqrt(fma(curv, b_sq, 1.0f)) : 1.0f;
+        float col_coef_g = 0.0f;
 
         for (int q_start = q_bounds.x; q_start < q_bounds.y; q_start += DKV_BI) {{
             if (tid < DKV_BI) {{
@@ -1421,6 +1631,7 @@ kernel void flash_bwd_dkv(
             else
                 load_tile<DKV_BI, DKV_TG, false>(Q_ptr, smem_q, (uint)q_start, N_q, tid);
             load_tile<DKV_BI, DKV_TG, true>(dO_ptr, smem_do, (uint)q_start, N_q, tid);
+            load_stat_tile(Q_sq + q_off, smem_q_sq, smem_u_q, q_start, N_q, DKV_BI, curv, tid);
             SYNC();
 
             simdgroup_matrix<float, 8, 8> s_frag[DKV_BT], dp_frag[DKV_BT];
@@ -1441,9 +1652,15 @@ kernel void flash_bwd_dkv(
                         prob_sec2[t * 2u + e] = 0.0f;
                         continue;
                     }}
+                    float raw = eval_raw_score(
+                        s_frag[t].thread_elements()[e],
+                        (SCORE_MODE != 0u) ? smem_q_sq[c] : 0.0f,
+                        (SCORE_MODE == 2u) ? smem_u_q[c] : 1.0f,
+                        b_sq, u_k, curv
+                    );
                     float sec2;
                     float bias = eval_rel_proj(rel_w, rel_bank, q_off + (uint)gq, gq, (int)k_row, causal_offset, rel_max_dist, prefix_kv);
-                    float prob = prob_and_sec2(s_frag[t].thread_elements()[e], smem_lse[c], score_scale, softclamp, inv_softclamp, sec2, bias);
+                    float prob = prob_and_sec2(raw, smem_lse[c], score_scale, softclamp, inv_softclamp, sec2, bias);
                     p_row[t * 8u + e] = T(prob);
                     prob_sec2[t * 2u + e] = prob * sec2;
                 }}
@@ -1456,20 +1673,29 @@ kernel void flash_bwd_dkv(
                 #pragma unroll
                 for (uint e = 0; e < 2u; ++e) {{
                     uint c = t * 8u + coord.y + e;
-                    p_row[t * 8u + e] = T(prob_sec2[t * 2u + e] * (dp_frag[t].thread_elements()[e] - smem_delta[c]));
+                    float ds = prob_sec2[t * 2u + e] * (dp_frag[t].thread_elements()[e] - smem_delta[c]);
+                    p_row[t * 8u + e] = T(ds);
+                    if (SCORE_MODE == 1u) col_coef_g += ds;
+                    else if (SCORE_MODE == 2u) col_coef_g = fma(ds, smem_u_q[c], col_coef_g);
                 }}
             }}
 
             mma_nn_acc<DKV_BT, DKV_SS, false>(p_sg, smem_q, dk_acc);
             SYNC();
         }}
+
+        if (SCORE_MODE == 1u) col_coef_total += col_coef_g;
+        else if (SCORE_MODE == 2u) col_coef_total += col_coef_g / u_k;
     }}
 
-    store_sg_tile<true>(dv_acc,  dV + kv_off * D_V,  k_start + sg * 8u, N_k, coord, 1.0f);
+    const float post_scale = (SCORE_MODE == 1u) ? (2.0f * scale) : scale;
+    const float col_coef = (SCORE_MODE != 0u) ? sg_row_sum(col_coef_total) : 0.0f;
+
+    store_sg_tile<true>(dv_acc, dV + kv_off * D_V, k_start + sg * 8u, N_k, coord, 1.0f);
     if (HAS_ROTARY)
-        store_sg_tile_rotary(dk_acc, dK + kv_off * D_QK, k_pos0, k_pos1, k_start + sg * 8u, N_k, coord, scale);
+        store_sg_tile_rotary(dk_acc, K_ptr, dK + kv_off * D_QK, k_pos0, k_pos1, k_start + sg * 8u, N_k, coord, post_scale, col_coef);
     else
-        store_sg_tile<false>(dk_acc, dK + kv_off * D_QK, k_start + sg * 8u, N_k, coord, scale);
+        store_sg_tile_qk(dk_acc, K_ptr, dK + kv_off * D_QK, k_start + sg * 8u, N_k, coord, post_scale, col_coef);
 }}
 
 #else
@@ -1480,14 +1706,17 @@ kernel void flash_bwd_dv(
     device const float* pos_q0 [[buffer(6)]], device const float* pos_q1 [[buffer(7)]],
     device const float* pos_k0 [[buffer(8)]], device const float* pos_k1 [[buffer(9)]],
     device const float* rel_w [[buffer(10)]], device const float* rel_bank [[buffer(11)]],
-    constant uint& N_q [[buffer(12)]], constant uint& N_k [[buffer(13)]],
-    constant uint& H_q [[buffer(14)]], constant uint& H_kv [[buffer(15)]],
-    constant float& scale [[buffer(16)]], constant float& softclamp [[buffer(17)]], constant uint& window_size [[buffer(18)]],
-    constant uint& mask_sb [[buffer(19)]], constant uint& mask_sh [[buffer(20)]], constant uint& mask_sq [[buffer(21)]],
-    constant uint& rel_max_dist [[buffer(22)]], constant uint& prefix_kv [[buffer(23)]],
+    device const float* Q_sq [[buffer(12)]], device const float* K_sq [[buffer(13)]], device const float* curv_ptr [[buffer(14)]],
+    constant ulong4& dims [[buffer(15)]], constant ulong4& mask_cfg [[buffer(16)]],
+    constant ulong4& aux_cfg [[buffer(17)]], constant float4& f_cfg [[buffer(18)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
+    const uint N_q = (uint)dims.x, N_k = (uint)dims.y, H_q = (uint)dims.z, H_kv = (uint)dims.w;
+    const uint window_size = (uint)mask_cfg.x, mask_sb = (uint)mask_cfg.y, mask_sh = (uint)mask_cfg.z, mask_sq = (uint)mask_cfg.w;
+    const uint rel_max_dist = (uint)aux_cfg.x, prefix_kv = (uint)aux_cfg.y;
+    const float scale = f_cfg.x, softclamp = f_cfg.y, curv_scalar = f_cfg.z;
+
     const uint k_start = tg.x * DKV_BO;
     if (k_start >= N_k) return;
 
@@ -1504,6 +1733,8 @@ kernel void flash_bwd_dv(
     alignas(16) threadgroup T smem_ps[(HAS_POPE && DKV_DUAL_POPE) ? (DKV_BI * D_QK_STRIDE) : 1];
     threadgroup T* smem_do = DKV_ALIAS ? smem_a : smem_b;
     threadgroup float smem_lse[DKV_BI];
+    threadgroup float smem_q_sq[(SCORE_MODE != 0u) ? DKV_BI : 1];
+    threadgroup float smem_u_q[(SCORE_MODE == 2u) ? DKV_BI : 1];
     threadgroup T smem_p[DKV_NSG * 8 * DKV_SS];
 
     simdgroup_matrix<T, 8, 8> k_frag[DK_QK];
@@ -1522,6 +1753,7 @@ kernel void flash_bwd_dv(
     const uint2 coord = sg_lane_coord(lane);
     const uint k_row = k_start + sg * 8u + coord.x;
     const bool k_valid = (k_row < N_k) && (!HAS_KEY_MASK || mask_ptr[k_row] != 0);
+    const float b_sq = (SCORE_MODE != 0u && k_row < N_k) ? K_sq[kv_off + k_row] : 0.0f;
     const int causal_offset = (int)N_k - (int)N_q;
     const int2 q_bounds = q_loop_bounds(k_start, DKV_BO, DKV_BI, N_q, N_k, causal_offset, window_size);
     const float score_scale = (HAS_SOFTCLAMP || HAS_REL_PROJ) ? scale : (scale * LOG2E_F);
@@ -1535,6 +1767,8 @@ kernel void flash_bwd_dv(
         device const T* Q_ptr = Q + q_off * D_QK;
         device const T* dO_ptr = dO + q_off * D_V;
         device const float* q_pos1 = q_pos1_ptr(pos_q1, batch_idx, head_q, N_q);
+        const float curv = get_curv(curv_ptr, head_q, curv_scalar);
+        const float u_k = (SCORE_MODE == 2u) ? sqrt(fma(curv, b_sq, 1.0f)) : 1.0f;
 
         for (int q_start = q_bounds.x; q_start < q_bounds.y; q_start += DKV_BI) {{
             if (tid < DKV_BI) {{
@@ -1543,6 +1777,7 @@ kernel void flash_bwd_dv(
             }}
             load_qk_tile<DKV_BI, DKV_TG, HAS_POPE_BIAS, DKV_DUAL_POPE>(Q_ptr, q_pos0, q_pos1, smem_a, smem_ps, (uint)q_start, N_q, tid);
             if (!DKV_ALIAS) load_tile<DKV_BI, DKV_TG, true>(dO_ptr, smem_do, (uint)q_start, N_q, tid);
+            load_stat_tile(Q_sq + q_off, smem_q_sq, smem_u_q, q_start, N_q, DKV_BI, curv, tid);
             SYNC();
 
             simdgroup_matrix<float, 8, 8> s_frag[DKV_BT];
@@ -1568,9 +1803,15 @@ kernel void flash_bwd_dv(
                         p_row[t * 8u + e] = T(0.0f);
                         continue;
                     }}
+                    float raw = eval_raw_score(
+                        s_frag[t].thread_elements()[e],
+                        (SCORE_MODE != 0u) ? smem_q_sq[c] : 0.0f,
+                        (SCORE_MODE == 2u) ? smem_u_q[c] : 1.0f,
+                        b_sq, u_k, curv
+                    );
                     float sec2;
                     float bias = eval_rel_proj(rel_w, rel_bank, q_off + (uint)gq, gq, (int)k_row, causal_offset, rel_max_dist, prefix_kv);
-                    float prob = prob_and_sec2(s_frag[t].thread_elements()[e], smem_lse[c], score_scale, softclamp, inv_softclamp, sec2, bias);
+                    float prob = prob_and_sec2(raw, smem_lse[c], score_scale, softclamp, inv_softclamp, sec2, bias);
                     p_row[t * 8u + e] = T(prob);
                 }}
             }}
@@ -1591,14 +1832,17 @@ kernel void flash_bwd_dk(
     device const float* pos_q0 [[buffer(8)]], device const float* pos_q1 [[buffer(9)]],
     device const float* pos_k0 [[buffer(10)]], device const float* pos_k1 [[buffer(11)]],
     device const float* rel_w [[buffer(12)]], device const float* rel_bank [[buffer(13)]],
-    constant uint& N_q [[buffer(14)]], constant uint& N_k [[buffer(15)]],
-    constant uint& H_q [[buffer(16)]], constant uint& H_kv [[buffer(17)]],
-    constant float& scale [[buffer(18)]], constant float& softclamp [[buffer(19)]], constant uint& window_size [[buffer(20)]],
-    constant uint& mask_sb [[buffer(21)]], constant uint& mask_sh [[buffer(22)]], constant uint& mask_sq [[buffer(23)]],
-    constant uint& rel_max_dist [[buffer(24)]], constant uint& prefix_kv [[buffer(25)]],
+    device const float* Q_sq [[buffer(14)]], device const float* K_sq [[buffer(15)]], device const float* curv_ptr [[buffer(16)]],
+    constant ulong4& dims [[buffer(17)]], constant ulong4& mask_cfg [[buffer(18)]],
+    constant ulong4& aux_cfg [[buffer(19)]], constant float4& f_cfg [[buffer(20)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
+    const uint N_q = (uint)dims.x, N_k = (uint)dims.y, H_q = (uint)dims.z, H_kv = (uint)dims.w;
+    const uint window_size = (uint)mask_cfg.x, mask_sb = (uint)mask_cfg.y, mask_sh = (uint)mask_cfg.z, mask_sq = (uint)mask_cfg.w;
+    const uint rel_max_dist = (uint)aux_cfg.x, prefix_kv = (uint)aux_cfg.y;
+    const float scale = f_cfg.x, softclamp = f_cfg.y, curv_scalar = f_cfg.z;
+
     const uint k_start = tg.x * DKV_BO;
     if (k_start >= N_k) return;
 
@@ -1617,6 +1861,8 @@ kernel void flash_bwd_dk(
     alignas(16) threadgroup T smem_ps[(HAS_POPE && DKV_DUAL_POPE) ? (DKV_BI * D_QK_STRIDE) : 1];
     threadgroup T* smem_do = DKV_ALIAS ? smem_a : smem_b;
     threadgroup float smem_lse[DKV_BI], smem_delta[DKV_BI];
+    threadgroup float smem_q_sq[(SCORE_MODE != 0u) ? DKV_BI : 1];
+    threadgroup float smem_u_q[(SCORE_MODE == 2u) ? DKV_BI : 1];
     threadgroup T smem_p[DKV_NSG * 8 * DKV_SS];
 
     simdgroup_matrix<T, 8, 8> k_frag[DK_QK], v_frag[DK_V];
@@ -1638,6 +1884,9 @@ kernel void flash_bwd_dk(
     const uint2 coord = sg_lane_coord(lane);
     const uint k_row = k_start + sg * 8u + coord.x;
     const bool k_valid = (k_row < N_k) && (!HAS_KEY_MASK || mask_ptr[k_row] != 0);
+    const float b_sq = (SCORE_MODE != 0u && k_row < N_k) ? K_sq[kv_off + k_row] : 0.0f;
+    float col_coef_total = 0.0f;
+
     const int causal_offset = (int)N_k - (int)N_q;
     const int2 q_bounds = q_loop_bounds(k_start, DKV_BO, DKV_BI, N_q, N_k, causal_offset, window_size);
     const float score_scale = (HAS_SOFTCLAMP || HAS_REL_PROJ) ? scale : (scale * LOG2E_F);
@@ -1651,6 +1900,9 @@ kernel void flash_bwd_dk(
         device const T* Q_ptr = Q + q_off * D_QK;
         device const T* dO_ptr = dO + q_off * D_V;
         device const float* q_pos1 = q_pos1_ptr(pos_q1, batch_idx, head_q, N_q);
+        const float curv = get_curv(curv_ptr, head_q, curv_scalar);
+        const float u_k = (SCORE_MODE == 2u) ? sqrt(fma(curv, b_sq, 1.0f)) : 1.0f;
+        float col_coef_g = 0.0f;
 
         for (int q_start = q_bounds.x; q_start < q_bounds.y; q_start += DKV_BI) {{
             if (tid < DKV_BI) {{
@@ -1661,6 +1913,7 @@ kernel void flash_bwd_dk(
             load_tile<DKV_BI, DKV_TG, true>(dO_ptr, smem_do, (uint)q_start, N_q, tid);
             if (!DKV_ALIAS)
                 load_qk_tile<DKV_BI, DKV_TG, HAS_POPE_BIAS, DKV_DUAL_POPE>(Q_ptr, q_pos0, q_pos1, smem_a, smem_ps, (uint)q_start, N_q, tid);
+            load_stat_tile(Q_sq + q_off, smem_q_sq, smem_u_q, q_start, N_q, DKV_BI, curv, tid);
             SYNC();
 
             simdgroup_matrix<float, 8, 8> dp_frag[DKV_BT], s_frag[DKV_BT];
@@ -1689,10 +1942,19 @@ kernel void flash_bwd_dk(
                         p_row[t * 8u + e] = T(0.0f);
                         continue;
                     }}
+                    float raw = eval_raw_score(
+                        s_frag[t].thread_elements()[e],
+                        (SCORE_MODE != 0u) ? smem_q_sq[c] : 0.0f,
+                        (SCORE_MODE == 2u) ? smem_u_q[c] : 1.0f,
+                        b_sq, u_k, curv
+                    );
                     float sec2;
                     float bias = eval_rel_proj(rel_w, rel_bank, q_off + (uint)gq, gq, (int)k_row, causal_offset, rel_max_dist, prefix_kv);
-                    float prob = prob_and_sec2(s_frag[t].thread_elements()[e], smem_lse[c], score_scale, softclamp, inv_softclamp, sec2, bias);
-                    p_row[t * 8u + e] = T(prob * sec2 * (dp_frag[t].thread_elements()[e] - smem_delta[c]));
+                    float prob = prob_and_sec2(raw, smem_lse[c], score_scale, softclamp, inv_softclamp, sec2, bias);
+                    float ds = prob * sec2 * (dp_frag[t].thread_elements()[e] - smem_delta[c]);
+                    p_row[t * 8u + e] = T(ds);
+                    if (SCORE_MODE == 1u) col_coef_g += ds;
+                    else if (SCORE_MODE == 2u) col_coef_g = fma(ds, smem_u_q[c], col_coef_g);
                 }}
             }}
 
@@ -1705,15 +1967,21 @@ kernel void flash_bwd_dk(
 #endif
             SYNC();
         }}
+
+        if (SCORE_MODE == 1u) col_coef_total += col_coef_g;
+        else if (SCORE_MODE == 2u) col_coef_total += col_coef_g / u_k;
     }}
 
+    const float post_scale = (SCORE_MODE == 1u) ? (2.0f * scale) : scale;
+    const float col_coef = (SCORE_MODE != 0u) ? sg_row_sum(col_coef_total) : 0.0f;
+
 #if USE_POPE
-    store_sg_tile_pope<false>(dk_acc, dk_s_acc, K_ptr, k_pos0, nullptr, dK_ptr, nullptr, k_start + sg * 8u, N_k, coord, scale, true, false);
+    store_sg_tile_pope<false>(dk_acc, dk_s_acc, K_ptr, k_pos0, nullptr, dK_ptr, nullptr, k_start + sg * 8u, N_k, coord, post_scale, true, false, col_coef);
 #else
     if (HAS_ROTARY)
-        store_sg_tile_rotary(dk_acc, dK_ptr, k_pos0, k_pos1, k_start + sg * 8u, N_k, coord, scale);
+        store_sg_tile_rotary(dk_acc, K_ptr, dK_ptr, k_pos0, k_pos1, k_start + sg * 8u, N_k, coord, post_scale, col_coef);
     else
-        store_sg_tile<false>(dk_acc, dK_ptr, k_start + sg * 8u, N_k, coord, scale);
+        store_sg_tile_qk(dk_acc, K_ptr, dK_ptr, k_start + sg * 8u, N_k, coord, post_scale, col_coef);
 #endif
 }}
 
@@ -1725,7 +1993,7 @@ def compile_flash_kernels(spec: FlashSpec) -> FlashKernels:
     _, elem_bytes = DTYPE_TO_MSL[spec.dtype]
     dim_qk_pad = round_up_multiple(spec.dim_qk, 8)
     dim_v_pad = round_up_multiple(spec.dim_v, 8)
-    fwd, dq, split_dkv, dkv = select_flash_tiles(dim_qk_pad, dim_v_pad, elem_bytes, has_pope = spec.has_pope)
+    fwd, dq, split_dkv, dkv = select_flash_tiles(dim_qk_pad, dim_v_pad, elem_bytes, has_pope = spec.has_pope, score_mode = spec.score_mode)
 
     return FlashKernels(
         lib = torch.mps.compile_shader(build_flash_metal_source(spec, dim_qk_pad, dim_v_pad, fwd, dq, split_dkv, dkv)),
@@ -1737,12 +2005,35 @@ def compile_flash_kernels(spec: FlashSpec) -> FlashKernels:
         bwd_block_kv = dkv.num_simds * 8
     )
 
+def compute_qk_norm_sq(
+    lib, q: Tensor, k: Tensor, pos: PreparedPosEmb, dummy_f32: Tensor
+) -> tuple[Tensor, Tensor]:
+    batch, heads, q_len, _ = shape(q, 'b h n d')
+    _, kv_heads, k_len, _ = shape(k, 'b hkv n d')
+    q_sq = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
+    k_sq = torch.empty((batch, kv_heads, k_len), dtype = torch.float32, device = k.device)
+
+    pos_mode = 2 if pos.has_pope else (1 if pos.has_rotary else 0)
+    pos_bufs = pos_emb_buffers(pos.tensors, dummy_f32)
+
+    lib.flash_row_norm_sq(
+        q, pos_bufs[0], pos_bufs[1], q_sq,
+        (q_len, heads, pos_mode, int(pos.q_pos_batched)),
+        threads = (q_len * 32, heads, batch), group_size = (32, 1, 1)
+    )
+    lib.flash_row_norm_sq(
+        k, pos_bufs[2], pos_bufs[3], k_sq,
+        (k_len, kv_heads, pos_mode, int(pos.k_pos_batched)),
+        threads = (k_len * 32, kv_heads, batch), group_size = (32, 1, 1)
+    )
+    return q_sq, k_sq
+
 def launch_flash_forward(
     q: Tensor, k: Tensor, v: Tensor,
     mask_u8: Tensor | None, is_full_mask: bool, mask_strides: tuple[int, int, int],
     sink_logits: Tensor | None,
     causal: bool, scale: float, softclamp_value: float, window_size: int, gqa_mod_layout: bool,
-    pos: PreparedPosEmb
+    pos: PreparedPosEmb, score: PreparedScoreMode
 ):
     q, k, v = (ensure_aligned(t) for t in (q, k, v))
     batch, heads, q_len, dim_qk = shape(q, 'b h n d')
@@ -1764,7 +2055,10 @@ def launch_flash_forward(
         has_rel_proj = pos.has_rel_proj,
         q_pos_batched = pos.q_pos_batched,
         k_pos_batched = pos.k_pos_batched,
-        rel_r = pos.rel_r
+        rel_r = pos.rel_r,
+        score_mode = score.score_mode,
+        curv_is_tensor = score.curv_is_tensor,
+        curv_per_head = score.curv_per_head
     )
     kernels = compile_flash_kernels(spec)
 
@@ -1772,42 +2066,47 @@ def launch_flash_forward(
     lse = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
     dummy_u8, dummy_f32 = dummy_buffers(q.device)
 
+    q_sq, k_sq = compute_qk_norm_sq(kernels.lib, q, k, pos, dummy_f32) if score.score_mode != SCORE_MODE_DOT else (None, None)
+
     kernels.lib.flash_fwd(
         q, k, v, out, lse,
         default(mask_u8, dummy_u8), default(sink_f32, dummy_f32), *pos_emb_buffers(pos.tensors, dummy_f32),
-        q_len, k_len, heads, kv_heads, float(scale), float(softclamp_value), int(window_size),
-        *mask_strides, int(pos.rel_max_dist), int(pos.prefix_kv),
+        default(q_sq, dummy_f32), default(k_sq, dummy_f32), default(score.curv_f32, dummy_f32),
+        (q_len, k_len, heads, kv_heads),
+        (int(window_size), *mask_strides),
+        (int(pos.rel_max_dist), int(pos.prefix_kv), 0, 0),
+        (float(scale), float(softclamp_value), float(score.curv_scalar), 0.0),
         threads = (ceil_div(q_len, kernels.fwd_block_q) * kernels.fwd_threads, heads, batch),
         group_size = (kernels.fwd_threads, 1, 1)
     )
 
-    return q, k, v, out, lse, sink_f32, spec
+    return q, k, v, out, lse, sink_f32, q_sq, k_sq, spec
 
 class MPSFlashAttention(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, q, k, v, sink_logits, polar_bias, rel_w, rel_bank,
+        ctx, q, k, v, sink_logits, polar_bias, rel_w, rel_bank, curv_in,
         mask_u8, is_full_mask, mask_strides,
         causal, scale, softclamp_value, window_size, gqa_mod_layout,
-        pos: PreparedPosEmb
+        pos: PreparedPosEmb, score: PreparedScoreMode
     ):
-        q, k, v, out, lse, sink_f32, spec = launch_flash_forward(
+        q, k, v, out, lse, sink_f32, q_sq, k_sq, spec = launch_flash_forward(
             q, k, v, mask_u8, is_full_mask, mask_strides, sink_logits,
-            causal, scale, softclamp_value, window_size, gqa_mod_layout, pos
+            causal, scale, softclamp_value, window_size, gqa_mod_layout, pos, score
         )
-        ctx.save_for_backward(q, k, v, out, lse, mask_u8, sink_f32, *pos.tensors)
+        ctx.save_for_backward(q, k, v, out, lse, mask_u8, sink_f32, q_sq, k_sq, score.curv_f32, *pos.tensors)
         ctx.spec = spec
         ctx.params = (
             float(scale), float(softclamp_value), int(window_size), mask_strides,
-            sink_logits.dtype if exists(sink_logits) else None, pos
+            sink_logits.dtype if exists(sink_logits) else None, pos, score
         )
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
-        q, k, v, out, lse, mask_u8, sink_f32, *pos_tensors = ctx.saved_tensors
+        q, k, v, out, lse, mask_u8, sink_f32, q_sq, k_sq, curv_f32, *pos_tensors = ctx.saved_tensors
         spec = ctx.spec
-        scale, softclamp_value, window_size, mask_strides, sink_dtype, pos = ctx.params
+        scale, softclamp_value, window_size, mask_strides, sink_dtype, pos, score = ctx.params
 
         grad_out = ensure_aligned(grad_out.to(q.dtype))
         batch, heads, q_len, dim_qk = shape(q, 'b h n d')
@@ -1817,6 +2116,7 @@ class MPSFlashAttention(torch.autograd.Function):
         dummy_u8, dummy_f32 = dummy_buffers(q.device)
         mask_buf = default(mask_u8, dummy_u8)
         pos_bufs = pos_emb_buffers(tuple(pos_tensors), dummy_f32)
+        stat_bufs = (default(q_sq, dummy_f32), default(k_sq, dummy_f32), default(curv_f32, dummy_f32))
 
         delta_vec = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
         kernels.lib.flash_bwd_delta(
@@ -1824,57 +2124,80 @@ class MPSFlashAttention(torch.autograd.Function):
             threads = (q_len * 32, heads, batch), group_size = (32, 1, 1)
         )
 
-        need_q, need_k, need_v, need_sink_in, need_pope_in, need_rw_in, need_rb_in = ctx.needs_input_grad[:7]
+        need_q, need_k, need_v, need_sink_in, need_pope_in, need_rw_in, need_rb_in, need_curv_in = ctx.needs_input_grad[:8]
         need_pope_bias = spec.has_pope_bias and need_pope_in
         need_rel_w = spec.has_rel_proj and need_rw_in
         need_rel_bank = spec.has_rel_proj and need_rb_in
+        need_curv = (spec.score_mode == SCORE_MODE_MINKOWSKI) and spec.curv_is_tensor and need_curv_in
 
-        grad_q = grad_k = grad_v = grad_sink = grad_pope_bias = grad_rel_w = grad_rel_bank = None
-        common = (q_len, k_len, heads, kv_heads, scale, softclamp_value, window_size, *mask_strides, pos.rel_max_dist, pos.prefix_kv)
+        grad_q = grad_k = grad_v = grad_sink = grad_pope_bias = grad_rel_w = grad_rel_bank = grad_curv = None
+        dims_cfg = (q_len, k_len, heads, kv_heads)
+        mask_cfg = (int(window_size), *mask_strides)
+        f_cfg = (float(scale), float(softclamp_value), float(score.curv_scalar), 0.0)
 
-        if need_q or need_pope_bias or need_rel_w or need_rel_bank:
-            grad_flags = (int(need_q) << 0) | (int(need_pope_bias) << 1) | (int(need_rel_w) << 2) | (int(need_rel_bank) << 3)
+        if need_q or need_pope_bias or need_rel_w or need_rel_bank or need_curv:
+            grad_flags = (
+                (int(need_q) << 0)
+                | (int(need_pope_bias) << 1)
+                | (int(need_rel_w) << 2)
+                | (int(need_rel_bank) << 3)
+                | (int(need_curv) << 4)
+            )
+            num_q_blocks = ceil_div(q_len, kernels.bwd_block_q)
             dq_buf = torch.empty_like(q) if need_q else q.new_empty(1)
             d_pope_bias_buf = torch.zeros((heads, dim_qk), dtype = torch.float32, device = q.device) if need_pope_bias else dummy_f32
             d_rel_w_buf = torch.zeros((batch, heads, q_len, spec.rel_r), dtype = torch.float32, device = q.device) if need_rel_w else dummy_f32
             d_rel_bank_buf = torch.zeros((spec.rel_r, pos.rel_max_dist), dtype = torch.float32, device = q.device) if need_rel_bank else dummy_f32
+            d_curv_partials = torch.zeros((batch * num_q_blocks, heads), dtype = torch.float32, device = q.device) if need_curv else dummy_f32
 
             kernels.lib.flash_bwd_dq(
                 q, k, v, grad_out, lse, delta_vec, dq_buf, mask_buf, *pos_bufs,
-                d_pope_bias_buf, d_rel_w_buf, d_rel_bank_buf, *common, grad_flags,
-                threads = (ceil_div(q_len, kernels.bwd_block_q) * kernels.bwd_threads, heads, batch),
+                d_pope_bias_buf, d_rel_w_buf, d_rel_bank_buf, *stat_bufs, d_curv_partials,
+                dims_cfg, mask_cfg, (int(pos.rel_max_dist), int(pos.prefix_kv), grad_flags, 0), f_cfg,
+                threads = (num_q_blocks * kernels.bwd_threads, heads, batch),
                 group_size = (kernels.bwd_threads, 1, 1)
             )
             grad_q = dq_buf if need_q else None
             grad_pope_bias = restore_grad(d_pope_bias_buf, pos.pope_bias_meta) if need_pope_bias else None
             grad_rel_w = restore_grad(d_rel_w_buf, pos.rel_w_meta) if need_rel_w else None
             grad_rel_bank = restore_grad(d_rel_bank_buf, pos.rel_bank_meta) if need_rel_bank else None
+            grad_curv = restore_curv_grad(d_curv_partials, score.curv_per_head, score.curv_meta) if need_curv else None
 
         kv_launch = dict(
             threads = (ceil_div(k_len, kernels.bwd_block_kv) * kernels.bwd_threads, kv_heads, batch),
             group_size = (kernels.bwd_threads, 1, 1)
         )
+        aux_kv = (int(pos.rel_max_dist), int(pos.prefix_kv), 0, 0)
 
         if not kernels.split_dkv and (need_k or need_v):
             dk_buf, dv_buf = torch.empty_like(k), torch.empty_like(v)
-            kernels.lib.flash_bwd_dkv(q, k, v, grad_out, lse, delta_vec, dk_buf, dv_buf, mask_buf, *pos_bufs, *common, **kv_launch)
+            kernels.lib.flash_bwd_dkv(
+                q, k, v, grad_out, lse, delta_vec, dk_buf, dv_buf, mask_buf, *pos_bufs, *stat_bufs,
+                dims_cfg, mask_cfg, aux_kv, f_cfg, **kv_launch
+            )
             grad_k = dk_buf if need_k else None
             grad_v = dv_buf if need_v else None
 
         if kernels.split_dkv and need_v:
             grad_v = torch.empty_like(v)
-            kernels.lib.flash_bwd_dv(q, k, grad_out, lse, grad_v, mask_buf, *pos_bufs, *common, **kv_launch)
+            kernels.lib.flash_bwd_dv(
+                q, k, grad_out, lse, grad_v, mask_buf, *pos_bufs, *stat_bufs,
+                dims_cfg, mask_cfg, aux_kv, f_cfg, **kv_launch
+            )
 
         if kernels.split_dkv and need_k:
             grad_k = torch.empty_like(k)
-            kernels.lib.flash_bwd_dk(q, k, v, grad_out, lse, delta_vec, grad_k, mask_buf, *pos_bufs, *common, **kv_launch)
+            kernels.lib.flash_bwd_dk(
+                q, k, v, grad_out, lse, delta_vec, grad_k, mask_buf, *pos_bufs, *stat_bufs,
+                dims_cfg, mask_cfg, aux_kv, f_cfg, **kv_launch
+            )
 
         if exists(sink_f32) and need_sink_in:
             grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, spec.sink_per_query, sink_dtype)
 
         return (
-            grad_q, grad_k, grad_v, grad_sink, grad_pope_bias, grad_rel_w, grad_rel_bank,
-            None, None, None, None, None, None, None, None, None
+            grad_q, grad_k, grad_v, grad_sink, grad_pope_bias, grad_rel_w, grad_rel_bank, grad_curv,
+            None, None, None, None, None, None, None, None, None, None
         )
 
 # fused talking heads flash attention (metal / mps, zero O(N^2) hbm)
@@ -2058,7 +2381,9 @@ inline void talking_mma_nt(threadgroup T* a_smem, threadgroup T* b_smem, threadg
 template <bool IS_V>
 inline void talking_accum_head_mma(
     threadgroup const float* weight_head, threadgroup T* p_tile, threadgroup T* b_smem,
-    device float* dst_f32, uint row_base, uint max_rows, uint tid, uint sg, uint2 coord
+    device float* dst_f32, uint row_base, uint max_rows, uint tid, uint sg, uint2 coord,
+    device const T* outer_src = nullptr, device const float* outer_sq = nullptr, device const float* inner_sq = nullptr,
+    uint inner_start = 0u, uint inner_max = 0u, float curv = 0.0f
 ) {{
     constexpr uint EXACT = Dim<IS_V>::EXACT, TILES = Dim<IS_V>::TILES;
 
@@ -2074,12 +2399,66 @@ inline void talking_accum_head_mma(
 
     const uint global_row = row_base + sg * 8u + coord.x;
     if (global_row < max_rows) {{
-        device float* row_dst = dst_f32 + global_row * EXACT;
-        #pragma unroll
-        for (uint dk = 0; dk < TILES; ++dk) {{
-            uint col = dk * 8u + coord.y;
-            if (col < EXACT) row_dst[col] += acc[dk].thread_elements()[0];
-            if (col + 1u < EXACT) row_dst[col + 1u] += acc[dk].thread_elements()[1];
+        device float* row_dst = dst_f32 + (ulong)global_row * EXACT;
+        if (!IS_V && SCORE_MODE != 0u) {{
+            uint r = sg * 8u + coord.x;
+            float outer_a = outer_sq[global_row];
+            float u_outer = (SCORE_MODE == 2u) ? sqrt(fma(curv, outer_a, 1.0f)) : 1.0f;
+            float s_acc = 0.0f;
+            for (uint c = 0; c < TH_BK; ++c) {{
+                uint gi = inner_start + c;
+                if (gi >= inner_max) break;
+                float w = weight_head[r * TH_BK + c];
+                if (SCORE_MODE == 1u) s_acc += w;
+                else s_acc = fma(w, sqrt(fma(curv, inner_sq[gi], 1.0f)), s_acc);
+            }}
+            float row_coef = (SCORE_MODE == 2u) ? (s_acc / u_outer) : s_acc;
+            float mult = (SCORE_MODE == 1u) ? 2.0f : 1.0f;
+            device const T* row_src = outer_src + (ulong)global_row * EXACT;
+            #pragma unroll
+            for (uint dk = 0; dk < TILES; ++dk) {{
+                uint col = dk * 8u + coord.y;
+                if (col < EXACT)      row_dst[col]      += mult * fma(-row_coef, float(row_src[col]), acc[dk].thread_elements()[0]);
+                if (col + 1u < EXACT) row_dst[col + 1u] += mult * fma(-row_coef, float(row_src[col + 1u]), acc[dk].thread_elements()[1]);
+            }}
+        }} else {{
+            #pragma unroll
+            for (uint dk = 0; dk < TILES; ++dk) {{
+                uint col = dk * 8u + coord.y;
+                if (col < EXACT) row_dst[col] += acc[dk].thread_elements()[0];
+                if (col + 1u < EXACT) row_dst[col + 1u] += acc[dk].thread_elements()[1];
+            }}
+        }}
+    }}
+    SYNC();
+}}
+
+template <bool OUTER_IS_Q>
+inline void talking_apply_score_mode(
+    threadgroup float* smem_s,
+    device const float* Q_sq, device const float* K_sq,
+    device const float* curv_ptr, float curv_scalar,
+    uint batch_idx, uint outer_start, uint inner_start, uint outer_len, uint inner_len, uint H_kv, uint tid
+) {{
+    if (SCORE_MODE == 0u) return;
+    const uint group_size = H_Q / H_kv;
+    const uint N_q = OUTER_IS_Q ? outer_len : inner_len;
+    const uint N_k = OUTER_IS_Q ? inner_len : outer_len;
+
+    for (uint e = tid; e < TH_ELEMS; e += TH_TG) {{
+        uint r = e / TH_BK, c = e - r * TH_BK;
+        uint gq = OUTER_IS_Q ? (outer_start + r) : (inner_start + c);
+        uint gk = OUTER_IS_Q ? (inner_start + c) : (outer_start + r);
+        if (gq >= N_q || gk >= N_k) continue;
+
+        for (uint h = 0; h < H_Q; ++h) {{
+            uint h_kv = map_q_to_kv(h, H_kv, group_size);
+            float a_sq = Q_sq[(ulong)(batch_idx * H_Q + h) * N_q + gq];
+            float b_sq = K_sq[(ulong)(batch_idx * H_kv + h_kv) * N_k + gk];
+            float curv = get_curv(curv_ptr, h, curv_scalar);
+            float u_a = (SCORE_MODE == 2u) ? sqrt(fma(curv, a_sq, 1.0f)) : 1.0f;
+            float u_b = (SCORE_MODE == 2u) ? sqrt(fma(curv, b_sq, 1.0f)) : 1.0f;
+            smem_s[h * TH_ELEMS + e] = eval_raw_score(smem_s[h * TH_ELEMS + e], a_sq, u_a, b_sq, u_b, curv);
         }}
     }}
     SYNC();
@@ -2116,7 +2495,9 @@ template <bool IS_V>
 inline void talking_accum_q_heads(
     device const T* kv_src, threadgroup const float* smem_weights,
     threadgroup T* smem_p_tile, threadgroup T* smem_b, device float* dst_f32,
-    uint batch_idx, uint q_start, uint k_start, uint N_q, uint N_k, uint H_kv, uint tid, uint sg, uint2 coord
+    uint batch_idx, uint q_start, uint k_start, uint N_q, uint N_k, uint H_kv, uint tid, uint sg, uint2 coord,
+    device const T* Q_src = nullptr, device const float* Q_sq = nullptr, device const float* K_sq = nullptr,
+    device const float* curv_ptr = nullptr, float curv_scalar = 0.0f
 ) {{
     constexpr uint EXACT = Dim<IS_V>::EXACT;
     const uint group_size = H_Q / H_kv;
@@ -2129,7 +2510,14 @@ inline void talking_accum_q_heads(
         for (uint g = 0; g < group_size; ++g) {{
             uint head_q = map_kv_to_q(head_kv, g, H_kv, group_size);
             ulong q_off = (ulong)(batch_idx * H_Q + head_q) * N_q;
-            talking_accum_head_mma<IS_V>(smem_weights + head_q * TH_ELEMS, smem_p_tile, smem_b, dst_f32 + q_off * EXACT, q_start, N_q, tid, sg, coord);
+            float curv = (!IS_V && SCORE_MODE == 2u) ? get_curv(curv_ptr, head_q, curv_scalar) : 0.0f;
+            talking_accum_head_mma<IS_V>(
+                smem_weights + head_q * TH_ELEMS, smem_p_tile, smem_b, dst_f32 + q_off * EXACT, q_start, N_q, tid, sg, coord,
+                (!IS_V && SCORE_MODE != 0u) ? (Q_src + q_off * D_QK) : nullptr,
+                (!IS_V && SCORE_MODE != 0u) ? (Q_sq + q_off) : nullptr,
+                (!IS_V && SCORE_MODE != 0u) ? (K_sq + kv_off) : nullptr,
+                k_start, N_k, curv
+            );
         }}
     }}
 }}
@@ -2149,11 +2537,14 @@ inline void accum_dw_mat(threadgroup const float* left_mat, threadgroup const fl
 kernel void talking_fwd_lse(
     device const T* Q [[buffer(0)]], device const T* K [[buffer(1)]], device float* L [[buffer(2)]],
     device const float* W_pre [[buffer(3)]], device const uchar* key_mask [[buffer(4)]], device const float* sink [[buffer(5)]],
-    constant uint& N_q [[buffer(6)]], constant uint& N_k [[buffer(7)]], constant uint& H_kv [[buffer(8)]],
-    constant float& scale [[buffer(9)]], constant float& softclamp [[buffer(10)]], constant uint& window_size [[buffer(11)]],
-    constant uint& mask_sb [[buffer(12)]], constant uint& mask_sh [[buffer(13)]], constant uint& mask_sq [[buffer(14)]],
+    device const float* Q_sq [[buffer(6)]], device const float* K_sq [[buffer(7)]], device const float* curv_ptr [[buffer(8)]],
+    constant ulong4& dims [[buffer(9)]], constant ulong4& mask_cfg [[buffer(10)]], constant float4& f_cfg [[buffer(11)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]
 ) {{
+    const uint N_q = (uint)dims.x, N_k = (uint)dims.y, H_kv = (uint)dims.z;
+    const uint window_size = (uint)mask_cfg.x, mask_sb = (uint)mask_cfg.y, mask_sh = (uint)mask_cfg.z, mask_sq = (uint)mask_cfg.w;
+    const float scale = f_cfg.x, softclamp = f_cfg.y, curv_scalar = f_cfg.z;
+
     const uint q_start = lpt_q_block(tg.x, N_q, TH_BO) * TH_BO;
     if (q_start >= N_q) return;
 
@@ -2185,6 +2576,7 @@ kernel void talking_fwd_lse(
     for (int k_start = k_bounds.x; k_start < k_bounds.y; k_start += TH_BK) {{
         load_key_mask_tile(mask_ptr, smem_mask, k_start, N_k, TH_BK, tid);
         talking_load_scores<false, true>(Q, K, smem_a, smem_b, smem_s, batch_idx, q_start, (uint)k_start, N_q, N_k, H_kv, tid, sg);
+        talking_apply_score_mode<true>(smem_s, Q_sq, K_sq, curv_ptr, curv_scalar, batch_idx, q_start, (uint)k_start, N_q, N_k, H_kv, tid);
 
         for (uint e = tid; e < TH_ELEMS; e += TH_TG) {{
             uint r = e / TH_BK, c = e - r * TH_BK;
@@ -2227,12 +2619,15 @@ kernel void talking_fwd_out(
     device const float* L [[buffer(3)]], device float* O_f32 [[buffer(4)]],
     device const float* W_pre [[buffer(5)]], device const float* W_post [[buffer(6)]], device const float* W_ps [[buffer(7)]],
     device const uchar* key_mask [[buffer(8)]],
-    constant uint& N_q [[buffer(9)]], constant uint& N_k [[buffer(10)]], constant uint& H_kv [[buffer(11)]],
-    constant float& scale [[buffer(12)]], constant float& softclamp [[buffer(13)]], constant uint& window_size [[buffer(14)]],
-    constant uint& mask_sb [[buffer(15)]], constant uint& mask_sh [[buffer(16)]], constant uint& mask_sq [[buffer(17)]],
+    device const float* Q_sq [[buffer(9)]], device const float* K_sq [[buffer(10)]], device const float* curv_ptr [[buffer(11)]],
+    constant ulong4& dims [[buffer(12)]], constant ulong4& mask_cfg [[buffer(13)]], constant float4& f_cfg [[buffer(14)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
+    const uint N_q = (uint)dims.x, N_k = (uint)dims.y, H_kv = (uint)dims.z;
+    const uint window_size = (uint)mask_cfg.x, mask_sb = (uint)mask_cfg.y, mask_sh = (uint)mask_cfg.z, mask_sq = (uint)mask_cfg.w;
+    const float scale = f_cfg.x, softclamp = f_cfg.y, curv_scalar = f_cfg.z;
+
     const uint q_start = lpt_q_block(tg.x, N_q, TH_BO) * TH_BO;
     if (q_start >= N_q) return;
 
@@ -2257,6 +2652,7 @@ kernel void talking_fwd_out(
     for (int k_start = k_bounds.x; k_start < k_bounds.y; k_start += TH_BK) {{
         load_key_mask_tile(mask_ptr, smem_mask, k_start, N_k, TH_BK, tid);
         talking_load_scores<false, true>(Q, K, smem_a, smem_b, smem_s, batch_idx, q_start, (uint)k_start, N_q, N_k, H_kv, tid, sg);
+        talking_apply_score_mode<true>(smem_s, Q_sq, K_sq, curv_ptr, curv_scalar, batch_idx, q_start, (uint)k_start, N_q, N_k, H_kv, tid);
 
         for (uint e = tid; e < TH_ELEMS; e += TH_TG) {{
             uint r = e / TH_BK, c = e - r * TH_BK;
@@ -2298,11 +2694,14 @@ kernel void talking_bwd_delta_dw(
     device const float* L [[buffer(4)]], device float* D_vec [[buffer(5)]],
     device const float* W_pre [[buffer(6)]], device const float* W_post [[buffer(7)]], device const float* W_ps [[buffer(8)]],
     device float* dW_post_partials [[buffer(9)]], device float* dW_ps_partials [[buffer(10)]], device const uchar* key_mask [[buffer(11)]],
-    constant uint& N_q [[buffer(12)]], constant uint& N_k [[buffer(13)]], constant uint& H_kv [[buffer(14)]],
-    constant float& scale [[buffer(15)]], constant float& softclamp [[buffer(16)]], constant uint& window_size [[buffer(17)]],
-    constant uint& mask_sb [[buffer(18)]], constant uint& mask_sh [[buffer(19)]], constant uint& mask_sq [[buffer(20)]],
+    device const float* Q_sq [[buffer(12)]], device const float* K_sq [[buffer(13)]], device const float* curv_ptr [[buffer(14)]],
+    constant ulong4& dims [[buffer(15)]], constant ulong4& mask_cfg [[buffer(16)]], constant float4& f_cfg [[buffer(17)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]
 ) {{
+    const uint N_q = (uint)dims.x, N_k = (uint)dims.y, H_kv = (uint)dims.z;
+    const uint window_size = (uint)mask_cfg.x, mask_sb = (uint)mask_cfg.y, mask_sh = (uint)mask_cfg.z, mask_sq = (uint)mask_cfg.w;
+    const float scale = f_cfg.x, softclamp = f_cfg.y, curv_scalar = f_cfg.z;
+
     const uint num_q_blocks = (N_q + TH_BO - 1u) / TH_BO;
     const uint q_block = lpt_q_block(tg.x, N_q, TH_BO);
     const uint q_start = q_block * TH_BO;
@@ -2330,6 +2729,7 @@ kernel void talking_bwd_delta_dw(
     for (int k_start = k_bounds.x; k_start < k_bounds.y; k_start += TH_BK) {{
         load_key_mask_tile(mask_ptr, smem_mask, k_start, N_k, TH_BK, tid);
         talking_load_scores<false, true>(Q, K, smem_a, smem_b, smem_s, batch_idx, q_start, (uint)k_start, N_q, N_k, H_kv, tid, sg);
+        talking_apply_score_mode<true>(smem_s, Q_sq, K_sq, curv_ptr, curv_scalar, batch_idx, q_start, (uint)k_start, N_q, N_k, H_kv, tid);
         talking_load_scores<true, true>(dO, V, smem_a, smem_b, smem_dp, batch_idx, q_start, (uint)k_start, N_q, N_k, H_kv, tid, sg);
 
         for (uint e = tid; e < TH_ELEMS; e += TH_TG) {{
@@ -2401,20 +2801,25 @@ kernel void talking_bwd_delta_dw(
     }}
 }}
 
-// backward dQ + dW_pre
+// backward dQ + dW_pre + d_curv
 
 kernel void talking_bwd_dq(
     device const T* Q [[buffer(0)]], device const T* K [[buffer(1)]], device const T* V [[buffer(2)]], device const T* dO [[buffer(3)]],
     device const float* L [[buffer(4)]], device const float* D_vec [[buffer(5)]], device float* dQ_f32 [[buffer(6)]],
     device const float* W_pre [[buffer(7)]], device const float* W_post [[buffer(8)]], device const float* W_ps [[buffer(9)]],
     device float* dW_pre_partials [[buffer(10)]], device const uchar* key_mask [[buffer(11)]],
-    constant uint& N_q [[buffer(12)]], constant uint& N_k [[buffer(13)]], constant uint& H_kv [[buffer(14)]],
-    constant float& scale [[buffer(15)]], constant float& softclamp [[buffer(16)]], constant uint& window_size [[buffer(17)]],
-    constant uint& do_dq [[buffer(18)]],
-    constant uint& mask_sb [[buffer(19)]], constant uint& mask_sh [[buffer(20)]], constant uint& mask_sq [[buffer(21)]],
+    device const float* Q_sq [[buffer(12)]], device const float* K_sq [[buffer(13)]],
+    device const float* curv_ptr [[buffer(14)]], device float* d_curv_partials [[buffer(15)]],
+    constant ulong4& dims [[buffer(16)]], constant ulong4& mask_cfg [[buffer(17)]], constant float4& f_cfg [[buffer(18)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
+    const uint N_q = (uint)dims.x, N_k = (uint)dims.y, H_kv = (uint)dims.z, grad_flags = (uint)dims.w;
+    const uint window_size = (uint)mask_cfg.x, mask_sb = (uint)mask_cfg.y, mask_sh = (uint)mask_cfg.z, mask_sq = (uint)mask_cfg.w;
+    const float scale = f_cfg.x, softclamp = f_cfg.y, curv_scalar = f_cfg.z;
+    const bool do_dq = (grad_flags & 1u) != 0u;
+    const bool do_dcurv = (SCORE_MODE == 2u) && ((grad_flags & 2u) != 0u);
+
     const uint num_q_blocks = (N_q + TH_BO - 1u) / TH_BO;
     const uint q_block = lpt_q_block(tg.x, N_q, TH_BO);
     const uint q_start = q_block * TH_BO;
@@ -2422,14 +2827,21 @@ kernel void talking_bwd_dq(
 
     const uint batch_idx = tg.z;
     const uint2 coord = sg_lane_coord(lane);
-    device float* dw_pre_dst = dW_pre_partials + ((ulong)batch_idx * num_q_blocks + q_block) * (H_Q * H_Q);
+    const ulong tg_idx = (ulong)batch_idx * num_q_blocks + q_block;
+    device float* dw_pre_dst = dW_pre_partials + tg_idx * (H_Q * H_Q);
     device const uchar* mask_ptr = key_mask + (HAS_KEY_MASK ? (ulong)batch_idx * N_k : 0);
 
     alignas(16) threadgroup T smem_a[TH_BO * D_MAX_STRIDE];
     alignas(16) threadgroup T smem_b[TH_BK * D_MAX_STRIDE];
     threadgroup T smem_p_tile[TH_BO * TH_PS];
     threadgroup float smem_s[H_Q * TH_ELEMS], smem_dp[H_Q * TH_ELEMS], smem_lse[H_Q * TH_BO], smem_delta[H_Q * TH_BO];
+    threadgroup float smem_dc[(SCORE_MODE == 2u) ? TH_NSG : 1];
     threadgroup uchar smem_mask[HAS_KEY_MASK ? TH_BK : 1];
+
+    float dcurv_acc[H_Q];
+    if (SCORE_MODE == 2u && do_dcurv) {{
+        for (uint h = 0; h < H_Q; ++h) dcurv_acc[h] = 0.0f;
+    }}
 
     load_head_stat<TH_BO>(L, smem_lse, batch_idx, q_start, N_q, INFINITY, tid);
     load_head_stat<TH_BO>(D_vec, smem_delta, batch_idx, q_start, N_q, 0.0f, tid);
@@ -2442,6 +2854,7 @@ kernel void talking_bwd_dq(
     for (int k_start = k_bounds.x; k_start < k_bounds.y; k_start += TH_BK) {{
         load_key_mask_tile(mask_ptr, smem_mask, k_start, N_k, TH_BK, tid);
         talking_load_scores<false, true>(Q, K, smem_a, smem_b, smem_s, batch_idx, q_start, (uint)k_start, N_q, N_k, H_kv, tid, sg);
+        talking_apply_score_mode<true>(smem_s, Q_sq, K_sq, curv_ptr, curv_scalar, batch_idx, q_start, (uint)k_start, N_q, N_k, H_kv, tid);
         talking_load_scores<true, true>(dO, V, smem_a, smem_b, smem_dp, batch_idx, q_start, (uint)k_start, N_q, N_k, H_kv, tid, sg);
 
         for (uint e = tid; e < TH_ELEMS; e += TH_TG) {{
@@ -2471,7 +2884,7 @@ kernel void talking_bwd_dq(
             SYNC();
         }}
 
-        if (!do_dq) continue;
+        if (!do_dq && !do_dcurv) continue;
 
         if (HAS_PRE && !HAS_PRE_SCALE_POST) {{
             for (uint e = tid; e < TH_ELEMS; e += TH_TG) {{
@@ -2502,7 +2915,46 @@ kernel void talking_bwd_dq(
             SYNC();
         }}
 
-        talking_accum_q_heads<false>(K, smem_s, smem_p_tile, smem_b, dQ_f32, batch_idx, q_start, (uint)k_start, N_q, N_k, H_kv, tid, sg, coord);
+        if (SCORE_MODE == 2u && do_dcurv) {{
+            const uint group_size = H_Q / H_kv;
+            for (uint e = tid; e < TH_ELEMS; e += TH_TG) {{
+                uint r = e / TH_BK, c = e - r * TH_BK;
+                uint gq = q_start + r;
+                int gk = k_start + (int)c;
+                if (!qk_valid((int)gq, gk, c, N_q, N_k, causal_offset, window_size, smem_mask)) continue;
+                for (uint h = 0; h < H_Q; ++h) {{
+                    float w = smem_s[h * TH_ELEMS + e];
+                    if (w == 0.0f) continue;
+                    uint h_kv = map_q_to_kv(h, H_kv, group_size);
+                    float a_sq = Q_sq[(ulong)(batch_idx * H_Q + h) * N_q + gq];
+                    float b_sq = K_sq[(ulong)(batch_idx * H_kv + h_kv) * N_k + (uint)gk];
+                    float curv = get_curv(curv_ptr, h, curv_scalar);
+                    float u_a = sqrt(fma(curv, a_sq, 1.0f));
+                    float u_b = sqrt(fma(curv, b_sq, 1.0f));
+                    dcurv_acc[h] = fma(w, minkowski_dc_factor(a_sq, u_a, b_sq, u_b), dcurv_acc[h]);
+                }}
+            }}
+        }}
+
+        if (do_dq)
+            talking_accum_q_heads<false>(
+                K, smem_s, smem_p_tile, smem_b, dQ_f32, batch_idx, q_start, (uint)k_start, N_q, N_k, H_kv, tid, sg, coord,
+                Q, Q_sq, K_sq, curv_ptr, curv_scalar
+            );
+    }}
+
+    if (SCORE_MODE == 2u && do_dcurv) {{
+        for (uint h = 0; h < H_Q; ++h) {{
+            float v = simd_sum(dcurv_acc[h]);
+            if (lane == 0u) smem_dc[sg] = v;
+            SYNC();
+            if (tid == 0u) {{
+                float tot = 0.0f;
+                for (uint s = 0; s < TH_NSG; ++s) tot += smem_dc[s];
+                d_curv_partials[tg_idx * H_Q + h] = tot;
+            }}
+            SYNC();
+        }}
     }}
 }}
 
@@ -2514,13 +2966,17 @@ kernel void talking_bwd_dkv(
     device float* dK_f32 [[buffer(6)]], device float* dV_f32 [[buffer(7)]],
     device const float* W_pre [[buffer(8)]], device const float* W_post [[buffer(9)]], device const float* W_ps [[buffer(10)]],
     device const uchar* key_mask [[buffer(11)]],
-    constant uint& N_q [[buffer(12)]], constant uint& N_k [[buffer(13)]], constant uint& H_kv [[buffer(14)]],
-    constant float& scale [[buffer(15)]], constant float& softclamp [[buffer(16)]], constant uint& window_size [[buffer(17)]],
-    constant uint& do_dk [[buffer(18)]], constant uint& do_dv [[buffer(19)]],
-    constant uint& mask_sb [[buffer(20)]], constant uint& mask_sh [[buffer(21)]], constant uint& mask_sq [[buffer(22)]],
+    device const float* Q_sq [[buffer(12)]], device const float* K_sq [[buffer(13)]], device const float* curv_ptr [[buffer(14)]],
+    constant ulong4& dims [[buffer(15)]], constant ulong4& mask_cfg [[buffer(16)]], constant float4& f_cfg [[buffer(17)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
+    const uint N_q = (uint)dims.x, N_k = (uint)dims.y, H_kv = (uint)dims.z, grad_flags = (uint)dims.w;
+    const uint window_size = (uint)mask_cfg.x, mask_sb = (uint)mask_cfg.y, mask_sh = (uint)mask_cfg.z, mask_sq = (uint)mask_cfg.w;
+    const float scale = f_cfg.x, softclamp = f_cfg.y, curv_scalar = f_cfg.z;
+    const bool do_dk = (grad_flags & 1u) != 0u;
+    const bool do_dv = (grad_flags & 2u) != 0u;
+
     const uint k_start = tg.x * TH_BO;
     if (k_start >= N_k) return;
 
@@ -2547,6 +3003,7 @@ kernel void talking_bwd_dkv(
         SYNC();
 
         talking_load_scores<false, false>(K, Q, smem_a, smem_b, smem_s, batch_idx, k_start, (uint)q_start, N_k, N_q, H_kv, tid, sg);
+        talking_apply_score_mode<false>(smem_s, Q_sq, K_sq, curv_ptr, curv_scalar, batch_idx, k_start, (uint)q_start, N_k, N_q, H_kv, tid);
         talking_load_scores<true, false>(V, dO, smem_a, smem_b, smem_dp, batch_idx, k_start, (uint)q_start, N_k, N_q, H_kv, tid, sg);
 
         for (uint e = tid; e < TH_ELEMS; e += TH_TG) {{
@@ -2581,7 +3038,14 @@ kernel void talking_bwd_dkv(
                 if (do_dk) {{
                     load_tile<TH_BK, TH_TG, false>(Q + q_off * D_QK, smem_b, (uint)q_start, N_q, tid);
                     SYNC();
-                    talking_accum_head_mma<false>(smem_s + head_q * TH_ELEMS, smem_p_tile, smem_b, dK_f32 + kv_off * D_QK, k_start, N_k, tid, sg, coord);
+                    float curv = (SCORE_MODE == 2u) ? get_curv(curv_ptr, head_q, curv_scalar) : 0.0f;
+                    talking_accum_head_mma<false>(
+                        smem_s + head_q * TH_ELEMS, smem_p_tile, smem_b, dK_f32 + kv_off * D_QK, k_start, N_k, tid, sg, coord,
+                        (SCORE_MODE != 0u) ? (K + kv_off * D_QK) : nullptr,
+                        (SCORE_MODE != 0u) ? (K_sq + kv_off) : nullptr,
+                        (SCORE_MODE != 0u) ? (Q_sq + q_off) : nullptr,
+                        (uint)q_start, N_q, curv
+                    );
                 }}
             }}
         }}
@@ -2610,7 +3074,8 @@ def launch_talking_heads_forward(
     mask_u8: Tensor | None, is_full_mask: bool, mask_strides: tuple[int, int, int],
     sink_logits: Tensor | None,
     pre_talking_heads: Tensor | None, post_talking_heads: Tensor | None, pre_scale_post_talking_heads: Tensor | None,
-    causal: bool, scale: float, softclamp_value: float, window_size: int, gqa_mod_layout: bool
+    causal: bool, scale: float, softclamp_value: float, window_size: int, gqa_mod_layout: bool,
+    score: PreparedScoreMode
 ):
     q, k, v = (ensure_aligned(t) for t in (q, k, v))
     batch, heads, q_len, dim_qk = shape(q, 'b h n d')
@@ -2627,53 +3092,62 @@ def launch_talking_heads_forward(
         has_full_mask = exists(mask_u8) and is_full_mask,
         has_softclamp = softclamp_value > 0.,
         has_sink = exists(sink_f32), sink_per_query = sink_per_query, gqa_mod_layout = gqa_mod_layout,
-        heads = heads, has_pre = exists(pre_w), has_post = exists(post_w), has_pre_scale_post = exists(ps_w)
+        heads = heads, has_pre = exists(pre_w), has_post = exists(post_w), has_pre_scale_post = exists(ps_w),
+        score_mode = score.score_mode, curv_is_tensor = score.curv_is_tensor, curv_per_head = score.curv_per_head
     )
     kernels = compile_talking_heads_kernels(spec)
 
     lse = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
     out_f32 = torch.zeros((batch, heads, q_len, dim_v), dtype = torch.float32, device = q.device)
     dummy_u8, dummy_f32 = dummy_buffers(q.device)
+    q_sq, k_sq = compute_qk_norm_sq(kernels.lib, q, k, PreparedPosEmb(), dummy_f32) if score.score_mode != SCORE_MODE_DOT else (None, None)
+    stat_bufs = (default(q_sq, dummy_f32), default(k_sq, dummy_f32), default(score.curv_f32, dummy_f32))
+
     q_launch = dict(threads = (ceil_div(q_len, kernels.block_outer) * kernels.threads, 1, batch), group_size = (kernels.threads, 1, 1))
-    common = (q_len, k_len, kv_heads, float(scale), float(softclamp_value), int(window_size))
+    dims_cfg = (q_len, k_len, kv_heads, 0)
+    mask_cfg = (int(window_size), *mask_strides)
+    f_cfg = (float(scale), float(softclamp_value), float(score.curv_scalar), 0.0)
 
     kernels.lib.talking_fwd_lse(
-        q, k, lse, default(pre_w, dummy_f32), default(mask_u8, dummy_u8), default(sink_f32, dummy_f32), *common, *mask_strides, **q_launch
+        q, k, lse, default(pre_w, dummy_f32), default(mask_u8, dummy_u8), default(sink_f32, dummy_f32),
+        *stat_bufs, dims_cfg, mask_cfg, f_cfg, **q_launch
     )
     kernels.lib.talking_fwd_out(
         q, k, v, lse, out_f32,
-        default(pre_w, dummy_f32), default(post_w, dummy_f32), default(ps_w, dummy_f32), default(mask_u8, dummy_u8), *common, *mask_strides, **q_launch
+        default(pre_w, dummy_f32), default(post_w, dummy_f32), default(ps_w, dummy_f32), default(mask_u8, dummy_u8),
+        *stat_bufs, dims_cfg, mask_cfg, f_cfg, **q_launch
     )
 
-    return q, k, v, cast_tensor(out_f32, dtype = q.dtype), lse, mask_u8, sink_f32, pre_w, post_w, ps_w, spec
+    return q, k, v, cast_tensor(out_f32, dtype = q.dtype), lse, mask_u8, sink_f32, pre_w, post_w, ps_w, q_sq, k_sq, spec
 
 class MPSTalkingHeadsFlashAttention(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx, q, k, v, mask_u8, is_full_mask, mask_strides, sink_logits,
-        pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads,
-        causal, scale, softclamp_value, window_size, gqa_mod_layout
+        pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads, curv_in,
+        causal, scale, softclamp_value, window_size, gqa_mod_layout, score: PreparedScoreMode
     ):
-        q, k, v, out, lse, mask_u8, sink_f32, pre_w, post_w, ps_w, spec = launch_talking_heads_forward(
+        q, k, v, out, lse, mask_u8, sink_f32, pre_w, post_w, ps_w, q_sq, k_sq, spec = launch_talking_heads_forward(
             q, k, v, mask_u8, is_full_mask, mask_strides, sink_logits,
             pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads,
-            causal, scale, softclamp_value, window_size, gqa_mod_layout
+            causal, scale, softclamp_value, window_size, gqa_mod_layout, score
         )
 
-        ctx.save_for_backward(q, k, v, out, lse, mask_u8, sink_f32, pre_w, post_w, ps_w)
+        ctx.save_for_backward(q, k, v, out, lse, mask_u8, sink_f32, pre_w, post_w, ps_w, q_sq, k_sq, score.curv_f32)
         ctx.spec = spec
         ctx.params = (
             float(scale), float(softclamp_value), int(window_size), mask_strides,
             sink_logits.dtype if exists(sink_logits) else None,
-            *(tensor_meta(t) for t in (pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads))
+            *(tensor_meta(t) for t in (pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads)),
+            score
         )
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
-        q, k, v, out, lse, mask_u8, sink_f32, pre_w, post_w, ps_w = ctx.saved_tensors
+        q, k, v, out, lse, mask_u8, sink_f32, pre_w, post_w, ps_w, q_sq, k_sq, curv_f32 = ctx.saved_tensors
         spec = ctx.spec
-        scale, softclamp_value, window_size, mask_strides, sink_dtype, pre_meta, post_meta, ps_meta = ctx.params
+        scale, softclamp_value, window_size, mask_strides, sink_dtype, pre_meta, post_meta, ps_meta, score = ctx.params
 
         grad_out = ensure_aligned(grad_out.to(q.dtype))
         batch, heads, q_len, dim_qk = shape(q, 'b h n d')
@@ -2683,19 +3157,24 @@ class MPSTalkingHeadsFlashAttention(torch.autograd.Function):
         dummy_u8, dummy_f32 = dummy_buffers(q.device)
         mask_buf = default(mask_u8, dummy_u8)
         weights = (default(pre_w, dummy_f32), default(post_w, dummy_f32), default(ps_w, dummy_f32))
+        stat_bufs = (default(q_sq, dummy_f32), default(k_sq, dummy_f32), default(curv_f32, dummy_f32))
 
         num_q_blocks = ceil_div(q_len, kernels.block_outer)
         q_launch = dict(threads = (num_q_blocks * kernels.threads, 1, batch), group_size = (kernels.threads, 1, 1))
-        common = (q_len, k_len, kv_heads, scale, softclamp_value, window_size)
+        mask_cfg = (int(window_size), *mask_strides)
+        f_cfg = (float(scale), float(softclamp_value), float(score.curv_scalar), 0.0)
 
-        grad_q = grad_k = grad_v = grad_sink = grad_pre = grad_post = grad_ps = None
+        grad_q = grad_k = grad_v = grad_sink = grad_pre = grad_post = grad_ps = grad_curv = None
 
         if spec.has_post or spec.has_pre_scale_post:
             delta_vec = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
             post_partials = torch.zeros((batch * num_q_blocks, heads, heads), dtype = torch.float32, device = q.device) if spec.has_post else dummy_f32
             ps_partials = torch.zeros((batch * num_q_blocks, heads, heads), dtype = torch.float32, device = q.device) if spec.has_pre_scale_post else dummy_f32
 
-            kernels.lib.talking_bwd_delta_dw(q, k, v, grad_out, lse, delta_vec, *weights, post_partials, ps_partials, mask_buf, *common, *mask_strides, **q_launch)
+            kernels.lib.talking_bwd_delta_dw(
+                q, k, v, grad_out, lse, delta_vec, *weights, post_partials, ps_partials, mask_buf, *stat_bufs,
+                (q_len, k_len, kv_heads, 0), mask_cfg, f_cfg, **q_launch
+            )
 
             if spec.has_post and ctx.needs_input_grad[8]:
                 grad_post = reduce_talking_heads_grad(post_partials, post_meta)
@@ -2706,24 +3185,34 @@ class MPSTalkingHeadsFlashAttention(torch.autograd.Function):
 
         need_q, need_k, need_v = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
         need_pre = spec.has_pre and ctx.needs_input_grad[7]
+        need_curv = (spec.score_mode == SCORE_MODE_MINKOWSKI) and spec.curv_is_tensor and ctx.needs_input_grad[10]
 
-        if need_q or need_pre:
+        if need_q or need_pre or need_curv:
             dq_f32 = torch.zeros((batch, heads, q_len, dim_qk), dtype = torch.float32, device = q.device) if need_q else dummy_f32
             pre_partials = torch.zeros((batch * num_q_blocks, heads, heads), dtype = torch.float32, device = q.device) if spec.has_pre else dummy_f32
+            d_curv_partials = torch.zeros((batch * num_q_blocks, heads), dtype = torch.float32, device = q.device) if need_curv else dummy_f32
+            dq_flags = int(need_q) | (int(need_curv) << 1)
 
-            kernels.lib.talking_bwd_dq(q, k, v, grad_out, lse, delta_vec, dq_f32, *weights, pre_partials, mask_buf, *common, int(need_q), *mask_strides, **q_launch)
+            kernels.lib.talking_bwd_dq(
+                q, k, v, grad_out, lse, delta_vec, dq_f32, *weights, pre_partials, mask_buf, *stat_bufs, d_curv_partials,
+                (q_len, k_len, kv_heads, dq_flags), mask_cfg, f_cfg, **q_launch
+            )
 
             if need_q:
                 grad_q = cast_tensor(dq_f32, dtype = q.dtype)
             if need_pre:
                 grad_pre = reduce_talking_heads_grad(pre_partials, pre_meta)
+            if need_curv:
+                grad_curv = restore_curv_grad(d_curv_partials, score.curv_per_head, score.curv_meta)
 
         if need_k or need_v:
             dk_f32 = torch.zeros((batch, kv_heads, k_len, dim_qk), dtype = torch.float32, device = q.device) if need_k else dummy_f32
             dv_f32 = torch.zeros((batch, kv_heads, k_len, dim_v), dtype = torch.float32, device = q.device) if need_v else dummy_f32
+            dkv_flags = int(need_k) | (int(need_v) << 1)
 
             kernels.lib.talking_bwd_dkv(
-                q, k, v, grad_out, lse, delta_vec, dk_f32, dv_f32, *weights, mask_buf, *common, int(need_k), int(need_v), *mask_strides,
+                q, k, v, grad_out, lse, delta_vec, dk_f32, dv_f32, *weights, mask_buf, *stat_bufs,
+                (q_len, k_len, kv_heads, dkv_flags), mask_cfg, f_cfg,
                 threads = (ceil_div(k_len, kernels.block_outer) * kernels.threads, 1, batch), group_size = (kernels.threads, 1, 1)
             )
 
@@ -2735,7 +3224,7 @@ class MPSTalkingHeadsFlashAttention(torch.autograd.Function):
         if exists(sink_f32) and ctx.needs_input_grad[6]:
             grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, spec.sink_per_query, sink_dtype)
 
-        return grad_q, grad_k, grad_v, None, None, None, grad_sink, grad_pre, grad_post, grad_ps, None, None, None, None, None
+        return grad_q, grad_k, grad_v, None, None, None, grad_sink, grad_pre, grad_post, grad_ps, grad_curv, None, None, None, None, None, None
 
 def mps_flash_attention(
     q: Tensor,
@@ -2752,6 +3241,8 @@ def mps_flash_attention(
     pre_talking_heads: Tensor | None = None,
     post_talking_heads: Tensor | None = None,
     pre_scale_post_talking_heads: Tensor | None = None,
+    l2_distance: bool = False,
+    minkowski_curvature: float | Tensor | None = None,
     rotary_pos_emb: Tensor | tuple[Tensor, Tensor | float | None] | None = None,
     context_rotary_pos_emb: Tensor | tuple[Tensor, Tensor | float | None] | None = None,
     polar_pos_emb: Tensor | tuple[Tensor, Tensor | None] | None = None,
@@ -2768,6 +3259,9 @@ def mps_flash_attention(
     window = int(default(window_size, 0))
     assert window >= 0, f'window_size must be non-negative, got {window}'
 
+    score = prepare_score_mode(l2_distance, minkowski_curvature, heads, q.device, finalize = ensure_aligned)
+    curv_in = minkowski_curvature if torch.is_tensor(minkowski_curvature) else None
+
     _, polar_bias = unpack_polar_pair(polar_pos_emb)
     rel_w, rel_bank = rel_proj_pos_bias if exists(rel_proj_pos_bias) else (None, None)
 
@@ -2775,7 +3269,7 @@ def mps_flash_attention(
         return zero_output_with_grad(
             (batch, heads, q_len, dim_v), q.dtype, q.device,
             q, k, v, sink_logits, pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads,
-            polar_bias, rel_w, rel_bank
+            polar_bias, rel_w, rel_bank, curv_in
         )
 
     attn_scale = float(default(scale, dim_qk ** -0.5))
@@ -2790,16 +3284,18 @@ def mps_flash_attention(
         q, k, _ = apply_pos_emb_fallback(q, k, None, rotary_pos_emb, context_rotary_pos_emb, polar_pos_emb, None, pos_emb_prefix_kv)
         assert q.shape[-1] <= 256, f'polar talking heads requires 2 * dim_qk <= 256, got {q.shape[-1]}'
 
-        talking_args = (
-            q, k, v, mask_u8, is_full_mask, mask_strides, sink_logits,
-            pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads,
-            causal, attn_scale, softclamp, window, gqa_mod_layout
-        )
-
-        if not needs_autograd(q, k, v, sink_logits, pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads):
-            out = launch_talking_heads_forward(*talking_args)[3]
+        if not needs_autograd(q, k, v, sink_logits, pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads, curv_in):
+            out = launch_talking_heads_forward(
+                q, k, v, mask_u8, is_full_mask, mask_strides, sink_logits,
+                pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads,
+                causal, attn_scale, softclamp, window, gqa_mod_layout, score
+            )[3]
         else:
-            out = MPSTalkingHeadsFlashAttention.apply(*talking_args)
+            out = MPSTalkingHeadsFlashAttention.apply(
+                q, k, v, mask_u8, is_full_mask, mask_strides, sink_logits,
+                pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads, curv_in,
+                causal, attn_scale, softclamp, window, gqa_mod_layout, score
+            )
 
         if exists(row_alive) and (exists(post_talking_heads) or exists(pre_scale_post_talking_heads)):
             out = out * row_alive
@@ -2812,16 +3308,16 @@ def mps_flash_attention(
         finalize = ensure_aligned
     )
 
-    if not needs_autograd(q, k, v, sink_logits, polar_bias, rel_w, rel_bank):
+    if not needs_autograd(q, k, v, sink_logits, polar_bias, rel_w, rel_bank, curv_in):
         return launch_flash_forward(
             q, k, v, mask_u8, is_full_mask, mask_strides, sink_logits,
-            causal, attn_scale, softclamp, window, gqa_mod_layout, pos
+            causal, attn_scale, softclamp, window, gqa_mod_layout, pos, score
         )[3]
 
     return MPSFlashAttention.apply(
-        q, k, v, sink_logits, polar_bias, rel_w, rel_bank,
+        q, k, v, sink_logits, polar_bias, rel_w, rel_bank, curv_in,
         mask_u8, is_full_mask, mask_strides,
-        causal, attn_scale, softclamp, window, gqa_mod_layout, pos
+        causal, attn_scale, softclamp, window, gqa_mod_layout, pos, score
     )
 
 # lucid preconditioner (metal / mps, zero O(N^2) hbm, head_dim <= 128)

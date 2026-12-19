@@ -2145,6 +2145,7 @@ class Attention(Module):
         hyperbolic = False,                         # https://arxiv.org/abs/2610.20009
         hyperbolic_type: Literal['minkowski', 'geodesic'] | None = None,
         hyperbolic_curvature = None,
+        hyperbolic_learned_curvature = False,
         lucid = False,                              # https://arxiv.org/abs/2602.10410
         lucid_beta = False,                         # DeltaNet-style per-token per-kv-head beta in (0, 2)
         lucid_chunk_size: int | None = None,        # optional block-diagonal chunk size for O(N C d) preconditioning
@@ -2441,20 +2442,34 @@ class Attention(Module):
         self.is_lucid = False
         self.to_lucid_beta = None
 
+        use_hyperbolic = hyperbolic or exists(hyperbolic_type) or hyperbolic_learned_curvature
+
         if exists(custom_attend):
             self.attend = deepcopy(custom_attend)
-        elif hyperbolic or exists(hyperbolic_type):
+        elif use_hyperbolic:
             assert not l2_distance
             assert not use_value_precond, 'cannot combine value preconditioning and hyperbolic attention'
+            hyperbolic_mode = default(hyperbolic_type, 'minkowski')
             self.attend = HyperbolicAttend(
                 heads = heads,
                 dim_head = dim_head,
                 kv_heads = (kv_heads - latent_rope_subheads) if exists(latent_rope_subheads) else kv_heads,
-                mode = default(hyperbolic_type, 'minkowski'),
+                mode = hyperbolic_mode,
                 curvature = hyperbolic_curvature,
-                scale = qk_norm_scale if qk_norm else None,
+                learned_curvature = hyperbolic_learned_curvature,
+                scale = qk_norm_scale if qk_norm else (None if hyperbolic_mode == 'geodesic' else self.scale),
+                qk_norm = qk_norm,
                 causal = causal,
                 dropout = dropout,
+                flash = flash,
+                flash_fn = flash_fn,
+                pre_talking_heads = pre_talking_heads,
+                post_talking_heads = post_talking_heads,
+                pre_scale_post_talking_heads = pre_scale_post_talking_heads,
+                softclamp_logits = softclamp_logits,
+                logit_softclamp_value = logit_softclamp_value,
+                head_learned_sink = head_learned_sink and not head_learned_sink_input_dependent,
+                add_zero_kv = add_zero_kv,
             )
         elif use_value_precond:
             self.is_lucid = True

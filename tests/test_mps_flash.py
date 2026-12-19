@@ -1020,3 +1020,385 @@ def test_mps_flash_cached_inference_past_max_seq_len(cfg):
             m_flash.generate(p_var, 16, temperature = 0., cache_kv = True),
             m_eager.generate(p_var, 16, temperature = 0., cache_kv = True)
         )
+
+# euclidean distance & minkowski hyperbolic (including learned per-head softplus curvature)
+
+@param('score_kind', ('euclidean', 'minkowski_scalar', 'minkowski_zero', 'minkowski_tiny', 'minkowski_learned_scalar', 'minkowski_learned_per_head'))
+@param('dtype', (torch.float32, torch.float16, torch.bfloat16))
+@param('causal', (False, True))
+def test_mps_flash_euclidean_and_minkowski_dtypes(score_kind, dtype, causal):
+    torch.manual_seed(40)
+
+    q, k, v = make_qkv(2, 4, 2, 97, 64, dtype = dtype)
+    q_ref, k_ref, v_ref = (t.detach().float().clone().requires_grad_(True) for t in (q, k, v))
+    grad_out = torch.randn_like(q)
+
+    l2_distance = score_kind == 'euclidean'
+    raw_c = raw_c_ref = None
+
+    if score_kind == 'euclidean':
+        curv = curv_ref = None
+    elif score_kind == 'minkowski_scalar':
+        curv = curv_ref = 1.25
+    elif score_kind == 'minkowski_zero':
+        curv = curv_ref = 0.0
+    elif score_kind == 'minkowski_tiny':
+        curv = curv_ref = 1e-6
+    elif score_kind == 'minkowski_learned_scalar':
+        raw_c = torch.tensor(-0.3, device = 'mps', dtype = torch.float32, requires_grad = True)
+        raw_c_ref = raw_c.detach().clone().requires_grad_(True)
+        curv = torch.nn.functional.softplus(raw_c)
+        curv_ref = torch.nn.functional.softplus(raw_c_ref)
+    else:
+        raw_c = torch.tensor([-2.0, -0.2, 0.5, 1.5], device = 'mps', dtype = torch.float32, requires_grad = True)
+        raw_c_ref = raw_c.detach().clone().requires_grad_(True)
+        curv = torch.nn.functional.softplus(raw_c)
+        curv_ref = torch.nn.functional.softplus(raw_c_ref)
+
+    out, _ = Attend(causal = causal, l2_distance = l2_distance, flash = True)(q, k, v, minkowski_curvature = curv)
+    out.backward(grad_out)
+
+    ref, _ = Attend(causal = causal, l2_distance = l2_distance, flash = False)(q_ref, k_ref, v_ref, minkowski_curvature = curv_ref)
+    ref.backward(grad_out.float())
+    torch.mps.synchronize()
+
+    tol = DTYPE_TOLS[dtype]
+    assert_grads_close(
+        (out, q.grad, k.grad, v.grad),
+        (ref, q_ref.grad, k_ref.grad, v_ref.grad),
+        tol,
+        rtol = 1e-2 if dtype != torch.float32 else 0.
+    )
+
+    if exists(raw_c):
+        assert_grads_close((raw_c.grad,), (raw_c_ref.grad,), tol * 4., rtol = 2e-2 if dtype != torch.float32 else 1e-3)
+
+@param('l2_distance', (True, False))
+@param('shape_cfg', (
+    (4, 1, 64, 64, 64, 64),    # MQA
+    (4, 2, 40, 73, 37, 51),    # cross-attn + odd non-square dims
+    (4, 2, 96, 96, 128, 128),  # split_dkv = True (dim = 128)
+    (4, 2, 64, 64, 256, 256),  # dim = 256
+    (4, 2, 0, 16, 64, 64),     # empty q
+    (4, 2, 16, 0, 64, 64),     # empty k
+))
+def test_mps_flash_euclidean_and_minkowski_shapes(l2_distance, shape_cfg):
+    torch.manual_seed(41)
+    heads, kv_heads, q_len, k_len, dim_qk, dim_v = shape_cfg
+
+    q = torch.randn(2, heads, q_len, dim_qk, device = 'mps', requires_grad = True)
+    k = torch.randn(2, kv_heads, k_len, dim_qk, device = 'mps', requires_grad = True)
+    v = torch.randn(2, kv_heads, k_len, dim_v, device = 'mps', requires_grad = True)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    grad_out = torch.randn(2, heads, q_len, dim_v, device = 'mps')
+
+    raw_c = raw_c_ref = curv = curv_ref = None
+    if not l2_distance:
+        raw_c = torch.linspace(-1.5, 1.0, heads, device = 'mps', requires_grad = True)
+        raw_c_ref = raw_c.detach().clone().requires_grad_(True)
+        curv = torch.nn.functional.softplus(raw_c)
+        curv_ref = torch.nn.functional.softplus(raw_c_ref)
+
+    out = mps_flash_attention(
+        q, k, v,
+        causal = (q_len == k_len and q_len > 0),
+        gqa_mod_layout = True,
+        l2_distance = l2_distance,
+        minkowski_curvature = curv,
+    )
+    out.backward(grad_out)
+
+    if q_len == 0 or k_len == 0:
+        assert out.shape == (2, heads, q_len, dim_v)
+        assert (out == 0).all()
+        assert all(torch.isfinite(t.grad).all() and (t.grad == 0).all() for t in (q, k, v))
+        if exists(raw_c):
+            assert torch.isfinite(raw_c.grad).all() and (raw_c.grad == 0).all()
+        return
+
+    ref, _ = Attend(causal = (q_len == k_len), l2_distance = l2_distance, flash = False)(q_ref, k_ref, v_ref, minkowski_curvature = curv_ref)
+    ref.backward(grad_out)
+    torch.mps.synchronize()
+
+    assert_grads_close(
+        (out, q.grad, k.grad, v.grad),
+        (ref, q_ref.grad, k_ref.grad, v_ref.grad),
+        2e-4
+    )
+    if exists(raw_c):
+        assert_grads_close((raw_c.grad,), (raw_c_ref.grad,), 5e-4, rtol = 1e-3)
+
+def test_mps_flash_minkowski_zero_curvature_matches_euclidean():
+    torch.manual_seed(42)
+
+    q, k, v = make_qkv(2, 4, 2, 80, 64)
+    q2, k2, v2 = clone_for_grad(q, k, v)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    grad_out = torch.randn_like(q)
+
+    scale = 64 ** -0.5
+    c_zero = torch.zeros(4, device = 'mps', requires_grad = True)
+    c_zero_ref = torch.zeros(4, device = 'mps', requires_grad = True)
+
+    out_e = mps_flash_attention(q, k, v, causal = True, scale = scale, gqa_mod_layout = True, l2_distance = True)
+    out_e.backward(grad_out)
+
+    out_m = mps_flash_attention(q2, k2, v2, causal = True, scale = 2. * scale, gqa_mod_layout = True, minkowski_curvature = c_zero)
+    out_m.backward(grad_out)
+
+    ref_m, _ = Attend(causal = True, scale = 2. * scale, flash = False)(q_ref, k_ref, v_ref, minkowski_curvature = c_zero_ref)
+    ref_m.backward(grad_out)
+    torch.mps.synchronize()
+
+    assert_grads_close((out_m, q2.grad, k2.grad, v2.grad), (out_e, q.grad, k.grad, v.grad), 1e-5)
+    assert_grads_close((c_zero.grad,), (c_zero_ref.grad,), 2e-4, rtol = 1e-3)
+
+@param('l2_distance', (True, False))
+@param('feature_cfg', ('mask_sink_clamp', 'window_4d_mask', 'talking_heads', 'rotary_xpos', 'pope_rel_proj'))
+def test_mps_flash_euclidean_and_minkowski_features(l2_distance, feature_cfg):
+    from x_transformers.x_transformers import RotaryEmbedding, PolarEmbedding, RelativeProjPositionalBias, apply_rotary_to_qk, apply_polar_to_qk
+
+    torch.manual_seed(43)
+    b, h, kvh, n, d = 2, 4, 2, 64, 64
+    q, k, v = make_qkv(b, h, kvh, n, d)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    grad_out = torch.randn_like(q)
+
+    raw_c = raw_c_ref = curv = curv_ref = None
+    if not l2_distance:
+        raw_c = torch.tensor([-1.2, 0.0, 0.7, 1.8], device = 'mps', requires_grad = True)
+        raw_c_ref = raw_c.detach().clone().requires_grad_(True)
+        curv = torch.nn.functional.softplus(raw_c)
+        curv_ref = torch.nn.functional.softplus(raw_c_ref)
+
+    if feature_cfg == 'mask_sink_clamp':
+        mask = torch.ones(b, n, device = 'mps', dtype = torch.bool)
+        mask[0, 40:] = False
+        mask[1, :] = False
+        sink = torch.randn(b, h, n, device = 'mps', requires_grad = True)
+        sink_ref = sink.detach().clone().requires_grad_(True)
+
+        out = mps_flash_attention(
+            q, k, v,
+            causal = True,
+            key_mask = mask,
+            softclamp_value = 15.,
+            sink_logits = sink,
+            gqa_mod_layout = True,
+            l2_distance = l2_distance,
+            minkowski_curvature = curv,
+        )
+        out.backward(grad_out)
+
+        ref, _ = Attend(causal = True, softclamp_logits = True, logit_softclamp_value = 15., l2_distance = l2_distance, flash = False)(
+            q_ref, k_ref, v_ref, mask = mask, sink_logits = sink_ref, minkowski_curvature = curv_ref
+        )
+        ref.backward(grad_out)
+        torch.mps.synchronize()
+
+        assert_grads_close((out, q.grad, k.grad, v.grad, sink.grad), (ref, q_ref.grad, k_ref.grad, v_ref.grad, sink_ref.grad), 2e-4)
+
+    elif feature_cfg == 'window_4d_mask':
+        pos = torch.arange(n, device = 'mps')
+        win_mask = (pos[None, :] <= pos[:, None]) & (pos[None, :] >= pos[:, None] - 23)
+        m4 = torch.rand(b, h, n, n, device = 'mps') > 0.25
+        m4[:, :, :, 0] = True
+
+        out = mps_flash_attention(
+            q, k, v,
+            causal = True,
+            window_size = 24,
+            attn_mask = m4,
+            gqa_mod_layout = True,
+            l2_distance = l2_distance,
+            minkowski_curvature = curv,
+        )
+        out.backward(grad_out)
+
+        ref, _ = Attend(causal = False, l2_distance = l2_distance, flash = False)(
+            q_ref, k_ref, v_ref, mask = m4 & rearrange(win_mask, 'i j -> 1 1 i j'), minkowski_curvature = curv_ref
+        )
+        ref.backward(grad_out)
+        torch.mps.synchronize()
+
+        assert_grads_close((out, q.grad, k.grad, v.grad), (ref, q_ref.grad, k_ref.grad, v_ref.grad), 2e-4)
+
+    elif feature_cfg == 'talking_heads':
+        kw = dict(
+            heads = h,
+            causal = True,
+            pre_talking_heads = True,
+            post_talking_heads = True,
+            pre_scale_post_talking_heads = True,
+            l2_distance = l2_distance,
+        )
+        flash_attend = Attend(flash_fn = mps_flash_attention, **kw).to('mps')
+        eager_attend = Attend(flash = False, **kw).to('mps')
+        with torch.no_grad():
+            for p in flash_attend.parameters():
+                p.normal_(0., 0.2)
+            eager_attend.load_state_dict(flash_attend.state_dict())
+
+        out, _ = flash_attend(q, k, v, minkowski_curvature = curv)
+        out.backward(grad_out)
+
+        ref, _ = eager_attend(q_ref, k_ref, v_ref, minkowski_curvature = curv_ref)
+        ref.backward(grad_out)
+        torch.mps.synchronize()
+
+        assert_grads_close((out, q.grad, k.grad, v.grad), (ref, q_ref.grad, k_ref.grad, v_ref.grad), 3e-4)
+        for pf, pe in zip(flash_attend.parameters(), eager_attend.parameters()):
+            assert_grads_close((pf.grad,), (pe.grad,), 3e-4, rtol = 1e-3)
+
+    elif feature_cfg == 'rotary_xpos':
+        rope = RotaryEmbedding(d, use_xpos = True).to('mps')
+        rotary_emb = rope.forward_from_seq_len(n)
+
+        out = mps_flash_attention(
+            q, k, v,
+            causal = True,
+            rotary_pos_emb = rotary_emb,
+            pos_emb_prefix_kv = 4,
+            gqa_mod_layout = True,
+            l2_distance = l2_distance,
+            minkowski_curvature = curv,
+        )
+        out.backward(grad_out)
+
+        qr, kr = apply_rotary_to_qk(q_ref, k_ref, rotary_emb, prefix_kv = 4)
+        ref, _ = Attend(causal = True, l2_distance = l2_distance, flash = False)(qr, kr, v_ref, minkowski_curvature = curv_ref)
+        ref.backward(grad_out)
+        torch.mps.synchronize()
+
+        assert_grads_close((out, q.grad, k.grad, v.grad), (ref, q_ref.grad, k_ref.grad, v_ref.grad), 3e-4, rtol = 1e-3)
+
+    else:  # pope_rel_proj
+        pope = PolarEmbedding(d, heads = h).to('mps')
+        pope_ref = PolarEmbedding(d, heads = h).to('mps')
+        with torch.no_grad():
+            pope.learned_bias.uniform_(-1.0, 0.0)
+            pope_ref.load_state_dict(pope.state_dict())
+
+        rel_proj = RelativeProjPositionalBias(dim = 32, heads = h, num_distance_basis = 8, max_dist = n).to('mps')
+        rel_proj_ref = RelativeProjPositionalBias(dim = 32, heads = h, num_distance_basis = 8, max_dist = n).to('mps')
+        with torch.no_grad():
+            rel_proj.distance_bank.normal_(0., 0.2)
+            rel_proj_ref.load_state_dict(rel_proj.state_dict())
+
+        x_in = torch.randn(b, n, 32, device = 'mps')
+        rel_w = rel_proj.to_distance_weights(x_in)
+        pos = torch.arange(n, device = 'mps')
+        polar_emb = pope(pos)
+
+        out = mps_flash_attention(
+            q, k, v,
+            causal = True,
+            polar_pos_emb = polar_emb,
+            rel_proj_pos_bias = (rel_w, rel_proj.distance_bank),
+            gqa_mod_layout = True,
+            l2_distance = l2_distance,
+            minkowski_curvature = curv,
+        )
+        out.backward(grad_out)
+
+        qp, kp = apply_polar_to_qk(q_ref, k_ref, pope_ref(pos))
+        rel_bias = rel_proj_ref(x_in, seq_len_k = n)
+        ref, _ = Attend(causal = True, scale = d ** -0.5, l2_distance = l2_distance, flash = False)(qp, kp, v_ref, attn_bias = rel_bias, minkowski_curvature = curv_ref)
+        ref.backward(grad_out)
+        torch.mps.synchronize()
+
+        assert_grads_close(
+            (out, q.grad, k.grad, v.grad, pope.learned_bias.grad, rel_proj.distance_bank.grad),
+            (ref, q_ref.grad, k_ref.grad, v_ref.grad, pope_ref.learned_bias.grad, rel_proj_ref.distance_bank.grad),
+            3e-4, rtol = 1e-3
+        )
+
+    if exists(raw_c):
+        assert_grads_close((raw_c.grad,), (raw_c_ref.grad,), 5e-4, rtol = 2e-3)
+
+@param('mode', ('l2_rotary', 'l2_pope', 'minkowski_rotary', 'minkowski_pope_rel_proj'))
+def test_mps_flash_e2e_euclidean_and_hyperbolic(mode, monkeypatch):
+    import x_transformers.x_transformers as xt
+
+    torch.manual_seed(44)
+    is_l2 = mode.startswith('l2_')
+    use_pope = 'pope' in mode
+    use_rel_proj = 'rel_proj' in mode
+
+    decoder_kwargs = dict(
+        dim = 128,
+        depth = 2,
+        heads = 4,
+        attn_kv_heads = 2,
+        attn_num_mem_kv = 0 if use_pope else 4,
+        rotary_pos_emb = not use_pope,
+        polar_pos_emb = use_pope,
+        attn_use_rel_proj_pos_bias = use_rel_proj,
+        attn_rel_proj_max_dist = 48,
+        attn_l2_distance = is_l2,
+        attn_hyperbolic = not is_l2,
+        attn_hyperbolic_curvature = 0.8,
+        attn_hyperbolic_learned_curvature = not is_l2,
+        verbose = False
+    )
+
+    flash_model = TransformerWrapper(
+        num_tokens = 128,
+        max_seq_len = 128,
+        attn_layers = Decoder(attn_flash = True, **decoder_kwargs)
+    ).to('mps')
+
+    eager_model = TransformerWrapper(
+        num_tokens = 128,
+        max_seq_len = 128,
+        attn_layers = Decoder(attn_flash = False, **decoder_kwargs)
+    ).to('mps')
+
+    with torch.no_grad():
+        for name, param in flash_model.named_parameters():
+            if 'raw_curvature' in name:
+                param.copy_(torch.linspace(-1.0, 1.0, param.numel(), device = 'mps'))
+            elif 'learned_bias' in name or 'distance_bank' in name:
+                param.uniform_(-0.5, 0.5)
+        eager_model.load_state_dict(flash_model.state_dict())
+
+    tokens = torch.randint(0, 128, (2, 48), device = 'mps')
+    grad_out = torch.randn(2, 48, 128, device = 'mps')
+
+    with monkeypatch.context() as mp:
+        def forbid(name):
+            def _boom(*args, **kwargs):
+                raise AssertionError(f'{name} should have been fused into mps_flash_attention')
+            return _boom
+
+        if not use_pope:
+            mp.setattr(xt, 'apply_rotary_pos_emb', forbid('apply_rotary_pos_emb'))
+        if use_pope:
+            mp.setattr(xt, 'apply_polar_pos_emb', forbid('apply_polar_pos_emb'))
+        if use_rel_proj:
+            mp.setattr(xt.RelativeProjPositionalBias, 'forward', forbid('RelativeProjPositionalBias.forward'))
+
+        flash_logits = flash_model(tokens)
+        flash_logits.backward(grad_out)
+
+    eager_logits = eager_model(tokens)
+    eager_logits.backward(grad_out)
+    torch.mps.synchronize()
+
+    assert (flash_logits - eager_logits).abs().max().item() < 5e-4
+    for (name, p_flash), (_, p_eager) in zip(flash_model.named_parameters(), eager_model.named_parameters()):
+        assert exists(p_flash.grad) and exists(p_eager.grad), f'missing grad for {name}'
+        assert torch.allclose(p_flash.grad, p_eager.grad, atol = 2e-3, rtol = 5e-3), f'grad mismatch for {name}'
+
+    # cached autoregressive decode equivalence
+    flash_model.eval()
+    eager_model.eval()
+    with torch.no_grad():
+        full_eager = eager_model(tokens)
+        prefix, cache = flash_model(tokens[:, :30], return_intermediates = True)
+        steps = [prefix]
+        for t in range(30, 48):
+            step_logits, cache = flash_model(tokens[:, :t + 1], cache = cache, return_intermediates = True)
+            steps.append(step_logits[:, -1:])
+        torch.mps.synchronize()
+        assert (full_eager - torch.cat(steps, dim = 1)).abs().max().item() < 5e-4

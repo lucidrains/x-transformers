@@ -22,6 +22,10 @@ from torch_einops_utils.shape import shape, size, is_shape, exists, default, div
 
 LOG2E = 1.4426950408889634
 
+SCORE_MODE_DOT = 0
+SCORE_MODE_EUCLIDEAN = 1
+SCORE_MODE_MINKOWSKI = 2
+
 POS_EMB_KEYS = (
     'rotary_pos_emb',
     'context_rotary_pos_emb',
@@ -49,6 +53,18 @@ class PreparedPosEmb:
     pope_bias_meta: tuple[torch.Size, torch.dtype] | None = None
     rel_w_meta: tuple[torch.Size, torch.dtype] | None = None
     rel_bank_meta: tuple[torch.Size, torch.dtype] | None = None
+
+@dataclass(frozen = True)
+class PreparedScoreMode:
+    score_mode: int = SCORE_MODE_DOT
+    curv_scalar: float = 0.0
+    curv_f32: Tensor | None = None
+    curv_per_head: bool = False
+    curv_meta: tuple[torch.Size, torch.dtype] | None = None
+
+    @property
+    def curv_is_tensor(self) -> bool:
+        return exists(self.curv_f32)
 
 @dataclass(frozen = True)
 class LucidDecodePlan:
@@ -122,6 +138,12 @@ def broadcast_strides_4d(tensor: Tensor) -> tuple[int, int, int]:
 def restore_grad(grad_f32: Tensor, meta: tuple[torch.Size, torch.dtype]) -> Tensor:
     target_shape, dtype = meta
     return grad_f32.to(dtype).reshape(target_shape)
+
+def restore_curv_grad(partials_f32: Tensor, curv_per_head: bool, meta: tuple[torch.Size, torch.dtype]) -> Tensor:
+    grad = partials_f32.sum(dim = 0)
+    if not curv_per_head:
+        grad = grad.sum()
+    return restore_grad(grad, meta)
 
 def compute_sink_grad(sink_f32: Tensor, lse: Tensor, delta_vec: Tensor, sink_per_query: bool, sink_dtype: torch.dtype) -> Tensor:
     sink_view = sink_f32 if sink_per_query else rearrange(sink_f32, 'h -> 1 h 1')
@@ -257,6 +279,60 @@ def normalize_talking_heads(weight: Tensor | None, heads: int, device: torch.dev
         w = pad_right_at_dim_to(pad_right_at_dim_to(w, pad_to, dim = -1), pad_to, dim = -2)
 
     return w
+
+def is_valid_minkowski_curvature(curvature: float | Tensor | None, heads: int, device: torch.device) -> bool:
+    if not exists(curvature):
+        return True
+
+    if torch.is_tensor(curvature):
+        if curvature.device != device or not curvature.is_floating_point():
+            return False
+        if curvature.ndim == 0:
+            return True
+        return curvature.ndim == 1 and curvature.shape[0] in (1, heads)
+
+    return isinstance(curvature, (int, float)) and not isinstance(curvature, bool) and float(curvature) >= 0.
+
+def prepare_score_mode(
+    l2_distance: bool,
+    minkowski_curvature: float | Tensor | None,
+    heads: int,
+    device: torch.device,
+    *,
+    finalize: Callable[[Tensor], Tensor] | None = None
+) -> PreparedScoreMode:
+    assert not (l2_distance and exists(minkowski_curvature)), 'l2_distance and minkowski_curvature are mutually exclusive'
+
+    if l2_distance:
+        return PreparedScoreMode(score_mode = SCORE_MODE_EUCLIDEAN)
+
+    if not exists(minkowski_curvature):
+        return PreparedScoreMode(score_mode = SCORE_MODE_DOT)
+
+    if torch.is_tensor(minkowski_curvature):
+        assert minkowski_curvature.device == device and minkowski_curvature.is_floating_point(), (
+            f'minkowski_curvature must be floating point on {device}, got {minkowski_curvature.dtype} on {minkowski_curvature.device}'
+        )
+        assert minkowski_curvature.ndim == 0 or (minkowski_curvature.ndim == 1 and minkowski_curvature.shape[0] in (1, heads)), (
+            f'invalid minkowski_curvature shape {tuple(minkowski_curvature.shape)} for heads={heads}'
+        )
+        fin = finalize if exists(finalize) else to_contiguous
+        per_head = minkowski_curvature.ndim == 1 and minkowski_curvature.shape[0] == heads and heads > 1
+        curv_f32 = fin(minkowski_curvature.detach().float().reshape(-1))
+        return PreparedScoreMode(
+            score_mode = SCORE_MODE_MINKOWSKI,
+            curv_scalar = 0.0,
+            curv_f32 = curv_f32,
+            curv_per_head = per_head,
+            curv_meta = tensor_meta(minkowski_curvature)
+        )
+
+    assert isinstance(minkowski_curvature, (int, float)) and not isinstance(minkowski_curvature, bool), (
+        f'invalid minkowski_curvature type {type(minkowski_curvature)}'
+    )
+    c_val = float(minkowski_curvature)
+    assert c_val >= 0., f'minkowski_curvature must be non-negative, got {c_val}'
+    return PreparedScoreMode(score_mode = SCORE_MODE_MINKOWSKI, curv_scalar = c_val)
 
 # positional embeddings (rotary, pope, inkling rel-proj)
 
@@ -551,16 +627,24 @@ def check_flash_shapes(
     attn_bias: Tensor | None = None,
     allow_bias: bool = False,
     allow_rel_proj_talking: bool = True,
+    l2_distance: bool = False,
+    minkowski_curvature: float | Tensor | None = None,
     rotary_pos_emb = None,
     context_rotary_pos_emb = None,
     polar_pos_emb = None,
     rel_proj_pos_bias = None,
     pos_emb_prefix_kv: int = 0
 ) -> tuple[int, int, int, int, int] | None:
+    if l2_distance and exists(minkowski_curvature):
+        return None
+
     if not is_shape(q, 'b h n d'):
         return None
 
     batch, heads, q_len, dim_qk = shape(q, 'b h n d')
+
+    if not is_valid_minkowski_curvature(minkowski_curvature, heads, q.device):
+        return None
 
     if is_shape(k, 'b nk d'):
         k, v = tuple(rearrange(t, 'b nk d -> b 1 nk d') for t in (k, v))
