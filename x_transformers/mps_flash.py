@@ -83,7 +83,8 @@ class TalkingHeadsKernels:
 @dataclass(frozen = True)
 class LucidSpec:
     dtype: torch.dtype
-    dim_pad: int
+    dim_k_pad: int
+    dim_v_pad: int
     has_beta: bool
     has_key_mask: bool
 
@@ -123,6 +124,10 @@ def msl_bool(flag):
 
 def cast_dtype(tensor: Tensor, dtype: torch.dtype) -> Tensor:
     return tensor if tensor.dtype == dtype else tensor.to(dtype)
+
+def ensure_aligned(tensor: Tensor) -> Tensor:
+    tensor = tensor.contiguous()
+    return tensor if (tensor.data_ptr() % 16) == 0 else tensor.clone()
 
 def is_mps_flash_available() -> bool:
     return (
@@ -176,7 +181,13 @@ def to_4d_bool_mask(mask: Tensor, batch: int, heads: int, q_len: int, k_len: int
 
     if mask.ndim == 3:
         m0 = size(mask, '[m0] i j', i = q_len, j = k_len)
-        if m0 in (1, batch):
+        if m0 == 1:
+            return rearrange(mask, '1 i j -> 1 1 i j')
+        assert not (m0 == batch and m0 == heads), (
+            f'ambiguous 3D mask shape {tuple(mask.shape)} when batch == heads == {batch}; '
+            'pass a 4D mask of shape (b, 1, i, j) or (1, h, i, j)'
+        )
+        if m0 == batch:
             return rearrange(mask, 'b i j -> b 1 i j')
         assert m0 == heads, f'invalid 3D mask shape {tuple(mask.shape)} for batch={batch}, heads={heads}'
         return rearrange(mask, 'h i j -> 1 h i j')
@@ -191,7 +202,9 @@ def normalize_flash_mask(
     batch: int,
     heads: int,
     q_len: int,
-    k_len: int
+    k_len: int,
+    causal: bool = False,
+    window_size: int = 0
 ) -> tuple[Tensor | None, bool, tuple[int, int, int], Tensor | None]:
     if not exists(key_mask) and not exists(attn_mask):
         return None, False, (0, 0, 0), None
@@ -214,7 +227,18 @@ def normalize_flash_mask(
     sq = k_len if mq > 1 else 0
     sh = mq * k_len if mh > 1 else 0
     sb = mh * mq * k_len if mb > 1 else 0
-    row_alive = m4.any(dim = -1, keepdim = True) if mh > 1 else None
+    row_alive = None
+    if mh > 1:
+        eff = m4
+        if causal or window_size > 0:
+            q_pos = torch.arange(q_len, device = m4.device)[:, None]
+            k_pos = torch.arange(k_len, device = m4.device)[None, :]
+            offset = k_len - q_len
+            if causal:
+                eff = eff & (k_pos <= q_pos + offset)
+            if window_size > 0:
+                eff = eff & (k_pos >= q_pos + offset - window_size + 1)
+        row_alive = eff.any(dim = -1, keepdim = True)
     return m4.to(torch.uint8).contiguous(), True, (sb, sh, sq), row_alive
 
 def normalize_sink(sink_logits: Tensor | None, batch: int, heads: int, query_len: int) -> tuple[Tensor | None, bool]:
@@ -312,8 +336,12 @@ def can_use_mps_lucid(k: Tensor, v: Tensor) -> bool:
     if not is_shape(k, 'b h n d'):
         return False
 
-    batch, heads, seq_len, dim = shape(k, 'b h n d')
-    return 1 <= dim <= 128 and is_shape(v, 'b h n d', b = batch, h = heads, n = seq_len, d = dim)
+    batch, heads, seq_len, dim_k = shape(k, 'b h n d')
+    if not is_shape(v, 'b h n dv', b = batch, h = heads, n = seq_len):
+        return False
+
+    dim_v = size(v, 'b h n [dv]')
+    return 1 <= dim_k <= 128 and 1 <= dim_v <= 128
 
 # flash attention 2-4 (metal / mps)
 # <= 16 KB threadgroup sram, FA4 conditional rescaling (tau = 8 in log2), LPT causal scheduling, zero atomics
@@ -706,8 +734,8 @@ kernel void flash_fwd(
     device float* L_ptr = L + q_off;
     device const uchar* mask_ptr = key_mask + (HAS_KEY_MASK ? (ulong)batch_idx * N_k : 0);
 
-    threadgroup T smem_a[FWD_BI * (FWD_ALIAS ? D_MAX_STRIDE : D_QK_STRIDE)];
-    threadgroup T smem_b[FWD_ALIAS ? 1 : FWD_BI * D_V_STRIDE];
+    alignas(16) threadgroup T smem_a[FWD_BI * (FWD_ALIAS ? D_MAX_STRIDE : D_QK_STRIDE)];
+    alignas(16) threadgroup T smem_b[FWD_ALIAS ? 1 : FWD_BI * D_V_STRIDE];
     threadgroup T* smem_v = FWD_ALIAS ? smem_a : smem_b;
     threadgroup uchar smem_mask[HAS_KEY_MASK ? FWD_BI : 1];
     threadgroup union {{ T probs[8 * FWD_SS]; float diag[64]; }} sg_scratch[FWD_NSG];
@@ -867,8 +895,8 @@ kernel void flash_bwd_dq(
     device T* dQ_ptr = dQ + q_off * D_QK;
     device const uchar* mask_ptr = key_mask + (HAS_KEY_MASK ? (ulong)batch_idx * N_k : 0);
 
-    threadgroup T smem_a[DQ_BI * (DQ_ALIAS ? D_MAX_STRIDE : D_QK_STRIDE)];
-    threadgroup T smem_b[DQ_ALIAS ? 1 : DQ_BI * D_V_STRIDE];
+    alignas(16) threadgroup T smem_a[DQ_BI * (DQ_ALIAS ? D_MAX_STRIDE : D_QK_STRIDE)];
+    alignas(16) threadgroup T smem_b[DQ_ALIAS ? 1 : DQ_BI * D_V_STRIDE];
     threadgroup T* smem_v = DQ_ALIAS ? smem_a : smem_b;
     threadgroup uchar smem_mask[HAS_KEY_MASK ? DQ_BI : 1];
     threadgroup T smem_p[DQ_NSG * 8 * DQ_SS];
@@ -955,8 +983,8 @@ kernel void flash_bwd_dkv(
     const ulong kv_off = (ulong)(batch_idx * H_kv + head_kv) * N_k;
     device const uchar* mask_ptr = key_mask + (HAS_KEY_MASK ? (ulong)batch_idx * N_k : 0);
 
-    threadgroup T smem_q[DKV_BI * D_QK_STRIDE];
-    threadgroup T smem_do[DKV_BI * D_V_STRIDE];
+    alignas(16) threadgroup T smem_q[DKV_BI * D_QK_STRIDE];
+    alignas(16) threadgroup T smem_do[DKV_BI * D_V_STRIDE];
     threadgroup float smem_lse[DKV_BI], smem_delta[DKV_BI];
     threadgroup T smem_p[DKV_NSG * 8 * DKV_SS];
 
@@ -1056,8 +1084,8 @@ kernel void flash_bwd_dv(
     const ulong kv_off = (ulong)(batch_idx * H_kv + head_kv) * N_k;
     device const uchar* mask_ptr = key_mask + (HAS_KEY_MASK ? (ulong)batch_idx * N_k : 0);
 
-    threadgroup T smem_a[DKV_BI * (DKV_ALIAS ? D_MAX_STRIDE : D_QK_STRIDE)];
-    threadgroup T smem_b[DKV_ALIAS ? 1 : DKV_BI * D_V_STRIDE];
+    alignas(16) threadgroup T smem_a[DKV_BI * (DKV_ALIAS ? D_MAX_STRIDE : D_QK_STRIDE)];
+    alignas(16) threadgroup T smem_b[DKV_ALIAS ? 1 : DKV_BI * D_V_STRIDE];
     threadgroup T* smem_do = DKV_ALIAS ? smem_a : smem_b;
     threadgroup float smem_lse[DKV_BI];
     threadgroup T smem_p[DKV_NSG * 8 * DKV_SS];
@@ -1144,8 +1172,8 @@ kernel void flash_bwd_dk(
     const ulong kv_off = (ulong)(batch_idx * H_kv + head_kv) * N_k;
     device const uchar* mask_ptr = key_mask + (HAS_KEY_MASK ? (ulong)batch_idx * N_k : 0);
 
-    threadgroup T smem_a[DKV_BI * (DKV_ALIAS ? D_MAX_STRIDE : D_QK_STRIDE)];
-    threadgroup T smem_b[DKV_ALIAS ? 1 : DKV_BI * D_V_STRIDE];
+    alignas(16) threadgroup T smem_a[DKV_BI * (DKV_ALIAS ? D_MAX_STRIDE : D_QK_STRIDE)];
+    alignas(16) threadgroup T smem_b[DKV_ALIAS ? 1 : DKV_BI * D_V_STRIDE];
     threadgroup T* smem_do = DKV_ALIAS ? smem_a : smem_b;
     threadgroup float smem_lse[DKV_BI], smem_delta[DKV_BI];
     threadgroup T smem_p[DKV_NSG * 8 * DKV_SS];
@@ -1244,7 +1272,7 @@ def launch_flash_forward(
     sink_logits: Tensor | None,
     causal: bool, scale: float, softclamp_value: float, window_size: int, gqa_mod_layout: bool
 ):
-    q, k, v = (t.contiguous() for t in (q, k, v))
+    q, k, v = (ensure_aligned(t) for t in (q, k, v))
     batch, heads, q_len, dim_qk = shape(q, 'b h n d')
     _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
 
@@ -1292,7 +1320,7 @@ class MPSFlashAttention(torch.autograd.Function):
         spec = ctx.spec
         scale, softclamp_value, window_size, mask_strides, sink_dtype = ctx.params
 
-        grad_out = grad_out.contiguous().to(q.dtype)
+        grad_out = ensure_aligned(grad_out.to(q.dtype))
         batch, heads, q_len, _ = shape(q, 'b h n d')
         _, kv_heads, k_len, _ = shape(v, 'b hkv n d')
 
@@ -1624,7 +1652,8 @@ kernel void talking_fwd_lse(
     const uint batch_idx = tg.z;
     device const uchar* mask_ptr = key_mask + (HAS_KEY_MASK ? (ulong)batch_idx * N_k : 0);
 
-    threadgroup T smem_a[TH_BO * D_QK_STRIDE], smem_b[TH_BK * D_QK_STRIDE];
+    alignas(16) threadgroup T smem_a[TH_BO * D_QK_STRIDE];
+    alignas(16) threadgroup T smem_b[TH_BK * D_QK_STRIDE];
     threadgroup float smem_s[H_Q * TH_ELEMS], run_max[H_Q * TH_BO], run_sum[H_Q * TH_BO];
     threadgroup uchar smem_mask[HAS_KEY_MASK ? TH_BK : 1];
 
@@ -1703,7 +1732,9 @@ kernel void talking_fwd_out(
     const uint2 coord = sg_lane_coord(lane);
     device const uchar* mask_ptr = key_mask + (HAS_KEY_MASK ? (ulong)batch_idx * N_k : 0);
 
-    threadgroup T smem_a[TH_BO * D_MAX_STRIDE], smem_b[TH_BK * D_MAX_STRIDE], smem_p_tile[TH_BO * TH_PS];
+    alignas(16) threadgroup T smem_a[TH_BO * D_MAX_STRIDE];
+    alignas(16) threadgroup T smem_b[TH_BK * D_MAX_STRIDE];
+    threadgroup T smem_p_tile[TH_BO * TH_PS];
     threadgroup float smem_s[H_Q * TH_ELEMS], smem_lse[H_Q * TH_BO];
     threadgroup uchar smem_mask[HAS_KEY_MASK ? TH_BK : 1];
 
@@ -1775,7 +1806,8 @@ kernel void talking_bwd_delta_dw(
     device float* dw_ps_dst = dW_ps_partials + tg_idx * (H_Q * H_Q);
     device const uchar* mask_ptr = key_mask + (HAS_KEY_MASK ? (ulong)batch_idx * N_k : 0);
 
-    threadgroup T smem_a[TH_BO * D_MAX_STRIDE], smem_b[TH_BK * D_MAX_STRIDE];
+    alignas(16) threadgroup T smem_a[TH_BO * D_MAX_STRIDE];
+    alignas(16) threadgroup T smem_b[TH_BK * D_MAX_STRIDE];
     threadgroup float smem_s[H_Q * TH_ELEMS], smem_dp[H_Q * TH_ELEMS], smem_lse[H_Q * TH_BO], smem_delta[H_Q * TH_BO];
     threadgroup uchar smem_mask[HAS_KEY_MASK ? TH_BK : 1];
 
@@ -1885,7 +1917,9 @@ kernel void talking_bwd_dq(
     device float* dw_pre_dst = dW_pre_partials + ((ulong)batch_idx * num_q_blocks + q_block) * (H_Q * H_Q);
     device const uchar* mask_ptr = key_mask + (HAS_KEY_MASK ? (ulong)batch_idx * N_k : 0);
 
-    threadgroup T smem_a[TH_BO * D_MAX_STRIDE], smem_b[TH_BK * D_MAX_STRIDE], smem_p_tile[TH_BO * TH_PS];
+    alignas(16) threadgroup T smem_a[TH_BO * D_MAX_STRIDE];
+    alignas(16) threadgroup T smem_b[TH_BK * D_MAX_STRIDE];
+    threadgroup T smem_p_tile[TH_BO * TH_PS];
     threadgroup float smem_s[H_Q * TH_ELEMS], smem_dp[H_Q * TH_ELEMS], smem_lse[H_Q * TH_BO], smem_delta[H_Q * TH_BO];
     threadgroup uchar smem_mask[HAS_KEY_MASK ? TH_BK : 1];
 
@@ -1986,7 +2020,9 @@ kernel void talking_bwd_dkv(
     const uint2 coord = sg_lane_coord(lane);
     device const uchar* mask_ptr = key_mask + (HAS_KEY_MASK ? (ulong)batch_idx * N_k : 0);
 
-    threadgroup T smem_a[TH_BO * D_MAX_STRIDE], smem_b[TH_BK * D_MAX_STRIDE], smem_p_tile[TH_BO * TH_PS];
+    alignas(16) threadgroup T smem_a[TH_BO * D_MAX_STRIDE];
+    alignas(16) threadgroup T smem_b[TH_BK * D_MAX_STRIDE];
+    threadgroup T smem_p_tile[TH_BO * TH_PS];
     threadgroup float smem_s[H_Q * TH_ELEMS], smem_dp[H_Q * TH_ELEMS], smem_lse[H_Q * TH_BK], smem_delta[H_Q * TH_BK];
     threadgroup uchar smem_mask[HAS_KEY_MASK ? TH_BO : 1];
 
@@ -2068,7 +2104,7 @@ def launch_talking_heads_forward(
     pre_talking_heads: Tensor | None, post_talking_heads: Tensor | None, pre_scale_post_talking_heads: Tensor | None,
     causal: bool, scale: float, softclamp_value: float, window_size: int, gqa_mod_layout: bool
 ):
-    q, k, v = (t.contiguous() for t in (q, k, v))
+    q, k, v = (ensure_aligned(t) for t in (q, k, v))
     batch, heads, q_len, dim_qk = shape(q, 'b h n d')
     _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
     assert 1 <= heads <= 32, f'mps_flash_attention with talking heads supports heads <= 32, got {heads}'
@@ -2133,7 +2169,7 @@ class MPSTalkingHeadsFlashAttention(torch.autograd.Function):
         spec = ctx.spec
         scale, softclamp_value, window_size, mask_strides, sink_dtype, pre_meta, post_meta, ps_meta = ctx.params
 
-        grad_out = grad_out.contiguous().to(q.dtype)
+        grad_out = ensure_aligned(grad_out.to(q.dtype))
         batch, heads, q_len, dim_qk = shape(q, 'b h n d')
         _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
 
@@ -2231,7 +2267,7 @@ def mps_flash_attention(
     attn_scale = float(default(scale, dim_qk ** -0.5))
     softclamp = float(default(softclamp_value, 0.))
     window = int(default(window_size, 0))
-    mask_u8, is_full_mask, mask_strides, row_alive = normalize_flash_mask(key_mask, attn_mask, batch, heads, q_len, k_len)
+    mask_u8, is_full_mask, mask_strides, row_alive = normalize_flash_mask(key_mask, attn_mask, batch, heads, q_len, k_len, causal = causal, window_size = window)
 
     if any(exists(w) for w in (pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads)):
         talking_args = (
@@ -2261,25 +2297,30 @@ def mps_flash_attention(
 
 def build_lucid_precond_metal_source(spec: LucidSpec, block_t: int, solve_threads: int, bwd_dk_block: int, bwd_dk_threads: int) -> str:
     msl_type, _ = DTYPE_TO_MSL[spec.dtype]
+    dk_stride = spec.dim_k_pad + 4
+    dv_stride = spec.dim_v_pad + 4
+    d_max_stride = max(dk_stride, dv_stride)
 
     return f"""{MSL_PRELUDE}
 typedef {msl_type} T;
 
 constant constexpr uint BT = {block_t}, NTH = {solve_threads};
 constant constexpr uint BT_DK = {bwd_dk_block}, NTH_DK = {bwd_dk_threads};
-constant constexpr uint D_PAD = {spec.dim_pad}, D_STRIDE = {spec.dim_pad + 4}, D_BLK = {spec.dim_pad // 8};
+constant constexpr uint DK_PAD = {spec.dim_k_pad}, DK_STRIDE = {dk_stride}, DK_BLK = {spec.dim_k_pad // 8};
+constant constexpr uint DV_PAD = {spec.dim_v_pad}, DV_STRIDE = {dv_stride}, DV_BLK = {spec.dim_v_pad // 8};
+constant constexpr uint D_MAX_STRIDE = {d_max_stride};
 constant constexpr bool HAS_BETA = {msl_bool(spec.has_beta)}, HAS_KEY_MASK = {msl_bool(spec.has_key_mask)};
 
-template <uint ROWS, uint TG, bool MASKED, typename SrcT>
+template <uint ROWS, uint TG, bool MASKED, uint DPAD, uint DSTRIDE, typename SrcT>
 inline void load_f32_tile(
     device const SrcT* src, device const uchar* key_mask, threadgroup float* dst,
     int base_row, int chunk_end, int D, uint tid
 ) {{
-    for (uint idx = tid; idx < ROWS * D_PAD; idx += TG) {{
-        uint r = idx / D_PAD, d = idx - r * D_PAD;
+    for (uint idx = tid; idx < ROWS * DPAD; idx += TG) {{
+        uint r = idx / DPAD, d = idx - r * DPAD;
         int gr = base_row + (int)r;
         bool valid = (gr < chunk_end && (int)d < D) && (!MASKED || !HAS_KEY_MASK || key_mask[gr] != 0);
-        dst[r * D_STRIDE + d] = valid ? float(src[long(gr) * D + d]) : 0.0f;
+        dst[r * DSTRIDE + d] = valid ? float(src[long(gr) * D + d]) : 0.0f;
     }}
 }}
 
@@ -2296,40 +2337,42 @@ inline void load_beta_and_mask(
     }}
 }}
 
-inline void load_sg_f32(thread simdgroup_float8x8 dst[D_BLK], threadgroup float* src, uint sg) {{
+template <uint DBLK, uint DSTRIDE>
+inline void load_sg_f32(thread simdgroup_float8x8 dst[DBLK], threadgroup float* src, uint sg) {{
     #pragma unroll
-    for (uint db = 0; db < D_BLK; ++db) simdgroup_load(dst[db], src + (sg * 8u) * D_STRIDE + db * 8u, D_STRIDE);
+    for (uint db = 0; db < DBLK; ++db) simdgroup_load(dst[db], src + (sg * 8u) * DSTRIDE + db * 8u, DSTRIDE);
 }}
 
-inline void store_sg_f32(thread const simdgroup_float8x8 src[D_BLK], threadgroup float* dst, uint sg) {{
+template <uint DBLK, uint DSTRIDE>
+inline void store_sg_f32(thread const simdgroup_float8x8 src[DBLK], threadgroup float* dst, uint sg) {{
     #pragma unroll
-    for (uint db = 0; db < D_BLK; ++db) simdgroup_store(src[db], dst + (sg * 8u) * D_STRIDE + db * 8u, D_STRIDE);
+    for (uint db = 0; db < DBLK; ++db) simdgroup_store(src[db], dst + (sg * 8u) * DSTRIDE + db * 8u, DSTRIDE);
 }}
 
-template <uint ROWS>
+template <uint ROWS, uint DBLK, uint DSTRIDE>
 inline void mma_f32_nt(threadgroup float* a, threadgroup float* b, threadgroup float* out, uint sg) {{
     for (uint jb = 0; jb < ROWS; jb += 8u) {{
         simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         #pragma unroll
-        for (uint db = 0; db < D_BLK; ++db) {{
+        for (uint db = 0; db < DBLK; ++db) {{
             simdgroup_float8x8 a_frag, b_frag;
-            simdgroup_load(a_frag, a + (sg * 8u) * D_STRIDE + db * 8u, D_STRIDE);
-            simdgroup_load(b_frag, b + jb * D_STRIDE + db * 8u, D_STRIDE, ulong2(0, 0), true);
+            simdgroup_load(a_frag, a + (sg * 8u) * DSTRIDE + db * 8u, DSTRIDE);
+            simdgroup_load(b_frag, b + jb * DSTRIDE + db * 8u, DSTRIDE, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(acc, a_frag, b_frag, acc);
         }}
         simdgroup_store(acc, out + (sg * 8u) * ROWS + jb, ROWS);
     }}
 }}
 
-template <uint ROWS>
-inline void mma_f32_nn_acc(threadgroup float* weights, threadgroup float* b, thread simdgroup_float8x8 acc[D_BLK], uint sg) {{
+template <uint ROWS, uint DBLK, uint DSTRIDE>
+inline void mma_f32_nn_acc(threadgroup float* weights, threadgroup float* b, thread simdgroup_float8x8 acc[DBLK], uint sg) {{
     for (uint jb = 0; jb < ROWS; jb += 8u) {{
         simdgroup_float8x8 w_frag;
         simdgroup_load(w_frag, weights + (sg * 8u) * ROWS + jb, ROWS);
         #pragma unroll
-        for (uint db = 0; db < D_BLK; ++db) {{
+        for (uint db = 0; db < DBLK; ++db) {{
             simdgroup_float8x8 b_frag;
-            simdgroup_load(b_frag, b + jb * D_STRIDE + db * 8u, D_STRIDE);
+            simdgroup_load(b_frag, b + jb * DSTRIDE + db * 8u, DSTRIDE);
             simdgroup_multiply_accumulate(acc[db], w_frag, b_frag, acc[db]);
         }}
     }}
@@ -2359,17 +2402,17 @@ kernel void lucid_rmsnorm_k(
     for (uint d = lane; d < D; d += 32u) k_norm_row[d] = float(k_row[d]) * inv_rms_val;
 }}
 
-// unified lower (P @ Y = V) & upper (P^T @ dV = dY) in-sram triangular solver
+// unified lower (P @ Y = diag(beta) V) & upper (P^T @ dV_tilde = dY) in-sram fp32 triangular solver
 
 struct LucidSolveSmem {{
-    float k_row[BT * D_STRIDE], scratch[BT * D_STRIDE], rhs[BT * D_STRIDE], weights[BT * BT], beta[BT];
+    float k_row[BT * DK_STRIDE], scratch[BT * D_MAX_STRIDE], rhs[BT * DV_STRIDE], weights[BT * BT], beta[BT];
     uchar mask_i[HAS_KEY_MASK ? BT : 1], mask_j[HAS_KEY_MASK ? BT : 1];
 }};
 
 template <bool UPPER>
 inline void lucid_tril_solve_impl(
-    device const float* K_rn, device const T* RHS, device const T* Beta, device const uchar* key_mask, device T* Out,
-    uint N, uint D, uint H_kv, uint chunk_len, float scale_log2, float inv_scale_log2,
+    device const float* K_rn, device const T* RHS, device const T* Beta, device const uchar* key_mask, device float* Out_f32,
+    uint N, uint D_K, uint D_V, uint H_kv, uint chunk_len, float scale_log2, float diag_shift_log2,
     uint3 tg, uint tid, uint sg, threadgroup LucidSolveSmem& smem
 ) {{
     const int chunk_start = int(tg.x * chunk_len);
@@ -2377,11 +2420,11 @@ inline void lucid_tril_solve_impl(
     if (chunk_start >= (int)N) return;
 
     const ulong head_off = (ulong)(tg.z * H_kv + tg.y) * N;
-    device const float* k_head = K_rn + head_off * D;
-    device const T* rhs_head = RHS + head_off * D;
+    device const float* k_head = K_rn + head_off * D_K;
+    device const T* rhs_head = RHS + head_off * D_V;
     device const T* beta_head = Beta + head_off;
     device const uchar* mask_ptr = key_mask + (HAS_KEY_MASK ? (ulong)tg.z * N : 0);
-    device T* out_head = Out + head_off * D;
+    device float* out_head = Out_f32 + head_off * D_V;
 
     const int num_blocks = (chunk_end - chunk_start + (int)BT - 1) / (int)BT;
 
@@ -2389,49 +2432,57 @@ inline void lucid_tril_solve_impl(
         const int block_i = UPPER ? (num_blocks - 1 - step) : step;
         const int row_start = chunk_start + block_i * (int)BT;
 
-        load_f32_tile<BT, NTH, false>(k_head, mask_ptr, smem.k_row, row_start, chunk_end, (int)D, tid);
-        load_f32_tile<BT, NTH, true>(rhs_head, mask_ptr, smem.rhs, row_start, chunk_end, (int)D, tid);
+        load_f32_tile<BT, NTH, false, DK_PAD, DK_STRIDE>(k_head, mask_ptr, smem.k_row, row_start, chunk_end, (int)D_K, tid);
+        load_f32_tile<BT, NTH, true, DV_PAD, DV_STRIDE>(rhs_head, mask_ptr, smem.rhs, row_start, chunk_end, (int)D_V, tid);
         load_beta_and_mask<BT>(beta_head, mask_ptr, smem.beta, smem.mask_i, row_start, chunk_end, tid, !UPPER);
         SYNC();
 
-        simdgroup_float8x8 rhs_acc[D_BLK];
-        load_sg_f32(rhs_acc, smem.rhs, sg);
+        if (!UPPER && HAS_BETA) {{
+            for (uint idx = tid; idx < BT * DV_PAD; idx += NTH) {{
+                uint r = idx / DV_PAD, d = idx - r * DV_PAD;
+                smem.rhs[r * DV_STRIDE + d] *= smem.beta[r];
+            }}
+            SYNC();
+        }}
+
+        simdgroup_float8x8 rhs_acc[DV_BLK];
+        load_sg_f32<DV_BLK, DV_STRIDE>(rhs_acc, smem.rhs, sg);
 
         const int j_lo = UPPER ? (block_i + 1) : 0;
         const int j_hi = UPPER ? num_blocks : block_i;
 
         for (int block_j = j_lo; block_j < j_hi; ++block_j) {{
             const int col_start = chunk_start + block_j * (int)BT;
-            load_f32_tile<BT, NTH, false>(k_head, mask_ptr, smem.scratch, col_start, chunk_end, (int)D, tid);
+            load_f32_tile<BT, NTH, false, DK_PAD, DK_STRIDE>(k_head, mask_ptr, smem.scratch, col_start, chunk_end, (int)D_K, tid);
             load_beta_and_mask<BT>(beta_head, mask_ptr, smem.beta, smem.mask_j, col_start, chunk_end, tid, UPPER);
             SYNC();
 
-            mma_f32_nt<BT>(smem.k_row, smem.scratch, smem.weights, sg);
+            mma_f32_nt<BT, DK_BLK, DK_STRIDE>(smem.k_row, smem.scratch, smem.weights, sg);
             SYNC();
 
             for (uint idx = tid; idx < BT * BT; idx += NTH) {{
                 uint r = idx / BT, c = idx - r * BT;
                 bool valid = (row_start + (int)r < chunk_end) && (col_start + (int)c < chunk_end)
                     && (!HAS_KEY_MASK || (smem.mask_i[r] != 0 && smem.mask_j[c] != 0));
-                smem.weights[idx] = valid ? (-smem.beta[UPPER ? c : r] * fast::exp2(fma(smem.weights[idx], scale_log2, -inv_scale_log2))) : 0.0f;
+                smem.weights[idx] = valid ? (-smem.beta[UPPER ? c : r] * fast::exp2(fma(smem.weights[idx], scale_log2, -diag_shift_log2))) : 0.0f;
             }}
 
-            load_f32_tile<BT, NTH, false>(out_head, mask_ptr, smem.scratch, col_start, chunk_end, (int)D, tid);
+            load_f32_tile<BT, NTH, false, DV_PAD, DV_STRIDE>(out_head, mask_ptr, smem.scratch, col_start, chunk_end, (int)D_V, tid);
             SYNC();
-            mma_f32_nn_acc<BT>(smem.weights, smem.scratch, rhs_acc, sg);
+            mma_f32_nn_acc<BT, DV_BLK, DV_STRIDE>(smem.weights, smem.scratch, rhs_acc, sg);
             SYNC();
         }}
 
-        store_sg_f32(rhs_acc, smem.rhs, sg);
+        store_sg_f32<DV_BLK, DV_STRIDE>(rhs_acc, smem.rhs, sg);
         if (UPPER) load_beta_and_mask<BT>(beta_head, mask_ptr, smem.beta, smem.mask_i, row_start, chunk_end, tid, true);
-        mma_f32_nt<BT>(smem.k_row, smem.k_row, smem.weights, sg);
+        mma_f32_nt<BT, DK_BLK, DK_STRIDE>(smem.k_row, smem.k_row, smem.weights, sg);
         SYNC();
 
         for (uint idx = tid; idx < BT * BT; idx += NTH) {{
             uint r = idx / BT, c = idx - r * BT;
             bool valid = (UPPER ? (c > r) : (r > c)) && (row_start + (int)r < chunk_end) && (row_start + (int)c < chunk_end)
                 && (!HAS_KEY_MASK || (smem.mask_i[r] != 0 && smem.mask_i[c] != 0));
-            smem.weights[idx] = valid ? (smem.beta[UPPER ? c : r] * fast::exp2(fma(smem.weights[idx], scale_log2, -inv_scale_log2))) : 0.0f;
+            smem.weights[idx] = valid ? (smem.beta[UPPER ? c : r] * fast::exp2(fma(smem.weights[idx], scale_log2, -diag_shift_log2))) : 0.0f;
         }}
         SYNC();
 
@@ -2442,18 +2493,18 @@ inline void lucid_tril_solve_impl(
             int c_lo = UPPER ? (r + 1) : 0;
             int c_hi = UPPER ? valid_rows : r;
 
-            for (uint d = tid; d < D; d += NTH) {{
-                float acc = smem.rhs[r * D_STRIDE + d];
-                for (int c = c_lo; c < c_hi; ++c) acc -= smem.weights[r * BT + c] * smem.rhs[c * D_STRIDE + d];
-                smem.rhs[r * D_STRIDE + d] = acc;
+            for (uint d = tid; d < D_V; d += NTH) {{
+                float acc = smem.rhs[r * DV_STRIDE + d];
+                for (int c = c_lo; c < c_hi; ++c) acc -= smem.weights[r * BT + c] * smem.rhs[c * DV_STRIDE + d];
+                smem.rhs[r * DV_STRIDE + d] = acc;
             }}
             SYNC();
         }}
 
-        for (uint idx = tid; idx < BT * D_PAD; idx += NTH) {{
-            uint r = idx / D_PAD, d = idx - r * D_PAD;
+        for (uint idx = tid; idx < BT * DV_PAD; idx += NTH) {{
+            uint r = idx / DV_PAD, d = idx - r * DV_PAD;
             int gr = row_start + (int)r;
-            if (gr < chunk_end && d < D) out_head[long(gr) * D + d] = T(smem.rhs[r * D_STRIDE + d]);
+            if (gr < chunk_end && d < D_V) out_head[long(gr) * D_V + d] = smem.rhs[r * DV_STRIDE + d];
         }}
         SYNC();
     }}
@@ -2461,35 +2512,35 @@ inline void lucid_tril_solve_impl(
 
 kernel void lucid_tril_solve_fwd(
     device const float* K_rn [[buffer(0)]], device const T* RHS [[buffer(1)]], device const T* Beta [[buffer(2)]],
-    device const uchar* key_mask [[buffer(3)]], device T* Out [[buffer(4)]],
-    constant uint& N [[buffer(5)]], constant uint& D [[buffer(6)]], constant uint& H_kv [[buffer(7)]],
-    constant uint& chunk_len [[buffer(8)]], constant float& scale_log2 [[buffer(9)]], constant float& inv_scale_log2 [[buffer(10)]],
+    device const uchar* key_mask [[buffer(3)]], device float* Out_f32 [[buffer(4)]],
+    constant uint& N [[buffer(5)]], constant uint& D_K [[buffer(6)]], constant uint& D_V [[buffer(7)]], constant uint& H_kv [[buffer(8)]],
+    constant uint& chunk_len [[buffer(9)]], constant float& scale_log2 [[buffer(10)]], constant float& diag_shift_log2 [[buffer(11)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]
 ) {{
     threadgroup LucidSolveSmem smem;
-    lucid_tril_solve_impl<false>(K_rn, RHS, Beta, key_mask, Out, N, D, H_kv, chunk_len, scale_log2, inv_scale_log2, tg, tid, sg, smem);
+    lucid_tril_solve_impl<false>(K_rn, RHS, Beta, key_mask, Out_f32, N, D_K, D_V, H_kv, chunk_len, scale_log2, diag_shift_log2, tg, tid, sg, smem);
 }}
 
 kernel void lucid_tril_solve_bwd_dv(
     device const float* K_rn [[buffer(0)]], device const T* RHS [[buffer(1)]], device const T* Beta [[buffer(2)]],
-    device const uchar* key_mask [[buffer(3)]], device T* Out [[buffer(4)]],
-    constant uint& N [[buffer(5)]], constant uint& D [[buffer(6)]], constant uint& H_kv [[buffer(7)]],
-    constant uint& chunk_len [[buffer(8)]], constant float& scale_log2 [[buffer(9)]], constant float& inv_scale_log2 [[buffer(10)]],
+    device const uchar* key_mask [[buffer(3)]], device float* Out_f32 [[buffer(4)]],
+    constant uint& N [[buffer(5)]], constant uint& D_K [[buffer(6)]], constant uint& D_V [[buffer(7)]], constant uint& H_kv [[buffer(8)]],
+    constant uint& chunk_len [[buffer(9)]], constant float& scale_log2 [[buffer(10)]], constant float& diag_shift_log2 [[buffer(11)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]
 ) {{
     threadgroup LucidSolveSmem smem;
-    lucid_tril_solve_impl<true>(K_rn, RHS, Beta, key_mask, Out, N, D, H_kv, chunk_len, scale_log2, inv_scale_log2, tg, tid, sg, smem);
+    lucid_tril_solve_impl<true>(K_rn, RHS, Beta, key_mask, Out_f32, N, D_K, D_V, H_kv, chunk_len, scale_log2, diag_shift_log2, tg, tid, sg, smem);
 }}
 
-// backward dK + dBeta with fused rmsnorm vjp (parallel across every row block)
+// backward dK + dBeta_offdiag with fused rmsnorm vjp (parallel across every row block)
 
 kernel void lucid_tril_solve_bwd_dk(
     device const float* K_rn [[buffer(0)]], device const float* inv_rms [[buffer(1)]],
-    device const T* Y [[buffer(2)]], device const T* dV [[buffer(3)]], device const T* Beta [[buffer(4)]],
-    device const uchar* key_mask [[buffer(5)]], device T* dK_out [[buffer(6)]], device T* dBeta_out [[buffer(7)]],
-    constant uint& N [[buffer(8)]], constant uint& D [[buffer(9)]], constant uint& H_kv [[buffer(10)]],
-    constant uint& chunk_len [[buffer(11)]], constant float& scale [[buffer(12)]],
-    constant float& scale_log2 [[buffer(13)]], constant float& inv_scale_log2 [[buffer(14)]],
+    device const float* Y_f32 [[buffer(2)]], device const float* dV_tilde_f32 [[buffer(3)]], device const T* Beta [[buffer(4)]],
+    device const uchar* key_mask [[buffer(5)]], device T* dK_out [[buffer(6)]], device float* dBeta_out [[buffer(7)]],
+    constant uint& N [[buffer(8)]], constant uint& D_K [[buffer(9)]], constant uint& D_V [[buffer(10)]], constant uint& H_kv [[buffer(11)]],
+    constant uint& chunk_len [[buffer(12)]], constant float& scale [[buffer(13)]],
+    constant float& scale_log2 [[buffer(14)]], constant float& diag_shift_log2 [[buffer(15)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
@@ -2501,48 +2552,48 @@ kernel void lucid_tril_solve_bwd_dk(
     if (row_start >= chunk_end) return;
 
     const ulong head_off = (ulong)(tg.z * H_kv + tg.y) * N;
-    device const float* k_head = K_rn + head_off * D;
+    device const float* k_head = K_rn + head_off * D_K;
     device const float* inv_rms_head = inv_rms + head_off;
-    device const T* y_head = Y + head_off * D;
-    device const T* dv_head = dV + head_off * D;
+    device const float* y_head = Y_f32 + head_off * D_V;
+    device const float* dv_head = dV_tilde_f32 + head_off * D_V;
     device const T* beta_head = Beta + head_off;
     device const uchar* mask_ptr = key_mask + (HAS_KEY_MASK ? (ulong)tg.z * N : 0);
-    device T* dk_head = dK_out + head_off * D;
-    device T* dbeta_head = dBeta_out + head_off;
+    device T* dk_head = dK_out + head_off * D_K;
+    device float* dbeta_head = dBeta_out + head_off;
 
-    threadgroup float smem_k[BT_DK * D_STRIDE], smem_row[BT_DK * D_STRIDE], smem_col[BT_DK * D_STRIDE];
+    threadgroup float smem_k[BT_DK * DK_STRIDE], smem_row[BT_DK * D_MAX_STRIDE], smem_col[BT_DK * D_MAX_STRIDE];
     threadgroup float smem_exp[BT_DK * BT_DK], smem_w[BT_DK * BT_DK], beta_i[BT_DK], beta_j[BT_DK], smem_dbeta[BT_DK];
     threadgroup uchar mask_i[HAS_KEY_MASK ? BT_DK : 1], mask_j[HAS_KEY_MASK ? BT_DK : 1];
 
-    load_f32_tile<BT_DK, NTH_DK, false>(k_head, mask_ptr, smem_k, row_start, chunk_end, (int)D, tid);
+    load_f32_tile<BT_DK, NTH_DK, false, DK_PAD, DK_STRIDE>(k_head, mask_ptr, smem_k, row_start, chunk_end, (int)D_K, tid);
     load_beta_and_mask<BT_DK>(beta_head, mask_ptr, beta_i, mask_i, row_start, chunk_end, tid, true);
     if (tid < BT_DK) smem_dbeta[tid] = 0.0f;
     SYNC();
 
-    simdgroup_float8x8 dk_acc[D_BLK];
+    simdgroup_float8x8 dk_acc[DK_BLK];
     #pragma unroll
-    for (uint db = 0; db < D_BLK; ++db) dk_acc[db] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint db = 0; db < DK_BLK; ++db) dk_acc[db] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     // phase 0: lower triangle rows (gi > gj); phase 1: upper transpose columns (gj > gi)
 
     for (int phase = 0; phase < 2; ++phase) {{
         const bool upper = (phase == 1);
-        load_f32_tile<BT_DK, NTH_DK, false>(upper ? y_head : dv_head, mask_ptr, smem_row, row_start, chunk_end, (int)D, tid);
+        load_f32_tile<BT_DK, NTH_DK, false, DV_PAD, DV_STRIDE>(upper ? y_head : dv_head, mask_ptr, smem_row, row_start, chunk_end, (int)D_V, tid);
         SYNC();
 
         const int j_lo = upper ? row_start : chunk_start;
         const int j_hi = upper ? chunk_end : (row_start + 1);
 
         for (int col_start = j_lo; col_start < j_hi; col_start += BT_DK) {{
-            load_f32_tile<BT_DK, NTH_DK, false>(upper ? dv_head : y_head, mask_ptr, smem_col, col_start, chunk_end, (int)D, tid);
+            load_f32_tile<BT_DK, NTH_DK, false, DV_PAD, DV_STRIDE>(upper ? dv_head : y_head, mask_ptr, smem_col, col_start, chunk_end, (int)D_V, tid);
             load_beta_and_mask<BT_DK>(beta_head, mask_ptr, beta_j, mask_j, col_start, chunk_end, tid, upper);
             SYNC();
-            mma_f32_nt<BT_DK>(smem_row, smem_col, smem_w, sg);
+            mma_f32_nt<BT_DK, DV_BLK, DV_STRIDE>(smem_row, smem_col, smem_w, sg);
             SYNC();
 
-            load_f32_tile<BT_DK, NTH_DK, false>(k_head, mask_ptr, smem_col, col_start, chunk_end, (int)D, tid);
+            load_f32_tile<BT_DK, NTH_DK, false, DK_PAD, DK_STRIDE>(k_head, mask_ptr, smem_col, col_start, chunk_end, (int)D_K, tid);
             SYNC();
-            mma_f32_nt<BT_DK>(smem_k, smem_col, smem_exp, sg);
+            mma_f32_nt<BT_DK, DK_BLK, DK_STRIDE>(smem_k, smem_col, smem_exp, sg);
             SYNC();
 
             for (uint idx = tid; idx < BT_DK * BT_DK; idx += NTH_DK) {{
@@ -2550,7 +2601,7 @@ kernel void lucid_tril_solve_bwd_dk(
                 int gi = row_start + (int)r, gj = col_start + (int)c;
                 bool valid = (gi < chunk_end && gj < chunk_end && (upper ? (gj > gi) : (gi > gj)))
                     && (!HAS_KEY_MASK || (mask_i[r] != 0 && mask_j[c] != 0));
-                float dp_exp = valid ? (-smem_w[idx] * fast::exp2(fma(smem_exp[idx], scale_log2, -inv_scale_log2))) : 0.0f;
+                float dp_exp = valid ? (-smem_w[idx] * fast::exp2(fma(smem_exp[idx], scale_log2, -diag_shift_log2))) : 0.0f;
                 smem_exp[idx] = dp_exp;
                 smem_w[idx] = dp_exp * (upper ? beta_j[c] : beta_i[r]);
             }}
@@ -2561,12 +2612,12 @@ kernel void lucid_tril_solve_bwd_dk(
                 for (uint c = 0; c < BT_DK; ++c) row_sum += smem_exp[tid * BT_DK + c];
                 smem_dbeta[tid] += row_sum;
             }}
-            mma_f32_nn_acc<BT_DK>(smem_w, smem_col, dk_acc, sg);
+            mma_f32_nn_acc<BT_DK, DK_BLK, DK_STRIDE>(smem_w, smem_col, dk_acc, sg);
             SYNC();
         }}
     }}
 
-    store_sg_f32(dk_acc, smem_row, sg);
+    store_sg_f32<DK_BLK, DK_STRIDE>(dk_acc, smem_row, sg);
     SYNC();
 
     const int valid_rows = min((int)BT_DK, chunk_end - row_start);
@@ -2576,24 +2627,25 @@ kernel void lucid_tril_solve_bwd_dk(
         const float inv_rms_val = inv_rms_head[gr];
 
         float dot_uk = 0.0f;
-        for (uint d = lane; d < D; d += 32u)
-            dot_uk += (smem_row[r * D_STRIDE + d] * scale) * smem_k[r * D_STRIDE + d];
-        dot_uk = simd_sum(dot_uk) / float(D);
+        for (uint d = lane; d < D_K; d += 32u)
+            dot_uk += (smem_row[r * DK_STRIDE + d] * scale) * smem_k[r * DK_STRIDE + d];
+        dot_uk = simd_sum(dot_uk) / float(D_K);
 
-        for (uint d = lane; d < D; d += 32u)
-            dk_head[long(gr) * D + d] = T(inv_rms_val * (smem_row[r * D_STRIDE + d] * scale - dot_uk * smem_k[r * D_STRIDE + d]));
+        for (uint d = lane; d < D_K; d += 32u)
+            dk_head[long(gr) * D_K + d] = T(inv_rms_val * (smem_row[r * DK_STRIDE + d] * scale - dot_uk * smem_k[r * DK_STRIDE + d]));
     }}
 
     if (HAS_BETA && (int)tid < valid_rows)
-        dbeta_head[row_start + (int)tid] = T(smem_dbeta[tid]);
+        dbeta_head[row_start + (int)tid] = smem_dbeta[tid];
 }}
 """
 
 @lru_cache(maxsize = 64)
 def compile_lucid_kernels(spec: LucidSpec) -> LucidKernels:
-    assert divisible_by(spec.dim_pad, 8) and 8 <= spec.dim_pad <= 128
+    assert divisible_by(spec.dim_k_pad, 8) and 8 <= spec.dim_k_pad <= 128
+    assert divisible_by(spec.dim_v_pad, 8) and 8 <= spec.dim_v_pad <= 128
 
-    block_t = 32 if spec.dim_pad <= 64 else 16
+    block_t = 32 if max(spec.dim_k_pad, spec.dim_v_pad) <= 64 else 16
     solve_threads = (block_t // 8) * 32
     bwd_dk_block, bwd_dk_threads = 16, 64
 
@@ -2609,7 +2661,8 @@ def launch_lucid_precond_forward(
     scale: float, chunk_size: int | None, eps: float
 ):
     k, v = k.contiguous(), v.contiguous()
-    batch, kv_heads, seq_len, head_dim = shape(k, 'b hkv n d')
+    batch, kv_heads, seq_len, dim_k = shape(k, 'b hkv n d')
+    dim_v = size(v, 'b hkv n [dv]', b = batch, hkv = kv_heads, n = seq_len)
     has_beta = exists(beta)
 
     if has_beta:
@@ -2620,61 +2673,73 @@ def launch_lucid_precond_forward(
     key_mask_u8 = normalize_flash_mask(key_mask, None, batch, 1, 1, seq_len)[0]
     dummy_u8 = dummy_buffers(k.device.index or 0)[0]
 
-    spec = LucidSpec(dtype = k.dtype, dim_pad = round_up_multiple(head_dim, 8), has_beta = has_beta, has_key_mask = exists(key_mask_u8))
+    spec = LucidSpec(
+        dtype = k.dtype,
+        dim_k_pad = round_up_multiple(dim_k, 8),
+        dim_v_pad = round_up_multiple(dim_v, 8),
+        has_beta = has_beta,
+        has_key_mask = exists(key_mask_u8)
+    )
     kernels = compile_lucid_kernels(spec)
 
     chunk_len = seq_len if (not exists(chunk_size) or chunk_size >= seq_len) else int(chunk_size)
     assert chunk_len > 0
 
-    k_norm = torch.empty((batch, kv_heads, seq_len, head_dim), dtype = torch.float32, device = k.device)
+    k_norm = torch.empty((batch, kv_heads, seq_len, dim_k), dtype = torch.float32, device = k.device)
     inv_rms = torch.empty((batch, kv_heads, seq_len), dtype = torch.float32, device = k.device)
-    precond_values = torch.empty_like(v)
+    precond_f32 = torch.empty((batch, kv_heads, seq_len, dim_v), dtype = torch.float32, device = k.device)
 
     kernels.lib.lucid_rmsnorm_k(
-        k, k_norm, inv_rms, seq_len, head_dim, kv_heads, float(eps),
+        k, k_norm, inv_rms, seq_len, dim_k, kv_heads, float(eps),
         threads = (seq_len * 32, kv_heads, batch), group_size = (32, 1, 1)
     )
     kernels.lib.lucid_tril_solve_fwd(
-        k_norm, v, beta_buf, default(key_mask_u8, dummy_u8), precond_values,
-        seq_len, head_dim, kv_heads, chunk_len, float(scale) * LOG2E, (1. / float(scale)) * LOG2E,
+        k_norm, v, beta_buf, default(key_mask_u8, dummy_u8), precond_f32,
+        seq_len, dim_k, dim_v, kv_heads, chunk_len, float(scale) * LOG2E, (float(dim_k) * float(scale)) * LOG2E,
         threads = (ceil_div(seq_len, chunk_len) * kernels.solve_threads, kv_heads, batch),
         group_size = (kernels.solve_threads, 1, 1)
     )
 
-    return k_norm, inv_rms, precond_values, beta_buf, key_mask_u8, chunk_len, spec
+    return k_norm, inv_rms, precond_f32, v, beta_buf, key_mask_u8, chunk_len, spec
 
 class MPSLucidPrecondition(torch.autograd.Function):
     @staticmethod
     def forward(ctx, k, v, beta, key_mask, scale, chunk_size, eps):
-        k_norm, inv_rms, precond_values, beta_buf, key_mask_u8, chunk_len, spec = launch_lucid_precond_forward(
+        k_norm, inv_rms, precond_f32, v_contig, beta_buf, key_mask_u8, chunk_len, spec = launch_lucid_precond_forward(
             k, v, beta, key_mask, scale, chunk_size, eps
         )
-        ctx.save_for_backward(k_norm, inv_rms, precond_values, beta_buf, key_mask_u8)
+        ctx.save_for_backward(k_norm, inv_rms, precond_f32, v_contig if spec.has_beta else None, beta_buf, key_mask_u8)
         ctx.spec = spec
-        ctx.params = (float(scale), chunk_len, beta.dtype if exists(beta) else k.dtype)
-        return precond_values
+        ctx.params = (float(scale), chunk_len, v.dtype, beta.dtype if exists(beta) else k.dtype)
+        return cast_dtype(precond_f32, v.dtype)
 
     @staticmethod
     def backward(ctx, grad_precond):
-        k_norm, inv_rms, precond_values, beta_buf, key_mask_u8 = ctx.saved_tensors
+        k_norm, inv_rms, precond_f32, v_saved, beta_buf, key_mask_u8 = ctx.saved_tensors
         spec = ctx.spec
-        scale, chunk_len, beta_dtype = ctx.params
+        scale, chunk_len, v_dtype, beta_dtype = ctx.params
 
-        grad_precond = grad_precond.contiguous().to(precond_values.dtype)
-        batch, kv_heads, seq_len, head_dim = shape(precond_values, 'b hkv n d')
+        grad_precond = grad_precond.contiguous().to(v_dtype)
+        batch, kv_heads, seq_len, dim_k = shape(k_norm, 'b hkv n dk')
+        dim_v = size(precond_f32, 'b hkv n [dv]')
 
         kernels = compile_lucid_kernels(spec)
-        mask_buf = default(key_mask_u8, dummy_buffers(precond_values.device.index or 0)[0])
-        scale_log2, inv_scale_log2 = scale * LOG2E, (1. / scale) * LOG2E
+        mask_buf = default(key_mask_u8, dummy_buffers(precond_f32.device.index or 0)[0])
+        scale_log2, diag_shift_log2 = scale * LOG2E, (float(dim_k) * scale) * LOG2E
 
-        grad_v = torch.empty_like(grad_precond)
+        grad_v_tilde_f32 = torch.empty((batch, kv_heads, seq_len, dim_v), dtype = torch.float32, device = precond_f32.device)
         kernels.lib.lucid_tril_solve_bwd_dv(
-            k_norm, grad_precond, beta_buf, mask_buf, grad_v,
-            seq_len, head_dim, kv_heads, chunk_len, scale_log2, inv_scale_log2,
+            k_norm, grad_precond, beta_buf, mask_buf, grad_v_tilde_f32,
+            seq_len, dim_k, dim_v, kv_heads, chunk_len, scale_log2, diag_shift_log2,
             threads = (ceil_div(seq_len, chunk_len) * kernels.solve_threads, kv_heads, batch),
             group_size = (kernels.solve_threads, 1, 1)
         )
-        grad_v_out = grad_v if ctx.needs_input_grad[1] else None
+
+        if ctx.needs_input_grad[1]:
+            grad_v_f32 = grad_v_tilde_f32 * rearrange(beta_buf.float(), 'b h n -> b h n 1') if spec.has_beta else grad_v_tilde_f32
+            grad_v_out = cast_dtype(grad_v_f32, v_dtype)
+        else:
+            grad_v_out = None
 
         need_k = ctx.needs_input_grad[0]
         need_beta = spec.has_beta and ctx.needs_input_grad[2]
@@ -2682,24 +2747,29 @@ class MPSLucidPrecondition(torch.autograd.Function):
         if not (need_k or need_beta):
             return None, grad_v_out, None, None, None, None, None
 
-        grad_k_buf = torch.empty_like(grad_precond)
+        grad_k_buf = torch.empty((batch, kv_heads, seq_len, dim_k), dtype = v_dtype, device = precond_f32.device)
         grad_beta_buf = (
-            torch.empty((batch, kv_heads, seq_len), dtype = precond_values.dtype, device = precond_values.device)
-            if spec.has_beta else precond_values.new_empty(1)
+            torch.empty((batch, kv_heads, seq_len), dtype = torch.float32, device = precond_f32.device)
+            if spec.has_beta else dummy_buffers(precond_f32.device.index or 0)[1]
         )
         num_bwd_blocks = ceil_div(seq_len, chunk_len) * ceil_div(chunk_len, kernels.bwd_dk_block)
 
         kernels.lib.lucid_tril_solve_bwd_dk(
-            k_norm, inv_rms, precond_values, grad_v, beta_buf, mask_buf, grad_k_buf, grad_beta_buf,
-            seq_len, head_dim, kv_heads, chunk_len, scale, scale_log2, inv_scale_log2,
+            k_norm, inv_rms, precond_f32, grad_v_tilde_f32, beta_buf, mask_buf, grad_k_buf, grad_beta_buf,
+            seq_len, dim_k, dim_v, kv_heads, chunk_len, scale, scale_log2, diag_shift_log2,
             threads = (num_bwd_blocks * kernels.bwd_dk_threads, kv_heads, batch),
             group_size = (kernels.bwd_dk_threads, 1, 1)
         )
 
+        grad_beta_out = None
+        if need_beta:
+            grad_beta_f32 = grad_beta_buf + (grad_v_tilde_f32 * v_saved.float()).sum(dim = -1)
+            grad_beta_out = grad_beta_f32.to(beta_dtype)
+
         return (
             grad_k_buf if need_k else None,
             grad_v_out,
-            grad_beta_buf.to(beta_dtype) if need_beta else None,
+            grad_beta_out,
             None, None, None, None
         )
 
@@ -2713,7 +2783,7 @@ def mps_lucid_precondition(
     eps: float = 1e-6
 ) -> Tensor:
     assert_mps_flash_available()
-    assert can_use_mps_lucid(k, v), 'mps_lucid_precondition expects matching 4D MPS tensors with head_dim <= 128'
+    assert can_use_mps_lucid(k, v), 'mps_lucid_precondition expects matching 4D MPS tensors with dim_k, dim_v <= 128'
 
     _, _, seq_len, head_dim = shape(k, 'b h n d')
 
@@ -2723,7 +2793,7 @@ def mps_lucid_precondition(
     scale = float(default(scale, head_dim ** -0.5))
 
     if not needs_autograd(k, v, beta):
-        return launch_lucid_precond_forward(k, v, beta, key_mask, scale, chunk_size, eps)[2]
+        return cast_dtype(launch_lucid_precond_forward(k, v, beta, key_mask, scale, chunk_size, eps)[2], v.dtype)
 
     return MPSLucidPrecondition.apply(k, v, beta, key_mask, scale, chunk_size, float(eps))
 
@@ -2927,7 +2997,7 @@ kernel void lucid_flash_decode_reduce(
             float precond_sum = 0.0f;
             for (uint sp = 0; sp < num_splits; ++sp)
                 precond_sum += precond_partials[(long(kv_head_idx) * num_splits + sp) * D + d];
-            y_new[i] = float(v_new_ptr[d]) - beta_val * precond_sum;
+            y_new[i] = beta_val * (float(v_new_ptr[d]) - precond_sum);
             k_new[i] = float(k_new_ptr[d]);
             y_new_dst[d] = T(y_new[i]);
         }} else {{
@@ -2980,6 +3050,7 @@ def mps_lucid_decode(
     y_past: Tensor,
     beta_new: Tensor | None = None,
     scale: float | None = None,
+    precond_scale: float | None = None,
     chunk_size: int | None = None,
     gqa_mod_layout: bool = False,
     eps: float = 1e-6,
@@ -3001,19 +3072,21 @@ def mps_lucid_decode(
     gqa_ratio = heads // kv_heads
     assert 1 <= head_dim <= 128 and gqa_ratio <= 16
 
-    if past_len == 0:
-        pattern = 'b hkv 1 d -> b (r hkv) 1 d' if gqa_mod_layout else 'b hkv 1 d -> b (hkv r) 1 d'
-        return repeat(v_new, pattern, r = gqa_ratio), v_new.clone()
-
     has_beta = exists(beta_new)
     if has_beta:
         assert beta_new.device.type == 'mps'
         assert is_shape(beta_new, 'b hkv 1', b = batch, hkv = kv_heads) or is_shape(beta_new, 'b hkv', b = batch, hkv = kv_heads)
 
+    if past_len == 0:
+        y0 = (v_new.float() * beta_new.float().reshape(batch, kv_heads, 1, 1)).to(v_new.dtype) if has_beta else v_new.clone()
+        pattern = 'b hkv 1 d -> b (r hkv) 1 d' if gqa_mod_layout else 'b hkv 1 d -> b (hkv r) 1 d'
+        return repeat(y0, pattern, r = gqa_ratio), y0
+
     assert not exists(chunk_size) or chunk_size > 0
     chunk_start = (past_len // chunk_size) * chunk_size if exists(chunk_size) else 0
 
     attn_scale_log2 = float(default(scale, head_dim ** -0.5)) * LOG2E
+    pscale = float(default(precond_scale, head_dim ** -0.5))
     beta_buf = beta_new.to(q_new.dtype).contiguous() if has_beta else q_new.new_empty(1)
     default_splits = max(1, min(ceil_div(past_len, 64), ceil_div(32, max(1, batch * kv_heads)), 32))
     num_splits = default(num_splits, default_splits)
@@ -3036,7 +3109,7 @@ def mps_lucid_decode(
         q_new, k_new, k_past, y_past,
         precond_partials, out_partials, max_partials, sum_partials,
         past_len, chunk_start, head_dim, heads, kv_heads, num_splits,
-        attn_scale_log2, (head_dim ** -0.5) * LOG2E, (head_dim ** 0.5) * LOG2E, float(eps),
+        attn_scale_log2, pscale * LOG2E, (float(head_dim) * pscale) * LOG2E, float(eps),
         threads = (num_splits * 128, kv_heads, batch), group_size = (128, 1, 1)
     )
     lib.lucid_flash_decode_reduce(

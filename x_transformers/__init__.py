@@ -75,4 +75,12 @@ from x_transformers.mps_flash import (
     mps_lucid_attention
 )
 
+from x_transformers.triton_flash import (
+    is_triton_flash_available,
+    triton_flash_attention,
+    triton_lucid_attention,
+    triton_lucid_precondition,
+    triton_lucid_decode
+)
+
 from x_transformers.flung import Flung

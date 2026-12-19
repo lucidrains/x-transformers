@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from functools import partial, lru_cache, wraps
 import inspect
-import os
 from typing import Tuple, Callable
 
 import torch
@@ -24,6 +23,13 @@ from x_transformers.mps_flash import (
     is_mps_flash_available,
     mps_flash_attention,
     mps_lucid_attention
+)
+from x_transformers.triton_flash import (
+    assert_triton_flash_available,
+    can_use_triton_flash,
+    is_triton_flash_available,
+    triton_flash_attention,
+    triton_lucid_attention
 )
 
 # constants
@@ -236,14 +242,17 @@ def assert_flash_fn_available(fn):
         assert_mps_flash_available()
         return
 
+    if fn in (triton_flash_attention, triton_lucid_attention):
+        assert_triton_flash_available()
+        return
+
     module_names = tuple((getattr(obj, '__module__', '') or '') for obj in (fn, type(fn)))
 
     if any(name.startswith(('flash_attn', 'flashinfer', 'sageattention')) for name in module_names):
         assert torch.cuda.is_available(), 'CUDA is required for CUDA flash attention backends'
 
     if any(name.startswith('triton') for name in module_names):
-        has_gpu = torch.cuda.is_available() or (hasattr(torch, 'xpu') and torch.xpu.is_available())
-        assert has_gpu or os.environ.get('TRITON_INTERPRET') == '1', 'CUDA / ROCm / XPU (or TRITON_INTERPRET=1) is required for Triton flash attention'
+        assert_triton_flash_available()
 
 def import_tri_dao_flash_attn():
     for module_name in ('flash_attn.cute', 'flash_attn_interface', 'flash_attn'):
@@ -466,9 +475,11 @@ class Attend(Module):
         # talking heads
 
         auto_mps = not exists(self.flash_fn) and is_mps_flash_available()
+        auto_triton = not exists(self.flash_fn) and is_triton_flash_available()
+        auto_fused_flash = auto_mps or auto_triton
 
         self.has_talking_heads = pre_talking_heads or post_talking_heads or pre_scale_post_talking_heads
-        supports_flash_talking_heads = auto_mps or exists(pick_param(self.flash_fn_params, self.flash_fn_has_var_kw, 'pre_talking_heads'))
+        supports_flash_talking_heads = auto_fused_flash or exists(pick_param(self.flash_fn_params, self.flash_fn_has_var_kw, 'pre_talking_heads'))
         assert not (flash and self.has_talking_heads and not supports_flash_talking_heads), 'talking heads not supported for this flash attention backend'
 
         self.pre_softmax_talking_heads = nn.Conv2d(heads, heads, 1, bias = False) if pre_talking_heads else None
@@ -508,7 +519,7 @@ class Attend(Module):
 
         # learned sink concatted pre-softmax, working solution from gpt-oss
 
-        supports_flash_sink = auto_mps or exists(pick_param(self.flash_fn_params, self.flash_fn_has_var_kw, 'sink_logits'))
+        supports_flash_sink = auto_fused_flash or exists(pick_param(self.flash_fn_params, self.flash_fn_has_var_kw, 'sink_logits'))
         assert not (head_learned_sink and flash and not supports_flash_sink), 'head_learned_sink not supported for this flash attention backend'
 
         self.head_learned_sink = head_learned_sink
@@ -516,7 +527,7 @@ class Attend(Module):
 
         # soft clamp attention logit value
 
-        supports_flash_softclamp = auto_mps or exists(pick_param(self.flash_fn_params, self.flash_fn_has_var_kw, 'softclamp_value', 'softcap'))
+        supports_flash_softclamp = auto_fused_flash or exists(pick_param(self.flash_fn_params, self.flash_fn_has_var_kw, 'softclamp_value', 'softcap'))
         if softclamp_logits:
             assert not (flash and not supports_flash_softclamp), 'logit softclamp not supported for this flash attention backend'
             assert logit_softclamp_value > 0.
@@ -626,33 +637,46 @@ class Attend(Module):
                 pre_scale_post_talking_heads = pre_scale_post_talking_heads
             )
 
-        # native metal flash attention 2/3/4 on apple silicon mps
+        # fused mps / triton flash
 
         needs_grad = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
         resolved_sink = default(sink_logits, self.head_attn_sink)
-        has_mps_only_feature = self.has_talking_heads or self.softclamp_logits or exists(resolved_sink)
+        has_fused_only_feature = self.has_talking_heads or self.softclamp_logits or exists(resolved_sink)
+        can_auto_backend = not exists(self.flash_fn) and not self.flash_pack_seq
+
+        fused_kwargs = dict(
+            causal = causal,
+            scale = self.scale,
+            key_mask = mask,
+            softclamp_value = self.logit_softclamp_value if self.softclamp_logits else None,
+            sink_logits = resolved_sink,
+            gqa_mod_layout = True,
+            pre_talking_heads = pre_talking_heads,
+            post_talking_heads = post_talking_heads,
+            pre_scale_post_talking_heads = pre_scale_post_talking_heads
+        )
 
         if (
-            not exists(self.flash_fn)
-            and not self.flash_pack_seq
+            can_auto_backend
             and can_use_mps_flash(q, k, v, mask = mask, attn_bias = attn_bias, dropout = self.dropout, training = self.training, talking_heads = self.has_talking_heads)
-            and (needs_grad or exists(mask) or q_len > 1 or has_mps_only_feature)
+            and (needs_grad or exists(mask) or q_len > 1 or has_fused_only_feature)
         ):
-            out = mps_flash_attention(
+            return mps_flash_attention(q, k, v, **fused_kwargs), Intermediates()
+
+        if (
+            can_auto_backend
+            and has_fused_only_feature
+            and can_use_triton_flash(q, k, v, mask = mask, attn_bias = attn_bias, dropout = self.dropout, training = self.training, talking_heads = self.has_talking_heads)
+        ):
+            out = triton_flash_attention(
                 q, k, v,
-                causal = causal,
-                scale = self.scale,
-                key_mask = mask,
-                softclamp_value = self.logit_softclamp_value if self.softclamp_logits else None,
-                sink_logits = resolved_sink,
-                gqa_mod_layout = True,
-                pre_talking_heads = pre_talking_heads,
-                post_talking_heads = post_talking_heads,
-                pre_scale_post_talking_heads = pre_scale_post_talking_heads
+                dropout_p = self.dropout if self.training else 0.,
+                attn_bias = attn_bias,
+                **fused_kwargs
             )
             return out, Intermediates()
 
-        assert not has_mps_only_feature, 'talking heads, softclamp, and sink logits with flash = True require MPS flash attention or a compatible flash_fn'
+        assert not has_fused_only_feature, 'talking heads, softclamp, and sink logits with flash = True require MPS/Triton flash attention or a compatible flash_fn'
 
         k, v = expand_kv(k, v, heads)
 
@@ -791,15 +815,26 @@ class Attend(Module):
         if n == 1 and causal:
             causal = False
 
+        resolved_sink = default(sink_logits, self.head_attn_sink)
+        has_fused_only_feature = self.has_talking_heads or self.softclamp_logits or exists(resolved_sink)
+        use_flash = self.flash and not exists(attn_delta) and num_unrotated_kv == 0
+
+        can_auto_backend = not exists(self.flash_fn) and not self.flash_pack_seq
+        backend_check_kwargs = dict(mask = mask, attn_bias = attn_bias, dropout = self.dropout, training = self.training, talking_heads = self.has_talking_heads)
+
+        can_auto_mps = can_auto_backend and can_use_mps_flash(q, k, v, **backend_check_kwargs)
+        can_auto_triton = can_auto_backend and has_fused_only_feature and can_use_triton_flash(q, k, v, **backend_check_kwargs)
+
+        if use_flash and has_fused_only_feature and not exists(self.flash_fn) and not (can_auto_mps or can_auto_triton):
+            use_flash = False
+
         # handle grouped multi-query attention
         # keep kv heads compact when the flash backend supports modulo GQA natively with zero copies
 
         native_gqa = (
-            self.flash
+            use_flash
             and not is_block_mask
-            and not exists(attn_delta)
-            and num_unrotated_kv == 0
-            and ((not exists(self.flash_fn) and device.type == 'mps') or 'gqa_mod_layout' in self.flash_fn_params)
+            and (can_auto_mps or can_auto_triton or 'gqa_mod_layout' in self.flash_fn_params)
         )
 
         if kv_heads == 1:
@@ -834,7 +869,7 @@ class Attend(Module):
             if exists(attn_bias):
                 attn_bias = F.pad(attn_bias, (1, 0), value = 0.)
 
-        if self.flash and not exists(attn_delta) and num_unrotated_kv == 0:
+        if use_flash:
             assert not exists(prev_attn), 'residual attention not compatible with flash attention'
             return self.flash_attn(q, k, v, mask = mask, attn_bias = attn_bias, sink_logits = sink_logits, flash_pack_seq_kwargs = flash_pack_seq_kwargs, causal = causal)
 

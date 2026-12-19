@@ -21,7 +21,16 @@ from torch.nn.attention.flex_attention import BlockMask
 
 from loguru import logger
 
-from x_transformers.attend import Attend, Intermediates, pack_one, unpack_one, log_prob_from_hard_attend, default_device
+from x_transformers.attend import (
+    Attend,
+    Intermediates,
+    pack_one,
+    unpack_one,
+    log_prob_from_hard_attend,
+    default_device,
+    is_mps_flash_available,
+    is_triton_flash_available
+)
 from x_transformers.hyperbolic_attend import HyperbolicAttend
 from x_transformers.lucid_attend import LucidAttend, LucidPreconditioner
 from x_transformers.causal_seq_cond import apply_scale_offset, SeqCondRouter
@@ -2180,7 +2189,8 @@ class Attention(Module):
 
         assert not (head_learned_sink_input_dependent and not head_learned_sink)
         assert not (head_learned_sink_add_gain and not head_learned_sink)
-        assert not (head_learned_sink_input_dependent and flash and not exists(flash_fn))
+        supports_fused_sink = exists(flash_fn) or is_mps_flash_available() or is_triton_flash_available()
+        assert not (head_learned_sink_input_dependent and flash and not supports_fused_sink)
         assert not (head_learned_sink_input_dependent and inverted_attention)
         assert not (head_learned_sink_input_dependent and (sigmoid or hard or exists(sparse_topk) or gumbel_softmax or exists(custom_attn_fn)))
 
@@ -3041,7 +3051,8 @@ class Attention(Module):
 
             attend_kwargs.update(
                 beta = lucid_beta,
-                cached_kv = (lucid_cached_k, lucid_cached_y) if exists(lucid_cached_k) else None
+                cached_kv = (lucid_cached_k, lucid_cached_y) if exists(lucid_cached_k) else None,
+                key_mask = rearrange(input_mask, 'b 1 1 j -> b j') if exists(input_mask) else None
             )
 
         out = self.attend(

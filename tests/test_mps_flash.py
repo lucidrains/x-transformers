@@ -617,3 +617,83 @@ def test_mps_flash_e2e_transformer(lucid, polar_pos_emb):
         step_logits, _ = model(tokens[:, :17], cache = cache, return_intermediates = True)
         torch.mps.synchronize()
         assert torch.isfinite(step_logits).all()
+
+# regressions
+
+def test_mps_flash_unaligned_fp16_slice():
+    torch.manual_seed(20)
+    buf = torch.randn(2 * 4 * 32 * 64 + 1, device = 'mps', dtype = torch.float16)
+    q = buf[1:].view(2, 4, 32, 64)
+    k = torch.randn(2, 4, 32, 64, device = 'mps', dtype = torch.float16)
+    v = torch.randn(2, 4, 32, 64, device = 'mps', dtype = torch.float16)
+
+    out = mps_flash_attention(q, k, v, causal = True)
+    ref, _ = Attend(causal = True, flash = False)(q, k, v)
+    torch.mps.synchronize()
+    assert torch.allclose(out.float(), ref.float(), atol = 5e-3)
+
+def test_mps_flash_ambiguous_3d_mask_and_causal_dead_row():
+    torch.manual_seed(21)
+    q = torch.randn(4, 4, 16, 32, device = 'mps')
+    with pytest.raises(AssertionError):
+        mps_flash_attention(q, q, q, attn_mask = torch.ones(4, 16, 16, device = 'mps', dtype = torch.bool))
+
+    q2 = torch.randn(1, 2, 16, 32, device = 'mps')
+    mask = torch.ones(1, 2, 16, 16, device = 'mps', dtype = torch.bool)
+    mask[0, 0, 5, :6] = False
+    fa = Attend(heads = 2, causal = True, flash = True, post_talking_heads = True).to('mps')
+    with torch.no_grad():
+        fa.post_softmax_talking_heads.weight.fill_(0.5)
+        out, _ = fa(q2, q2, q2, mask = mask)
+        torch.mps.synchronize()
+        assert out[0, 0, 5].abs().max().item() == 0.
+
+def test_mps_lucid_pope_dim_mismatch_and_deltanet_beta():
+    from x_transformers.lucid_attend import LucidAttend, LucidPreconditioner
+
+    torch.manual_seed(22)
+    # deltanet beta self-regulation
+    k_same = torch.randn(1, 1, 1, 64, device = 'mps').expand(1, 1, 4, 64).clone()
+    v_same = torch.randn(1, 1, 1, 64, device = 'mps').expand(1, 1, 4, 64).clone()
+    beta_same = torch.tensor([[[1.0, 0.5, 1.5, 0.0]]], device = 'mps')
+    y_same = mps_lucid_precondition(k_same, v_same, beta = beta_same)
+    torch.mps.synchronize()
+    assert (y_same.cumsum(dim = -2) - v_same).abs().max().item() < 1e-4
+
+    # dim_k != dim_v lucid fwd/bwd
+    k = torch.randn(2, 2, 65, 128, device = 'mps', requires_grad = True)
+    v = torch.randn(2, 2, 65, 64, device = 'mps', requires_grad = True)
+    beta = (2. * torch.randn(2, 2, 65, device = 'mps').sigmoid()).detach().requires_grad_(True)
+    kr, vr, br = clone_for_grad(k, v, beta)
+    go = torch.randn_like(v)
+
+    ym = mps_lucid_precondition(k, v, beta = beta, chunk_size = 24)
+    ym.backward(go)
+    yr = lucid_precondition_torch(kr, vr, beta = br, scale = 128 ** -0.5, chunk_size = 24)
+    yr.backward(go)
+    torch.mps.synchronize()
+    assert_grads_close((ym, k.grad, v.grad, beta.grad), (yr, kr.grad, vr.grad, br.grad), 5e-4)
+
+    # custom preconditioner scale decode
+    prec = LucidPreconditioner(scale = 0.25)
+    att = LucidAttend(causal = True, preconditioner = prec, flash = True).to('mps')
+    qd = torch.randn(1, 4, 20, 64, device = 'mps')
+    kd = torch.randn(1, 2, 20, 64, device = 'mps')
+    vd = torch.randn(1, 2, 20, 64, device = 'mps')
+    bd = 2. * torch.randn(1, 2, 20, device = 'mps').sigmoid()
+    with torch.no_grad():
+        full_o, _ = att(qd, kd, vd, beta = bd)
+        _, inter = att(qd[:, :, :19], kd[:, :, :19], vd[:, :, :19], beta = bd[:, :, :19])
+        step_o, _ = att(qd[:, :, 19:20], kd[:, :, 19:20], vd[:, :, 19:20], beta = bd[:, :, 19:20], cached_kv = (kd[:, :, :19], inter.values))
+        torch.mps.synchronize()
+        assert (full_o[:, :, 19:20] - step_o).abs().max().item() < 1e-4
+
+    # 4d mask lucid prefix isolation
+    dec = Decoder(dim = 64, depth = 1, heads = 4, attn_kv_heads = 2, attn_lucid = True, attn_lucid_beta = True, attn_max_attend_past = 8).to('mps')
+    x1 = torch.randn(2, 20, 64, device = 'mps')
+    x2 = x1.clone()
+    x2[:, :5] = torch.randn(2, 5, 64, device = 'mps')
+    mask = torch.ones(2, 20, device = 'mps', dtype = torch.bool)
+    mask[:, :5] = False
+    with torch.no_grad():
+        assert (dec(x1, mask = mask)[:, 15:] - dec(x2, mask = mask)[:, 15:]).abs().max().item() < 1e-6
