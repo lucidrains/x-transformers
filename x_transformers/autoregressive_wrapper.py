@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import partial
 import math
 from math import ceil
 from typing import Tuple, Callable
@@ -53,10 +54,10 @@ def gumbel_sample(logits, temperature = 1., eps = 1e-6):
 # function for modifying all the cached key / values
 
 def modify_cached_kv(cache, fn, modify_seq_cond = False, modify_cross_attn = False):
+    layer_types = ('a', 'c') if modify_cross_attn else ('a',)
+
     for inter in cache.attn_intermediates:
-        if inter.layer_type == 'a':
-            inter.cached_kv = [fn(t) for t in inter.cached_kv]
-        elif modify_cross_attn and inter.layer_type == 'c':
+        if inter.layer_type in layer_types:
             inter.cached_kv = tree_map_tensor(fn, inter.cached_kv)
 
     if modify_seq_cond and exists(cache.seq_cond_caches):
@@ -316,10 +317,10 @@ class AutoregressiveWrapper(Module):
             samples = rearrange(samples, 'b beams -> (b beams) 1')
 
             if is_first:
-                def expand_beams(tensor):
-                    if tensor.ndim == 0 or tensor.shape[0] != batch:
-                        return tensor
-                    return repeat(tensor, 'b ... -> (b beams) ...', beams = beams)
+                def expand_beams(t, min_ndim = 1):
+                    if t.ndim < min_ndim or t.shape[0] != batch:
+                        return t
+                    return repeat(t, 'b ... -> (b beams) ...', beams = beams)
 
                 if should_cache:
                     modify_cached_kv(cache, expand_beams, modify_seq_cond = True, modify_cross_attn = True)
@@ -329,7 +330,7 @@ class AutoregressiveWrapper(Module):
 
                 for key in ('context', 'context_mask', 'context_pos'):
                     if key in kwargs:
-                        kwargs[key] = tree_map_tensor(lambda value: expand_beams(value) if value.ndim > 1 else value, kwargs[key])
+                        kwargs[key] = tree_map_tensor(partial(expand_beams, min_ndim = 2), kwargs[key])
 
             # concat sample
 
