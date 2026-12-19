@@ -1611,6 +1611,39 @@ def test_beam_search_kv_cache_parity():
     assert torch.allclose(unrestricted_scores, uncached_scores, atol = 1e-5)
 
 @param('cache_kv', (False, True))
+@param('per_layer', (False, True))
+def test_beam_search_batched_cross_attention(cache_kv, per_layer):
+    from x_transformers import AutoregressiveWrapper
+
+    torch.manual_seed(0)
+
+    model = TransformerWrapper(
+        num_tokens = 11,
+        max_seq_len = 32,
+        attn_layers = Decoder(dim = 16, depth = 2, heads = 2, cross_attend = True)
+    )
+
+    wrapper = AutoregressiveWrapper(model)
+    prompts = torch.tensor([[1, 2], [3, 4]])
+    context = torch.randn(2, 5, 16)
+    mask = torch.arange(5) < torch.tensor([[2], [4]])
+
+    def search(rows, use_cache):
+        return wrapper.beam_search(
+            prompts[rows], seq_len = 4, beams = 3,
+            context = (context[rows], context[rows, :3]) if per_layer else context[rows],
+            context_mask = (mask[rows], None) if per_layer else mask[rows],
+            cache_kv = use_cache, return_beams_and_scores = True
+        )
+
+    beams, scores = search(slice(None), cache_kv)
+
+    for index in range(len(prompts)):
+        expected_beams, expected_scores = search(slice(index, index + 1), False)
+        assert torch.equal(beams[:, index], expected_beams[:, 0])
+        torch.testing.assert_close(scores[:, index], expected_scores[:, 0])
+
+@param('cache_kv', (False, True))
 def test_beam_search_variable_prompt_lens(cache_kv):
     from x_transformers import TransformerWrapper, Decoder, AutoregressiveWrapper
 
