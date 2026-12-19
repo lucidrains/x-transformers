@@ -177,47 +177,22 @@ def test_mps_flash_full_attn_mask(mask_kind, causal, dim_head):
     q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
     grad_out = torch.randn_like(q)
 
-    # prefix-LM / block-diagonal + random masks with an entirely masked row
-    if mask_kind == '2d':
-        attn_mask = torch.rand(seq_len, seq_len, device = 'mps') > 0.35
-        attn_mask[17, :] = False
-        ref_mask = rearrange(attn_mask, 'i j -> 1 1 i j')
-    elif mask_kind == '3d_batch':
-        attn_mask = torch.rand(batch, seq_len, seq_len, device = 'mps') > 0.35
-        attn_mask[0, 11, :] = False
-        ref_mask = rearrange(attn_mask, 'b i j -> b 1 i j')
-    elif mask_kind == '3d_heads':
-        attn_mask = torch.rand(heads, seq_len, seq_len, device = 'mps') > 0.35
-        attn_mask[2, 19, :] = False
-        ref_mask = rearrange(attn_mask, 'h i j -> 1 h i j')
-    elif mask_kind == '4d_shared':
-        attn_mask = torch.rand(batch, 1, seq_len, seq_len, device = 'mps') > 0.35
-        attn_mask[1, 0, 23, :] = False
-        ref_mask = attn_mask
-    else:
-        attn_mask = torch.rand(batch, heads, seq_len, seq_len, device = 'mps') > 0.35
-        attn_mask[0, 1, 29, :] = False
-        ref_mask = attn_mask
+    specs = {
+        '2d':        ((seq_len, seq_len),               (17, slice(None)),       'i j -> 1 1 i j'),
+        '3d_batch':  ((batch, seq_len, seq_len),        (0, 11, slice(None)),    'b i j -> b 1 i j'),
+        '3d_heads':  ((heads, seq_len, seq_len),        (2, 19, slice(None)),    'h i j -> 1 h i j'),
+        '4d_shared': ((batch, 1, seq_len, seq_len),     (1, 0, 23, slice(None)), None),
+        '4d_full':   ((batch, heads, seq_len, seq_len), (0, 1, 29, slice(None)), None),
+    }
+    mask_shape, dead_idx, ref_pat = specs[mask_kind]
+    attn_mask = torch.rand(*mask_shape, device = 'mps') > 0.35
+    attn_mask[dead_idx] = False
 
     if causal:
-        # ensure non-empty rows have at least one causal key so eager softmax is finite
-        eye = torch.eye(seq_len, device = 'mps', dtype = torch.bool)
-        if mask_kind == '2d':
-            alive = attn_mask.any(dim = -1, keepdim = True)
-            attn_mask = attn_mask | (eye & alive)
-            ref_mask = rearrange(attn_mask, 'i j -> 1 1 i j')
-        elif mask_kind == '3d_batch':
-            alive = attn_mask.any(dim = -1, keepdim = True)
-            attn_mask = attn_mask | (eye[None] & alive)
-            ref_mask = rearrange(attn_mask, 'b i j -> b 1 i j')
-        elif mask_kind == '3d_heads':
-            alive = attn_mask.any(dim = -1, keepdim = True)
-            attn_mask = attn_mask | (eye[None] & alive)
-            ref_mask = rearrange(attn_mask, 'h i j -> 1 h i j')
-        else:
-            alive = attn_mask.any(dim = -1, keepdim = True)
-            attn_mask = attn_mask | (eye[None, None] & alive)
-            ref_mask = attn_mask
+        eye = torch.eye(seq_len, device = 'mps', dtype = torch.bool).view(*((1,) * (attn_mask.ndim - 2)), seq_len, seq_len)
+        attn_mask = attn_mask | (eye & attn_mask.any(dim = -1, keepdim = True))
+
+    ref_mask = rearrange(attn_mask, ref_pat) if exists(ref_pat) else attn_mask
 
     out = mps_flash_attention(q, k, v, causal = causal, attn_mask = attn_mask, gqa_mod_layout = True)
     out.backward(grad_out)
@@ -697,3 +672,351 @@ def test_mps_lucid_pope_dim_mismatch_and_deltanet_beta():
     mask[:, :5] = False
     with torch.no_grad():
         assert (dec(x1, mask = mask)[:, 15:] - dec(x2, mask = mask)[:, 15:]).abs().max().item() < 1e-6
+
+# fused positional embeddings (rotary, pope, inkling rel-proj)
+
+@param('dtype', (torch.float32, torch.float16, torch.bfloat16))
+@param('rot_dim', (32, 64))
+@param('use_xpos', (False, True))
+@param('prefix_kv', (0, 4))
+def test_mps_flash_fused_rotary(dtype, rot_dim, use_xpos, prefix_kv):
+    from x_transformers.x_transformers import RotaryEmbedding, apply_rotary_to_qk
+
+    torch.manual_seed(23)
+    seq_len, dim_head = 101, 64
+
+    q = torch.randn(2, 4, seq_len, dim_head, device = 'mps', dtype = dtype, requires_grad = True)
+    k = torch.randn(2, 2, seq_len + prefix_kv, dim_head, device = 'mps', dtype = dtype, requires_grad = True)
+    v = torch.randn(2, 2, seq_len + prefix_kv, 48, device = 'mps', dtype = dtype, requires_grad = True)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    go = torch.randn(2, 4, seq_len, 48, device = 'mps', dtype = dtype)
+
+    rope = RotaryEmbedding(rot_dim, use_xpos = use_xpos).to('mps')
+    rotary_emb = rope(torch.arange(seq_len, device = 'mps'))
+
+    out = mps_flash_attention(
+        q, k, v,
+        causal = True,
+        gqa_mod_layout = True,
+        rotary_pos_emb = rotary_emb,
+        pos_emb_prefix_kv = prefix_kv
+    )
+    out.backward(go)
+
+    qr_rot, kr_rot = apply_rotary_to_qk(q_ref, k_ref, rotary_emb, prefix_kv = prefix_kv)
+    ref, _ = Attend(causal = True, flash = False, scale = dim_head ** -0.5)(qr_rot, kr_rot, v_ref)
+    ref.backward(go)
+    torch.mps.synchronize()
+
+    assert_grads_close(
+        (out, q.grad, k.grad, v.grad),
+        (ref, q_ref.grad, k_ref.grad, v_ref.grad),
+        DTYPE_TOLS[dtype] * 1.5
+    )
+
+@param('dtype', (torch.float32, torch.float16, torch.bfloat16))
+@param('dim_head', (37, 64, 128))
+@param('use_bias', (False, True))
+@param('prefix_kv', (0, 3))
+def test_mps_flash_fused_pope(dtype, dim_head, use_bias, prefix_kv):
+    from x_transformers.x_transformers import PolarEmbedding, apply_polar_to_qk
+
+    torch.manual_seed(24)
+    seq_len = 85
+
+    q = torch.randn(2, 4, seq_len, dim_head, device = 'mps', dtype = dtype, requires_grad = True)
+    k = torch.randn(2, 2, seq_len + prefix_kv, dim_head, device = 'mps', dtype = dtype, requires_grad = True)
+    v = torch.randn(2, 2, seq_len + prefix_kv, 48, device = 'mps', dtype = dtype, requires_grad = True)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    go = torch.randn(2, 4, seq_len, 48, device = 'mps', dtype = dtype)
+
+    pope_mod = PolarEmbedding(dim_head, heads = 4, bias_uniform_init = True).to('mps')
+    freqs, bias_param = pope_mod(torch.arange(seq_len, device = 'mps'))
+    bias = bias_param.detach().clone().requires_grad_(True) if use_bias else None
+    bias_ref = bias.detach().clone().requires_grad_(True) if use_bias else None
+
+    out = mps_flash_attention(
+        q, k, v,
+        causal = True,
+        softclamp_value = 25.,
+        gqa_mod_layout = True,
+        polar_pos_emb = (freqs, bias),
+        pos_emb_prefix_kv = prefix_kv
+    )
+    out.backward(go)
+
+    qr_pope, kr_pope = apply_polar_to_qk(q_ref, k_ref, (freqs, bias_ref), prefix_kv = prefix_kv)
+    ref, _ = Attend(causal = True, flash = False, scale = dim_head ** -0.5, softclamp_logits = True, logit_softclamp_value = 25.)(qr_pope, kr_pope, v_ref)
+    ref.backward(go)
+    torch.mps.synchronize()
+
+    tol = DTYPE_TOLS[dtype] * 2.0
+    rtol = 5e-2 if dtype != torch.float32 else 1e-4
+    assert_grads_close((out, q.grad, k.grad, v.grad), (ref, q_ref.grad, k_ref.grad, v_ref.grad), tol, rtol = rtol)
+    if use_bias:
+        assert_grads_close((bias.grad,), (bias_ref.grad,), tol * 4., rtol = rtol)
+
+@param('dtype', (torch.float32, torch.float16, torch.bfloat16))
+@param('prefix_kv', (0, 4))
+@param('with_pope', (False, True))
+def test_mps_flash_fused_rel_proj_inkling(dtype, prefix_kv, with_pope):
+    from x_transformers.x_transformers import PolarEmbedding, RelativeProjPositionalBias, apply_polar_to_qk
+
+    torch.manual_seed(25)
+    seq_len, dim_head, num_basis, max_dist = 93, 64, 16, 48
+
+    q = torch.randn(2, 4, seq_len, dim_head, device = 'mps', dtype = dtype, requires_grad = True)
+    k = torch.randn(2, 2, seq_len + prefix_kv, dim_head, device = 'mps', dtype = dtype, requires_grad = True)
+    v = torch.randn(2, 2, seq_len + prefix_kv, dim_head, device = 'mps', dtype = dtype, requires_grad = True)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    go = torch.randn_like(q)
+
+    rel_mod = RelativeProjPositionalBias(dim = 64, heads = 4, num_distance_basis = num_basis, max_dist = max_dist).to('mps')
+    x_in = torch.randn(2, seq_len, 64, device = 'mps')
+    w = rel_mod.to_distance_weights(x_in).detach().to(dtype).requires_grad_(True)
+    bank = rel_mod.distance_bank.detach().clone().to(dtype).requires_grad_(True)
+    w_ref, bank_ref = clone_for_grad(w, bank)
+
+    pope_emb = None
+    bias_ref = None
+    if with_pope:
+        pope_mod = PolarEmbedding(dim_head, heads = 4, bias_uniform_init = True).to('mps')
+        freqs, bias_p = pope_mod(torch.arange(seq_len, device = 'mps'))
+        bias = bias_p.detach().clone().requires_grad_(True)
+        bias_ref = bias.detach().clone().requires_grad_(True)
+        pope_emb = (freqs, bias)
+
+    out = mps_flash_attention(
+        q, k, v,
+        causal = True,
+        gqa_mod_layout = True,
+        polar_pos_emb = pope_emb,
+        rel_proj_pos_bias = (w, bank),
+        pos_emb_prefix_kv = prefix_kv
+    )
+    out.backward(go)
+
+    pos_q = torch.arange(seq_len, device = 'mps')[:, None]
+    pos_k = torch.arange(seq_len, device = 'mps')[None, :]
+    rel_dist = pos_q - pos_k
+    valid = (rel_dist >= 0) & (rel_dist < max_dist)
+    curves = torch.einsum('b h n r, r d -> b h n d', w_ref.float(), bank_ref.float())
+    bias_mat = curves.gather(-1, rel_dist.clamp(0, max_dist - 1).expand(2, 4, seq_len, seq_len)).masked_fill(~valid, 0.)
+    if prefix_kv > 0:
+        bias_mat = torch.nn.functional.pad(bias_mat, (prefix_kv, 0), value = 0.)
+
+    qr_in, kr_in = apply_polar_to_qk(q_ref, k_ref, (freqs, bias_ref), prefix_kv = prefix_kv) if with_pope else (q_ref, k_ref)
+    ref, _ = Attend(causal = True, flash = False, scale = dim_head ** -0.5)(qr_in, kr_in, v_ref, attn_bias = bias_mat.to(dtype))
+    ref.backward(go)
+    torch.mps.synchronize()
+
+    tol = DTYPE_TOLS[dtype] * 2.0
+    rtol = 5e-2 if dtype != torch.float32 else 1e-4
+    assert_grads_close((out, q.grad, k.grad, v.grad, w.grad), (ref, q_ref.grad, k_ref.grad, v_ref.grad, w_ref.grad), tol, rtol = rtol)
+    assert_grads_close((bank.grad,), (bank_ref.grad,), tol * 4., rtol = 1e-1 if dtype == torch.bfloat16 else rtol)
+    if with_pope:
+        assert_grads_close((pope_emb[1].grad,), (bias_ref.grad,), tol * 4., rtol = rtol)
+
+@param('mode', ('rotary', 'pope', 'rel_proj', 'pope_rel_proj', 'lucid_rel_proj'))
+@param('num_mem_kv', (0, 4))
+def test_mps_flash_e2e_fused_pos_emb_equivalence(mode, num_mem_kv, monkeypatch):
+    import x_transformers.x_transformers as xt
+
+    if mode == 'lucid_rel_proj' and num_mem_kv > 0:
+        pytest.skip('LUCID cached decode does not support num_mem_kv > 0')
+
+    torch.manual_seed(26)
+    decoder_kwargs = dict(
+        dim = 128,
+        depth = 2,
+        heads = 4,
+        attn_kv_heads = 2,
+        attn_num_mem_kv = num_mem_kv,
+        rotary_pos_emb = mode in ('rotary', 'lucid_rel_proj'),
+        polar_pos_emb = mode in ('pope', 'pope_rel_proj'),
+        attn_use_rel_proj_pos_bias = 'rel_proj' in mode,
+        attn_rel_proj_max_dist = 48,
+        attn_lucid = mode == 'lucid_rel_proj',
+        attn_lucid_beta = mode == 'lucid_rel_proj',
+        verbose = False
+    )
+
+    flash_model = TransformerWrapper(
+        num_tokens = 128,
+        max_seq_len = 128,
+        attn_layers = Decoder(attn_flash = True, **decoder_kwargs)
+    ).to('mps')
+
+    eager_model = TransformerWrapper(
+        num_tokens = 128,
+        max_seq_len = 128,
+        attn_layers = Decoder(attn_flash = False, **decoder_kwargs)
+    ).to('mps')
+
+    with torch.no_grad():
+        for name, param in flash_model.named_parameters():
+            if 'learned_bias' in name or 'distance_bank' in name:
+                param.uniform_(-1.0, 0.0)
+        eager_model.load_state_dict(flash_model.state_dict())
+
+    tokens = torch.randint(0, 128, (2, 48), device = 'mps')
+    grad_out = torch.randn(2, 48, 128, device = 'mps')
+
+    # prove flash_model actually fuses instead of calling eager pos-emb ops
+    with monkeypatch.context() as mp:
+        def forbid(name):
+            def _boom(*args, **kwargs):
+                raise AssertionError(f'{name} should have been fused into mps_flash_attention')
+            return _boom
+
+        if mode == 'rotary':
+            mp.setattr(xt, 'apply_rotary_pos_emb', forbid('apply_rotary_pos_emb'))
+        if 'pope' in mode:
+            mp.setattr(xt, 'apply_polar_pos_emb', forbid('apply_polar_pos_emb'))
+        if 'rel_proj' in mode:
+            mp.setattr(xt.RelativeProjPositionalBias, 'forward', forbid('RelativeProjPositionalBias.forward'))
+
+        flash_logits = flash_model(tokens)
+        flash_logits.backward(grad_out)
+
+    eager_logits = eager_model(tokens)
+    eager_logits.backward(grad_out)
+    torch.mps.synchronize()
+
+    assert (flash_logits - eager_logits).abs().max().item() < 5e-4
+    for (name, p_flash), (_, p_eager) in zip(flash_model.named_parameters(), eager_model.named_parameters()):
+        assert exists(p_flash.grad) and exists(p_eager.grad), f'missing grad for {name}'
+        assert torch.allclose(p_flash.grad, p_eager.grad, atol = 2e-3, rtol = 5e-3), f'grad mismatch for {name}'
+
+    # cached autoregressive decode equivalence
+    flash_model.eval()
+    eager_model.eval()
+    with torch.no_grad():
+        full_eager = eager_model(tokens)
+        prefix, cache = flash_model(tokens[:, :30], return_intermediates = True)
+        steps = [prefix]
+        for t in range(30, 48):
+            step_logits, cache = flash_model(tokens[:, :t + 1], cache = cache, return_intermediates = True)
+            steps.append(step_logits[:, -1:])
+        torch.mps.synchronize()
+        assert (full_eager - torch.cat(steps, dim = 1)).abs().max().item() < 5e-4
+
+def test_mps_flash_pos_emb_compat_amp_mqa_zero_kv_cross_and_cpu():
+    torch.manual_seed(27)
+    tokens = torch.randint(0, 64, (2, 32), device = 'mps')
+
+    # AMP autocast fp16 with PoPE + Inkling
+    amp_model = TransformerWrapper(
+        num_tokens = 64, max_seq_len = 64,
+        attn_layers = Decoder(dim = 128, depth = 1, heads = 4, attn_kv_heads = 2, attn_flash = True, polar_pos_emb = True, attn_use_rel_proj_pos_bias = True)
+    ).to('mps')
+    with torch.autocast('mps', dtype = torch.float16):
+        amp_model(tokens).float().mean().backward()
+    assert all(exists(p.grad) and torch.isfinite(p.grad).all() for p in amp_model.parameters())
+
+    # MQA (attn_one_kv_head = True) with PoPE + Inkling
+    mqa_kw = dict(dim = 128, depth = 1, heads = 4, attn_one_kv_head = True, polar_pos_emb = True, attn_use_rel_proj_pos_bias = True, verbose = False)
+    mqa_f = TransformerWrapper(num_tokens = 64, max_seq_len = 64, attn_layers = Decoder(attn_flash = True, **mqa_kw)).to('mps')
+    mqa_e = TransformerWrapper(num_tokens = 64, max_seq_len = 64, attn_layers = Decoder(attn_flash = False, **mqa_kw)).to('mps')
+    mqa_e.load_state_dict(mqa_f.state_dict())
+    go = torch.randn(2, 32, 64, device = 'mps')
+    of, oe = mqa_f(tokens), mqa_e(tokens)
+    of.backward(go); oe.backward(go)
+    torch.mps.synchronize()
+    assert (of - oe).abs().max().item() < 5e-4
+
+    # add_zero_kv with Rotary + Inkling (fused) and with PoPE (seamless fallback)
+    for use_pope in (False, True):
+        zkv_kw = dict(
+            dim = 128, depth = 1, heads = 4, attn_add_zero_kv = True,
+            rotary_pos_emb = not use_pope, polar_pos_emb = use_pope,
+            attn_use_rel_proj_pos_bias = True, verbose = False
+        )
+        zf = TransformerWrapper(num_tokens = 64, max_seq_len = 64, attn_layers = Decoder(attn_flash = True, **zkv_kw)).to('mps')
+        ze = TransformerWrapper(num_tokens = 64, max_seq_len = 64, attn_layers = Decoder(attn_flash = False, **zkv_kw)).to('mps')
+        ze.load_state_dict(zf.state_dict())
+        o_zf, o_ze = zf(tokens), ze(tokens)
+        o_zf.backward(go); o_ze.backward(go)
+        torch.mps.synchronize()
+        assert (o_zf - o_ze).abs().max().item() < 5e-4
+
+    # cross-attention with rotary_pos_emb + flash
+    x_q = torch.randn(2, 24, 128, device = 'mps')
+    x_ctx = torch.randn(2, 36, 128, device = 'mps')
+    ca_f = CrossAttender(dim = 128, depth = 1, heads = 4, rotary_pos_emb = True, attn_flash = True).to('mps')
+    ca_e = CrossAttender(dim = 128, depth = 1, heads = 4, rotary_pos_emb = True, attn_flash = False).to('mps')
+    ca_e.load_state_dict(ca_f.state_dict())
+    assert (ca_f(x_q, context = x_ctx) - ca_e(x_q, context = x_ctx)).abs().max().item() < 5e-4
+
+    # seamless CPU fallback when attn_flash = True
+    cpu_model = TransformerWrapper(
+        num_tokens = 64, max_seq_len = 64,
+        attn_layers = Decoder(dim = 64, depth = 1, heads = 4, attn_flash = True, polar_pos_emb = True, attn_use_rel_proj_pos_bias = True)
+    )
+    cpu_out = cpu_model(torch.randint(0, 64, (2, 16)))
+    cpu_out.mean().backward()
+    assert torch.isfinite(cpu_out).all()
+
+@param('cfg', (
+    dict(polar_pos_emb = True),
+    dict(polar_pos_emb = True, attn_lucid = True),
+    dict(polar_pos_emb = True, attn_lucid = True, attn_lucid_chunk_size = 16),
+    dict(rotary_pos_emb = True, attn_lucid = True, attn_lucid_chunk_size = 16),
+    dict(attn_use_rel_proj_pos_bias = True, attn_rel_proj_max_dist = 32),
+    dict(attn_use_rel_proj_pos_bias = True, attn_rel_proj_max_dist = 32, attn_lucid = True, attn_lucid_chunk_size = 16),
+))
+def test_mps_flash_cached_inference_past_max_seq_len(cfg):
+    from x_transformers.autoregressive_wrapper import AutoregressiveWrapper
+
+    torch.manual_seed(31)
+    max_seq_len = 32
+    base_kw = dict(dim = 64, depth = 2, heads = 4, verbose = False, **cfg)
+
+    m_flash = AutoregressiveWrapper(
+        TransformerWrapper(num_tokens = 64, max_seq_len = max_seq_len, attn_layers = Decoder(attn_flash = True, **base_kw))
+    ).to('mps').eval()
+    m_eager = AutoregressiveWrapper(
+        TransformerWrapper(num_tokens = 64, max_seq_len = max_seq_len, attn_layers = Decoder(attn_flash = False, **base_kw))
+    ).to('mps').eval()
+    m_eager.load_state_dict(m_flash.state_dict())
+
+    prompt = torch.randint(0, 64, (2, max_seq_len), device = 'mps')
+
+    with torch.no_grad():
+        # 1. extrapolated cached decode (restrict = False): flash cached vs eager non-cached
+        out_f, out_e = prompt.clone(), prompt.clone()
+        cf = None
+        for _ in range(12):
+            lf, cf = m_flash.net(out_f, cache = cf, return_intermediates = True)
+            le = m_eager.net(out_e)
+            assert (lf[:, -1] - le[:, -1]).abs().max().item() < 1e-3
+            nxt = le[:, -1].argmax(dim = -1, keepdim = True)
+            out_f = torch.cat((out_f, nxt), dim = -1)
+            out_e = torch.cat((out_e, nxt), dim = -1)
+
+        # 2. truncated sliding-window decode (restrict = True): flash cached vs eager cached
+        out_f, out_e = prompt.clone(), prompt.clone()
+        cf = ce = None
+        for _ in range(16):
+            for c in (cf, ce):
+                if exists(c):
+                    for inter in c.attn_intermediates:
+                        if inter.layer_type == 'a':
+                            inter.cached_kv = [t[..., -(max_seq_len - 1):, :] for t in inter.cached_kv]
+            lf, cf = m_flash.net(out_f[:, -max_seq_len:], cache = cf, return_intermediates = True)
+            le, ce = m_eager.net(out_e[:, -max_seq_len:], cache = ce, return_intermediates = True)
+            assert (lf[:, -1] - le[:, -1]).abs().max().item() < 1e-3
+            nxt = le[:, -1].argmax(dim = -1, keepdim = True)
+            out_f = torch.cat((out_f, nxt), dim = -1)
+            out_e = torch.cat((out_e, nxt), dim = -1)
+
+        # 3. beam_search & variable-length prompts past max_seq_len
+        assert torch.equal(
+            m_flash.beam_search(prompt[:1], 8, beams = 2, cache_kv = True),
+            m_eager.beam_search(prompt[:1], 8, beams = 2, cache_kv = True)
+        )
+        p_var = [torch.randint(0, 64, (12,), device = 'mps'), torch.randint(0, 64, (20,), device = 'mps')]
+        assert torch.equal(
+            m_flash.generate(p_var, 16, temperature = 0., cache_kv = True),
+            m_eager.generate(p_var, 16, temperature = 0., cache_kv = True)
+        )

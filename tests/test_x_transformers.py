@@ -4780,3 +4780,84 @@ def test_custom_flash_fn(monkeypatch):
     ):
         with pytest.raises(AssertionError):
             call()
+
+def test_cached_inference_past_max_seq_len_and_chunk_boundaries():
+    from x_transformers.autoregressive_wrapper import AutoregressiveWrapper
+
+    torch.manual_seed(0)
+    max_seq_len = 16
+
+    configs = (
+        dict(polar_pos_emb = True, attn_lucid = True),
+        dict(polar_pos_emb = True, attn_lucid = True, attn_lucid_chunk_size = 8),
+        dict(rotary_pos_emb = True, attn_lucid = True, attn_lucid_chunk_size = 8),
+        dict(attn_use_rel_proj_pos_bias = True, attn_rel_proj_max_dist = 32),
+        dict(attn_use_rel_proj_pos_bias = True, attn_rel_proj_max_dist = 32, attn_lucid = True, attn_lucid_chunk_size = 8),
+    )
+
+    for cfg in configs:
+        model = AutoregressiveWrapper(
+            TransformerWrapper(
+                num_tokens = 32,
+                max_seq_len = max_seq_len,
+                attn_layers = Decoder(dim = 32, depth = 2, heads = 4, verbose = False, **cfg)
+            )
+        ).eval()
+
+        assert model.net.can_cache_kv_outside_max_seq_len
+
+        # 1. extrapolated cached decode past max_seq_len matches non-cached full pass
+
+        seq = torch.randint(0, 32, (2, 24))
+        with torch.no_grad():
+            full_logits = model.net(seq)
+            _, cache = model.net(seq[:, :max_seq_len], return_intermediates = True)
+            for t in range(max_seq_len, seq.shape[1]):
+                step_logits, cache = model.net(seq[:, :t + 1], cache = cache, return_intermediates = True)
+                assert torch.allclose(step_logits[:, -1], full_logits[:, t], atol = 1e-4)
+
+        # 2. truncated sliding-window decode keeps positions strictly monotonic (never pinned at max_seq_len - 1)
+
+        if cfg.get('attn_lucid') and (cfg.get('polar_pos_emb') or cfg.get('rotary_pos_emb')):
+            prompt = torch.randint(0, 32, (1, max_seq_len))
+            const_tok = torch.zeros((1, 1), dtype = torch.long)
+            with torch.no_grad():
+                _, cache = model.net(prompt, return_intermediates = True)
+                for _ in range(2):
+                    for inter in cache.attn_intermediates:
+                        if inter.layer_type == 'a':
+                            inter.cached_kv = [t[..., -(max_seq_len - 1):, :] for t in inter.cached_kv]
+                    prompt = torch.cat((prompt[:, -(max_seq_len - 1):], const_tok), dim = -1)
+                    _, cache = model.net(prompt, cache = cache, return_intermediates = True)
+
+                cached_k = cache.attn_intermediates[0].cached_kv[0]
+                assert not torch.allclose(cached_k[..., -1, :], cached_k[..., -2, :], atol = 1e-4)
+
+    # 3. multi-token speculative decode step crossing a lucid chunk boundary
+
+    spec_model = TransformerWrapper(
+        num_tokens = 32,
+        max_seq_len = 32,
+        attn_layers = Decoder(dim = 32, depth = 2, heads = 4, polar_pos_emb = True, attn_lucid = True, attn_lucid_chunk_size = 8, verbose = False)
+    ).eval()
+    seq = torch.randint(0, 32, (2, 18))
+    with torch.no_grad():
+        full_logits = spec_model(seq)
+        _, cache = spec_model(seq[:, :15], return_intermediates = True)
+        step_logits, _ = spec_model(seq, cache = cache, cache_age = 3, return_intermediates = True)
+        assert torch.allclose(step_logits, full_logits[:, 15:18], atol = 1e-4)
+
+    # 4. qkvo_rope with mem_kv + rel_proj_pos_bias + flash = True falls back cleanly without asserting
+
+    qkvo_model = TransformerWrapper(
+        num_tokens = 32,
+        max_seq_len = 32,
+        attn_layers = Decoder(
+            dim = 32, depth = 1, heads = 4,
+            rotary_pos_emb = True, attn_qkvo_rope = True, attn_num_mem_kv = 2,
+            attn_use_rel_proj_pos_bias = True, attn_rel_proj_max_dist = 32, attn_flash = True,
+            verbose = False
+        )
+    ).eval()
+    with torch.no_grad():
+        assert torch.isfinite(qkvo_model(torch.randint(0, 32, (2, 12)))).all()

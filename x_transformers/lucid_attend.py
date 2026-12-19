@@ -8,6 +8,7 @@ from torch.nn import Module
 import torch.nn.functional as F
 
 from einops import rearrange, einsum
+from torch_einops_utils import safe_cat
 from torch_einops_utils.shape import shape, size, is_shape
 
 from x_transformers.attend import Attend, Intermediates, exists, default, inspect_fn_params
@@ -344,7 +345,8 @@ class LucidPreconditioner(Module):
         y_past: Tensor,
         *,
         beta_new: Tensor | None = None,
-        attn_scale: float | None = None
+        attn_scale: float | None = None,
+        cache_pos: int | None = None
     ) -> tuple[Tensor, Tensor] | None:
         if not self.is_default or q_new.dtype != k_new.dtype:
             return None
@@ -362,6 +364,7 @@ class LucidPreconditioner(Module):
             scale = attn_scale,
             precond_scale = self.scale,
             chunk_size = self.chunk_size,
+            cache_pos = cache_pos,
             gqa_mod_layout = True,
             eps = self.eps
         )
@@ -383,10 +386,12 @@ class LucidPreconditioner(Module):
         y_past: Tensor,
         *,
         beta_new: Tensor | None = None,
-        key_mask: Tensor | None = None
+        key_mask: Tensor | None = None,
+        cache_pos: int | None = None
     ) -> Tensor:
         new_len, head_dim = shape(k_new, 'b hkv [n] [d]')
         past_len = size(k_past, 'b hkv [n] d')
+        pos_base = default(cache_pos, past_len)
         scale = default(self.scale, head_dim ** -0.5)
         k_fn = default(self.kernel_fn, lucid_kernel)
 
@@ -394,25 +399,26 @@ class LucidPreconditioner(Module):
         offset = 0
 
         while offset < new_len:
-            pos = past_len + offset
-            chunk_start = (pos // self.chunk_size) * self.chunk_size if exists(self.chunk_size) else 0
-            step_end = min(new_len, offset + (chunk_start + self.chunk_size - pos)) if exists(self.chunk_size) else new_len
+            pos = pos_base + offset
+            in_chunk = (pos % self.chunk_size) if exists(self.chunk_size) else pos
+            step_end = min(new_len, offset + (self.chunk_size - in_chunk)) if exists(self.chunk_size) else new_len
 
             step_keys = k_new[..., offset:step_end, :]
             step_values = v_new[..., offset:step_end, :]
             step_beta = beta_new[..., offset:step_end] if exists(beta_new) else None
-            step_mask = key_mask[:, pos : past_len + step_end] if exists(key_mask) else None
+            step_mask = key_mask[:, past_len + offset : past_len + step_end] if exists(key_mask) else None
 
             rhs = step_values
 
-            if pos > chunk_start:
-                past_keys = k_past[..., chunk_start:pos, :]
-                past_y = y_past[..., chunk_start:pos, :]
+            if offset == 0 and in_chunk > 0 and past_len > 0:
+                past_start = max(0, past_len - in_chunk)
+                past_keys = k_past[..., past_start:past_len, :]
+                past_y = y_past[..., past_start:past_len, :]
 
                 cross = k_fn(self.normalize_keys(step_keys), self.normalize_keys(past_keys), scale).float()
 
                 if exists(key_mask):
-                    cross = cross * rearrange(key_mask[:, chunk_start:pos].float(), 'b j -> b 1 1 j')
+                    cross = cross * rearrange(key_mask[:, past_start:past_len].float(), 'b j -> b 1 1 j')
 
                 rhs = (step_values.float() - einsum(cross, past_y.float(), 'b h i j, b h j d -> b h i d')).to(step_values.dtype)
 
@@ -426,7 +432,7 @@ class LucidPreconditioner(Module):
             parts.append(step_y)
             offset = step_end
 
-        return parts[0] if len(parts) == 1 else cat(parts, dim = -2)
+        return safe_cat(parts, dim = -2)
 
 # thin preconditioned-attention wrapper (works with LucidPreconditioner or any custom preconditioner)
 
@@ -472,6 +478,27 @@ class LucidAttend(Module):
             **attend_kwargs
         )
 
+    def can_fuse_pos_emb(
+        self,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        *,
+        mask: Tensor | None = None,
+        attn_bias: Tensor | None = None,
+        **pos_emb_kwargs
+    ) -> bool:
+        if exists(pos_emb_kwargs.get('rotary_pos_emb')) or exists(pos_emb_kwargs.get('polar_pos_emb')):
+            return False
+
+        return self.attend.can_fuse_pos_emb(
+            q, k, v,
+            mask = mask,
+            attn_bias = attn_bias,
+            rel_proj_pos_bias = pos_emb_kwargs.get('rel_proj_pos_bias'),
+            pos_emb_prefix_kv = pos_emb_kwargs.get('pos_emb_prefix_kv', 0)
+        )
+
     def forward(
         self,
         q: Tensor,
@@ -483,13 +510,24 @@ class LucidAttend(Module):
         cached_kv: tuple[Tensor, Tensor] | None = None,
         causal: bool | None = None,
         key_mask: Tensor | None = None,
-        **kwargs
+        cache_pos: int | None = None,
+        **attend_kwargs
     ) -> tuple[Tensor, Intermediates]:
         mask = to_4d_mask(mask)
 
         if exists(cached_kv):
-            out, cached_val = self.decode(q, k, v, *cached_kv, mask = mask, attn_bias = attn_bias, beta_new = beta, key_mask = key_mask)
-            return out, Intermediates(values = cached_val)
+            out, cached_val, inter = self.decode(
+                q, k, v, *cached_kv,
+                mask = mask,
+                attn_bias = attn_bias,
+                beta_new = beta,
+                cache_pos = cache_pos,
+                key_mask = key_mask,
+                return_intermediates = True,
+                **attend_kwargs
+            )
+            inter.values = cached_val
+            return out, inter
 
         is_causal = default(causal, self.causal)
         if getattr(self.preconditioner, 'causal_only', False):
@@ -498,8 +536,9 @@ class LucidAttend(Module):
         resolved_key_mask = key_mask if exists(key_mask) else extract_key_mask(mask, size(k, 'b h [n] d'))
         precond = call_preconditioner(self.preconditioner, *self.precond_params, k, v, beta = beta, key_mask = resolved_key_mask)
 
-        out, _ = self.attend(q, k, precond, mask = mask, attn_bias = attn_bias, causal = is_causal)
-        return out, Intermediates(values = precond if self.caches_preconditioned else v)
+        out, inter = self.attend(q, k, precond, mask = mask, attn_bias = attn_bias, causal = is_causal, **attend_kwargs)
+        inter.values = precond if self.caches_preconditioned else v
+        return out, inter
 
     def decode(
         self,
@@ -511,12 +550,20 @@ class LucidAttend(Module):
         mask: Tensor | None = None,
         attn_bias: Tensor | None = None,
         beta_new: Tensor | None = None,
-        key_mask: Tensor | None = None
-    ) -> tuple[Tensor, Tensor]:
+        key_mask: Tensor | None = None,
+        cache_pos: int | None = None,
+        return_intermediates: bool = False,
+        **attend_kwargs
+    ):
         mask = to_4d_mask(mask)
         attn_scale = default(self.attend.scale, default(self.scale, size(q_new, 'b h n [d]') ** -0.5))
         new_len = size(k_new, 'b hkv [n] d')
         past_len = size(k_past, 'b hkv [n] d')
+
+        no_extra = (
+            not any(exists(attend_kwargs.get(k)) for k in ('sink_logits', 'prev_attn', 'attn_delta', 'rel_proj_pos_bias', 'flash_pack_seq_kwargs'))
+            and attend_kwargs.get('num_unrotated_kv', 0) == 0
+        )
 
         can_fuse = (
             self.attend.flash
@@ -529,22 +576,25 @@ class LucidAttend(Module):
             and not exists(mask)
             and not exists(key_mask)
             and not exists(attn_bias)
+            and no_extra
         )
 
         if can_fuse and hasattr(self.preconditioner, 'try_fused_decode'):
             fused = self.preconditioner.try_fused_decode(
                 q_new, k_new, v_new, k_past, cached_v_past,
                 beta_new = beta_new,
-                attn_scale = attn_scale
+                attn_scale = attn_scale,
+                cache_pos = cache_pos
             )
             if exists(fused):
-                return fused
+                out, cached_val = fused
+                return (out, cached_val, Intermediates()) if return_intermediates else (out, cached_val)
 
         full_key_mask = key_mask if exists(key_mask) else extract_key_mask(mask, past_len + new_len)
         all_keys = cat((k_past, k_new), dim = -2)
 
         if self.caches_preconditioned:
-            y_new = self.preconditioner.decode_step(k_new, v_new, k_past, cached_v_past, beta_new = beta_new, key_mask = full_key_mask)
+            y_new = self.preconditioner.decode_step(k_new, v_new, k_past, cached_v_past, beta_new = beta_new, key_mask = full_key_mask, cache_pos = cache_pos)
             all_precond = cat((cached_v_past, y_new), dim = -2)
             cached_val = y_new
         else:
@@ -553,5 +603,11 @@ class LucidAttend(Module):
             all_precond = call_preconditioner(self.preconditioner, *self.precond_params, all_keys, all_values, key_mask = full_key_mask)
             cached_val = v_new
 
-        out, _ = self.attend(q_new, all_keys, all_precond, mask = mask, attn_bias = attn_bias, causal = new_len > 1)
-        return out, cached_val
+        out, inter = self.attend(
+            q_new, all_keys, all_precond,
+            mask = mask,
+            attn_bias = attn_bias,
+            causal = new_len > 1,
+            **attend_kwargs
+        )
+        return (out, cached_val, inter) if return_intermediates else (out, cached_val)
