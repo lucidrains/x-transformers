@@ -2174,7 +2174,8 @@ class FeedForward(Module):
         self,
         x,
         deep_embed = None,
-        cond_scale_offset = None
+        cond_scale_offset = None,
+        mask = None # only used by token shifting, so padding is not shifted into the sequence
     ):
         if not exists(cond_scale_offset):
             out = self.ff(x)
@@ -4586,7 +4587,7 @@ class AttentionLayers(Module):
             elif layer_type == 'f':
                 deep_embed = next(deep_embeds_iter, None)
                 deep_embed = pad_or_truncate_at_dim(deep_embed, layer_dim) if exists(deep_embed) else None
-                out = block(x_slice, deep_embed = deep_embed, cond_scale_offset = layer_cond_scale_offset)
+                out = block(x_slice, mask = mask, deep_embed = deep_embed, cond_scale_offset = layer_cond_scale_offset)
 
             # store first self or cross attention intermediate for value residual
 
