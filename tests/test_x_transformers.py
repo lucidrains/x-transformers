@@ -1889,6 +1889,33 @@ def test_attn_pooler(
 
     assert out.shape == (2, num_pooled_tokens, 77)
 
+@pytest.mark.parametrize('shift_tokens', (1, 2, (0, 1, 0, 1)))
+def test_shift_tokens_ignores_padding(shift_tokens):
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 1024,
+        attn_layers = Encoder(
+            dim = 64,
+            depth = 2,
+            heads = 4,
+            shift_tokens = shift_tokens
+        )
+    ).eval()
+
+    x = torch.randint(0, 256, (2, 10))
+    mask = torch.ones((2, 10)).bool()
+    mask[:, -3:] = False
+
+    # changing the padding should not change the output at the other positions
+
+    x_other_padding = x.clone()
+    x_other_padding[:, -3:] = (x_other_padding[:, -3:] + 1) % 256
+
+    out = model(x, mask = mask)
+    out_other_padding = model(x_other_padding, mask = mask)
+
+    assert torch.allclose(out[:, :-3], out_other_padding[:, :-3], atol = 1e-5)
+
 def test_prompts_given_as_list_tensor():
     from x_transformers import AutoregressiveWrapper
 
