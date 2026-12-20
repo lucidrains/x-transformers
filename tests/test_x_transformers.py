@@ -1889,6 +1889,30 @@ def test_attn_pooler(
 
     assert out.shape == (2, num_pooled_tokens, 77)
 
+@pytest.mark.parametrize('attn_kwargs', (
+    dict(attn_kv_heads = 2),
+    dict(attn_one_kv_head = True),
+    dict(attn_value_dim_head = 16),
+    dict(attn_kv_heads = 2, attn_value_dim_head = 16),
+))
+def test_value_rmsnorm_with_kv_heads_and_value_dim_head(attn_kwargs):
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 1024,
+        attn_layers = Decoder(
+            dim = 64,
+            depth = 2,
+            heads = 4,
+            attn_dim_head = 32,
+            attn_value_rmsnorm = True,
+            **attn_kwargs
+        )
+    )
+
+    x = torch.randint(0, 256, (2, 10))
+
+    assert model(x).shape == (2, 10, 256)
+
 def test_prompts_given_as_list_tensor():
     from x_transformers import AutoregressiveWrapper
 
