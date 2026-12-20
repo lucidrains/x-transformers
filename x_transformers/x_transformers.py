@@ -2477,9 +2477,9 @@ class Attention(Module):
         self.q_rmsnorm = MultiheadRMSNorm(dim_head, heads = heads) if qk_rmsnorm else None
         self.k_rmsnorm = MultiheadRMSNorm(dim_head, heads = kv_heads) if (qk_rmsnorm or k_rmsnorm) else None
 
-        # value rmsnorm
+        # value rmsnorm - values have their own head dimension and the key / value heads
 
-        self.value_rmsnorm = MultiheadRMSNorm(dim_head, heads = heads) if value_rmsnorm else None
+        self.value_rmsnorm = MultiheadRMSNorm(value_dim_head, heads = kv_heads) if value_rmsnorm else None
 
         # contextual positional encoding
         # https://arxiv.org/html/2405.18719v2
