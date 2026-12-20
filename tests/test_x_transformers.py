@@ -41,16 +41,16 @@ def with_seed(seed):
     return decorator
 
 @param('query_len', (1, 5))
-@param('l2_distance', (False, True))
-def test_grouped_attention_matches_repeated_kv(query_len, l2_distance):
-    attend = Attend(heads = 6, causal = True, add_zero_kv = True, l2_distance = l2_distance)
+@param('metric', ('dot', 'l2', 'minkowski'))
+def test_grouped_attention_matches_repeated_kv(query_len, metric):
+    attend = Attend(heads = 6, causal = True, add_zero_kv = True, l2_distance = metric == 'l2')
     q = torch.randn(2, 6, query_len, 8, requires_grad = True)
     k = torch.randn(2, 2, 9, 8, requires_grad = True)
     v = torch.randn(2, 2, 9, 4, requires_grad = True)
-    mask = torch.rand(2, 9) > 0.5
+    kwargs = dict(mask = torch.rand(2, 9) > 0.5, minkowski_curvature = 0.5 if metric == 'minkowski' else None)
 
-    out, intermediate = attend(q, k, v, mask = mask)
-    expected, reference = attend(q, k.repeat(1, 3, 1, 1), v.repeat(1, 3, 1, 1), mask = mask)
+    out, intermediate = attend(q, k, v, **kwargs)
+    expected, reference = attend(q, k.repeat(1, 3, 1, 1), v.repeat(1, 3, 1, 1), **kwargs)
     torch.testing.assert_close(out, expected)
     torch.testing.assert_close(intermediate.qk_similarities, reference.qk_similarities)
     grad = torch.randn_like(out)
@@ -397,7 +397,8 @@ def test_mos():
 
 @param('attn_one_kv_head', (True, False))
 @param('attn_qk_norm_dim_scale', (False, True))
-def test_l2_distance(attn_one_kv_head, attn_qk_norm_dim_scale):
+@param('attn_flash', (False, True))
+def test_l2_distance(attn_one_kv_head, attn_qk_norm_dim_scale, attn_flash):
 
     model = TransformerWrapper(
         num_tokens = 20000,
@@ -410,6 +411,7 @@ def test_l2_distance(attn_one_kv_head, attn_qk_norm_dim_scale):
             attn_qk_norm_dim_scale = attn_qk_norm_dim_scale,
             attn_l2_distance = True,
             attn_one_kv_head = attn_one_kv_head,
+            attn_flash = attn_flash,
         )
     )
 
@@ -417,10 +419,45 @@ def test_l2_distance(attn_one_kv_head, attn_qk_norm_dim_scale):
 
     model(x)
 
+def test_l2_distance_flash_parity():
+    from x_transformers.attend import Attend
+
+    torch.manual_seed(0)
+    q = torch.randn(2, 4, 32, 24, requires_grad = True)
+    k = torch.randn(2, 4, 32, 24, requires_grad = True)
+    v = torch.randn(2, 4, 32, 24, requires_grad = True)
+
+    eager = Attend(l2_distance = True, causal = True, flash = False)
+    flash = Attend(l2_distance = True, causal = True, flash = True)
+
+    out_e, _ = eager(q, k, v)
+    dq_e, dk_e, dv_e = torch.autograd.grad(out_e.square().sum(), (q, k, v))
+
+    out_f, _ = flash(q, k, v)
+    dq_f, dk_f, dv_f = torch.autograd.grad(out_f.square().sum(), (q, k, v))
+
+    assert torch.allclose(out_f, out_e, atol = 1e-5, rtol = 1e-5)
+    assert torch.allclose(dq_f, dq_e, atol = 1e-4, rtol = 1e-4)
+    assert torch.allclose(dk_f, dk_e, atol = 1e-4, rtol = 1e-4)
+    assert torch.allclose(dv_f, dv_e, atol = 1e-4, rtol = 1e-4)
+
 @param('attn_hyperbolic_type', ('minkowski', 'geodesic'))
 @param('attn_one_kv_head', (True, False))
 @param('attn_flash', (False, True))
 def test_hyperbolic(attn_hyperbolic_type, attn_one_kv_head, attn_flash):
+
+    if attn_hyperbolic_type == 'geodesic' and attn_flash:
+        with pytest.raises(AssertionError):
+            Decoder(
+                dim = 128,
+                depth = 2,
+                heads = 4,
+                rotary_pos_emb = True,
+                attn_flash = True,
+                attn_one_kv_head = attn_one_kv_head,
+                attn_hyperbolic_type = 'geodesic',
+            )
+        return
 
     model = TransformerWrapper(
         num_tokens = 256,
@@ -439,6 +476,86 @@ def test_hyperbolic(attn_hyperbolic_type, attn_one_kv_head, attn_flash):
     x = torch.randint(0, 256, (1, 64))
 
     model(x)
+
+def test_hyperbolic_learned_curvature():
+    from x_transformers import HyperbolicAttend
+
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 64,
+        attn_layers = Decoder(
+            dim = 128,
+            depth = 2,
+            heads = 4,
+            rotary_pos_emb = True,
+            attn_hyperbolic_curvature = 0.75,
+            attn_hyperbolic_learned_curvature = True,
+        )
+    )
+
+    attends = [layer.attend for _, layer, _ in model.attn_layers.layers if isinstance(layer, Attention)]
+    assert len(attends) == 2
+
+    for attend in attends:
+        assert isinstance(attend, HyperbolicAttend)
+        assert attend.mode == 'minkowski'
+        assert attend.raw_curvature is not None
+        assert attend.raw_curvature.shape == (4,)
+        assert torch.allclose(attend.get_curvature(), torch.full((4,), 0.75), atol = 1e-6)
+
+    x = torch.randint(0, 256, (2, 32))
+    logits = model(x)
+    logits.sum().backward()
+
+    for attend in attends:
+        assert attend.raw_curvature.grad is not None
+        assert torch.isfinite(attend.raw_curvature.grad).all()
+        assert attend.raw_curvature.grad.abs().sum() > 0
+
+    with torch.no_grad():
+        attends[0].raw_curvature.fill_(-100.)
+        assert (attends[0].get_curvature() >= 0.).all()
+
+def test_hyperbolic_geodesic_assertions():
+    from x_transformers import HyperbolicAttend
+
+    with pytest.raises(AssertionError):
+        HyperbolicAttend(heads = 4, dim_head = 32, mode = 'geodesic', learned_curvature = True)
+
+    with pytest.raises(AssertionError):
+        HyperbolicAttend(heads = 4, dim_head = 32, mode = 'geodesic', flash = True)
+
+    with pytest.raises(AssertionError):
+        HyperbolicAttend(heads = 4, dim_head = 32, mode = 'geodesic', flash_fn = F.scaled_dot_product_attention)
+
+    with pytest.raises(AssertionError):
+        Decoder(dim = 128, depth = 1, heads = 4, attn_hyperbolic_type = 'geodesic', attn_hyperbolic_learned_curvature = True)
+
+def test_hyperbolic_minkowski_zero_curvature_is_euclidean():
+    from x_transformers import HyperbolicAttend
+    from x_transformers.attend import Attend, qk_l2_dist_squared, qk_minkowski_sim
+
+    torch.manual_seed(0)
+    q = torch.randn(2, 4, 24, 32, requires_grad = True)
+    k = torch.randn(2, 4, 24, 32, requires_grad = True)
+    v = torch.randn(2, 4, 24, 32, requires_grad = True)
+
+    assert torch.allclose(qk_minkowski_sim(q, k, 0.), -0.5 * qk_l2_dist_squared(q, k), atol = 1e-5, rtol = 1e-5)
+
+    scale = 32 ** -0.5
+    euclid = Attend(l2_distance = True, causal = True, scale = scale)
+    mink = HyperbolicAttend(heads = 4, dim_head = 32, mode = 'minkowski', curvature = 0., causal = True, scale = 2. * scale)
+
+    out_e, _ = euclid(q, k, v)
+    dq_e, dk_e, dv_e = torch.autograd.grad(out_e.square().sum(), (q, k, v))
+
+    out_m = mink(q, k, v)
+    dq_m, dk_m, dv_m = torch.autograd.grad(out_m.square().sum(), (q, k, v))
+
+    assert torch.allclose(out_m, out_e, atol = 1e-6, rtol = 1e-6)
+    assert torch.allclose(dq_m, dq_e, atol = 1e-5, rtol = 1e-5)
+    assert torch.allclose(dk_m, dk_e, atol = 1e-5, rtol = 1e-5)
+    assert torch.allclose(dv_m, dv_e, atol = 1e-5, rtol = 1e-5)
 
 def test_hyperbolic_geodesic_attn():
     attn = Attention(dim = 128, dim_head = 32, heads = 4, causal = True, hyperbolic_type = 'geodesic')
@@ -1626,6 +1743,39 @@ def test_beam_search_kv_cache_parity():
 
     assert torch.equal(unrestricted_beams, uncached_beams)
     assert torch.allclose(unrestricted_scores, uncached_scores, atol = 1e-5)
+
+@param('cache_kv', (False, True))
+@param('per_layer', (False, True))
+def test_beam_search_batched_cross_attention(cache_kv, per_layer):
+    from x_transformers import AutoregressiveWrapper
+
+    torch.manual_seed(0)
+
+    model = TransformerWrapper(
+        num_tokens = 11,
+        max_seq_len = 32,
+        attn_layers = Decoder(dim = 16, depth = 2, heads = 2, cross_attend = True)
+    )
+
+    wrapper = AutoregressiveWrapper(model)
+    prompts = torch.tensor([[1, 2], [3, 4]])
+    context = torch.randn(2, 5, 16)
+    mask = torch.arange(5) < torch.tensor([[2], [4]])
+
+    def search(rows, use_cache):
+        return wrapper.beam_search(
+            prompts[rows], seq_len = 4, beams = 3,
+            context = (context[rows], context[rows, :3]) if per_layer else context[rows],
+            context_mask = (mask[rows], None) if per_layer else mask[rows],
+            cache_kv = use_cache, return_beams_and_scores = True
+        )
+
+    beams, scores = search(slice(None), cache_kv)
+
+    for index in range(len(prompts)):
+        expected_beams, expected_scores = search(slice(index, index + 1), False)
+        assert torch.equal(beams[:, index], expected_beams[:, 0])
+        torch.testing.assert_close(scores[:, index], expected_scores[:, 0])
 
 @param('cache_kv', (False, True))
 def test_beam_search_variable_prompt_lens(cache_kv):
@@ -4797,3 +4947,120 @@ def test_custom_flash_fn(monkeypatch):
     ):
         with pytest.raises(AssertionError):
             call()
+
+def test_cached_inference_past_max_seq_len_and_chunk_boundaries():
+    from x_transformers.autoregressive_wrapper import AutoregressiveWrapper
+
+    torch.manual_seed(0)
+    max_seq_len = 16
+
+    configs = (
+        dict(polar_pos_emb = True, attn_lucid = True),
+        dict(polar_pos_emb = True, attn_lucid = True, attn_lucid_chunk_size = 8),
+        dict(rotary_pos_emb = True, attn_lucid = True, attn_lucid_chunk_size = 8),
+        dict(attn_use_rel_proj_pos_bias = True, attn_rel_proj_max_dist = 32),
+        dict(attn_use_rel_proj_pos_bias = True, attn_rel_proj_max_dist = 32, attn_lucid = True, attn_lucid_chunk_size = 8),
+    )
+
+    for cfg in configs:
+        model = AutoregressiveWrapper(
+            TransformerWrapper(
+                num_tokens = 32,
+                max_seq_len = max_seq_len,
+                attn_layers = Decoder(dim = 32, depth = 2, heads = 4, verbose = False, **cfg)
+            )
+        ).eval()
+
+        assert model.net.can_cache_kv_outside_max_seq_len
+
+        # 1. extrapolated cached decode past max_seq_len matches non-cached full pass
+
+        seq = torch.randint(0, 32, (2, 24))
+        with torch.no_grad():
+            full_logits = model.net(seq)
+            _, cache = model.net(seq[:, :max_seq_len], return_intermediates = True)
+            for t in range(max_seq_len, seq.shape[1]):
+                step_logits, cache = model.net(seq[:, :t + 1], cache = cache, return_intermediates = True)
+                assert torch.allclose(step_logits[:, -1], full_logits[:, t], atol = 1e-4)
+
+        # 2. truncated sliding-window decode keeps positions strictly monotonic (never pinned at max_seq_len - 1)
+
+        if cfg.get('attn_lucid') and (cfg.get('polar_pos_emb') or cfg.get('rotary_pos_emb')):
+            prompt = torch.randint(0, 32, (1, max_seq_len))
+            const_tok = torch.zeros((1, 1), dtype = torch.long)
+            with torch.no_grad():
+                _, cache = model.net(prompt, return_intermediates = True)
+                for _ in range(2):
+                    for inter in cache.attn_intermediates:
+                        if inter.layer_type == 'a':
+                            inter.cached_kv = [t[..., -(max_seq_len - 1):, :] for t in inter.cached_kv]
+                    prompt = torch.cat((prompt[:, -(max_seq_len - 1):], const_tok), dim = -1)
+                    _, cache = model.net(prompt, cache = cache, return_intermediates = True)
+
+                cached_k = cache.attn_intermediates[0].cached_kv[0]
+                assert not torch.allclose(cached_k[..., -1, :], cached_k[..., -2, :], atol = 1e-4)
+
+    # 3. multi-token speculative decode step crossing a lucid chunk boundary
+
+    spec_model = TransformerWrapper(
+        num_tokens = 32,
+        max_seq_len = 32,
+        attn_layers = Decoder(dim = 32, depth = 2, heads = 4, polar_pos_emb = True, attn_lucid = True, attn_lucid_chunk_size = 8, verbose = False)
+    ).eval()
+    seq = torch.randint(0, 32, (2, 18))
+    with torch.no_grad():
+        full_logits = spec_model(seq)
+        _, cache = spec_model(seq[:, :15], return_intermediates = True)
+        step_logits, _ = spec_model(seq, cache = cache, cache_age = 3, return_intermediates = True)
+        assert torch.allclose(step_logits, full_logits[:, 15:18], atol = 1e-4)
+
+    # 4. qkvo_rope with mem_kv + rel_proj_pos_bias + flash = True falls back cleanly without asserting
+
+    qkvo_model = TransformerWrapper(
+        num_tokens = 32,
+        max_seq_len = 32,
+        attn_layers = Decoder(
+            dim = 32, depth = 1, heads = 4,
+            rotary_pos_emb = True, attn_qkvo_rope = True, attn_num_mem_kv = 2,
+            attn_use_rel_proj_pos_bias = True, attn_rel_proj_max_dist = 32, attn_flash = True,
+            verbose = False
+        )
+    ).eval()
+    with torch.no_grad():
+        assert torch.isfinite(qkvo_model(torch.randint(0, 32, (2, 12)))).all()
+
+@param('head_kwargs', (
+    dict(euclidean_logits = True),
+    dict(euclidean_logits = True, logits_head_kwargs = dict(squared = True)),
+    dict(minkowski_logits = True),
+    dict(minkowski_logits = True, logits_head_kwargs = dict(curvature = 4., learned_curvature = True)),
+    dict(minkowski_logits = True, logits_head_kwargs = dict(curvature = 4., squared = True)),
+))
+def test_euclidean_and_minkowski_logits(head_kwargs):
+    from x_transformers import EuclideanLinear, MinkowskiLinear
+
+    model = TransformerWrapper(
+        num_tokens = 64,
+        max_seq_len = 16,
+        attn_layers = Decoder(dim = 32, depth = 2, heads = 4, rotary_pos_emb = True),
+        **head_kwargs
+    )
+
+    x = torch.randint(0, 64, (2, 10))
+    logits = model(x)
+    assert logits.shape == (2, 10, 64)
+    assert torch.isfinite(logits).all()
+
+    logits.sum().backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters() if p.requires_grad)
+
+    # verify MinkowskiLinear smoothly converges to EuclideanLinear as c -> 0+
+
+    euc = EuclideanLinear(32, 16)
+    mink = MinkowskiLinear(32, 16, curvature = 1e-5, curvature_eps = 1e-8)
+    with torch.no_grad():
+        mink.weight.copy_(euc.weight)
+        mink.scale.copy_(euc.scale)
+
+    h = torch.randn(4, 32)
+    assert torch.allclose(mink(h), euc(h), atol = 1e-4, rtol = 1e-4)

@@ -12,6 +12,8 @@ from x_transformers.x_transformers import (
     TransformerWrapper,
     ViTransformerWrapper,
     TransformerBlock,
+    EuclideanLinear,
+    MinkowskiLinear,
     layer_schedule,
     variable_width_schedule,
     default_device
@@ -73,6 +75,14 @@ from x_transformers.mps_flash import (
     is_mps_flash_available,
     mps_flash_attention,
     mps_lucid_attention
+)
+
+from x_transformers.triton_flash import (
+    is_triton_flash_available,
+    triton_flash_attention,
+    triton_lucid_attention,
+    triton_lucid_precondition,
+    triton_lucid_decode
 )
 
 from x_transformers.flung import Flung
