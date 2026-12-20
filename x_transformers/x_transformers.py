@@ -5314,6 +5314,19 @@ class TransformerWrapper(Module):
             if exists(mem_every):
                 x = rearrange(x, '(b n) m d -> b (n m) d', b = b)
 
+            # left padded sequences - move the memory tokens after the padding, so they keep the same positions relative to the tokens as the unpadded sequence
+
+            mem_shift_indices = None
+
+            if not exists(mem_every) and exists(seq_start_pos):
+                seq_arange = arange(x.shape[-2], device = device)
+                start = rearrange(seq_start_pos, 'b -> b 1')
+
+                mem_shift_indices = torch.where(seq_arange < start, seq_arange + num_mems, torch.where(seq_arange < (start + num_mems), seq_arange - start, seq_arange))
+
+                x = x.gather(1, repeat(mem_shift_indices, 'b n -> b n d', d = x.shape[-1]))
+                mask = mask.gather(1, mem_shift_indices) if exists(mask) else None
+
         # handle maybe shifting of memories
 
         if self.shift_mem_down and exists(mems):
@@ -5485,6 +5498,9 @@ class TransformerWrapper(Module):
         if has_memory_tokens:
             if exists(mem_every):
                 x = rearrange(x, 'b (n m) d -> (b n) m d', m = (mem_every + num_mems))
+
+            if exists(mem_shift_indices):
+                x = x.gather(1, repeat(mem_shift_indices.argsort(dim = -1), 'b n -> b n d', d = x.shape[-1]))
 
             mem, x = unpack(x, mem_packed_shape, 'b * d')
 
