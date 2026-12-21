@@ -736,7 +736,7 @@ class Attend(Module):
             minkowski_curvature = minkowski_curvature,
             pos_emb_kwargs = pos_emb_kwargs,
             prefer_mps = needs_grad or exists(mask) or q_len > 1 or has_fused_only or self.l2_distance,
-            allow_triton = has_fused_only or self.l2_distance
+            allow_triton = has_fused_only or self.l2_distance or exists(mask)
         )
 
         if exists(backend):
@@ -938,7 +938,7 @@ class Attend(Module):
             attn_bias = attn_bias,
             minkowski_curvature = minkowski_curvature,
             pos_emb_kwargs = pos_emb_kwargs,
-            allow_triton = has_fused_only or self.l2_distance
+            allow_triton = has_fused_only or self.l2_distance or exists(mask)
         )
 
         if use_flash and has_fused_only and not exists(self.flash_fn) and not exists(auto_backend):

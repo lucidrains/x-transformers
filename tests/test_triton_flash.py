@@ -1681,3 +1681,68 @@ def test_triton_flash_e2e_euclidean_and_hyperbolic(mode, monkeypatch):
             step_logits, cache = flash_model(tokens[:, :t + 1], cache = cache, return_intermediates = True)
             steps.append(step_logits[:, -1:])
         assert (full_eager - torch.cat(steps, dim = 1)).abs().max().item() < 5e-4
+
+@param('drop_first', (False, True))
+def test_triton_flash_causal_self_kv_mask(drop_first, monkeypatch):
+    if is_triton_interpret():
+        pytest.skip('E2E suite runs on real GPU')
+
+    import x_transformers.attend as attend_mod
+
+    torch.manual_seed(0)
+    dev = triton_device()
+
+    q = torch.randn(2, 4, 65, 64, device = dev, requires_grad = True)
+    k = torch.randn(2, 2, 65, 64, device = dev, requires_grad = True)
+    v = torch.randn(2, 2, 65, 64, device = dev, requires_grad = True)
+
+    kv_mask = torch.rand(2, 65, device = dev) > 0.3
+    kv_mask[0, :5] = not drop_first
+    kv_mask[1, 0] = True
+
+    out = triton_flash_attention(q, k, v, causal = True, key_mask = kv_mask, gqa_mod_layout = True)
+    grad_out = torch.randn_like(out)
+    out.backward(grad_out)
+
+    q_ref, k_ref, v_ref = [t.detach().clone().requires_grad_(True) for t in (q, k, v)]
+    pos = torch.arange(65, device = dev)
+    eff_mask = rearrange(kv_mask, 'b j -> b 1 1 j') & (pos[None, :] <= pos[:, None])
+    sim = torch.einsum('bhid,bhjd->bhij', q_ref, k_ref.repeat(1, 2, 1, 1)) * (64 ** -0.5)
+    attn = sim.masked_fill(~eff_mask, -1e9).softmax(dim = -1).masked_fill(~eff_mask.any(dim = -1, keepdim = True), 0.)
+    ref = torch.einsum('bhij,bhjd->bhid', attn, v_ref.repeat(1, 2, 1, 1))
+    ref.backward(grad_out)
+
+    assert not any(t.isnan().any() for t in (out, q.grad, k.grad, v.grad))
+    assert_grads_close((out, q.grad, k.grad, v.grad), (ref, q_ref.grad, k_ref.grad, v_ref.grad), 1e-3, rtol = 1e-3)
+
+    if drop_first:
+        return
+
+    flash_model = TransformerWrapper(num_tokens = 64, max_seq_len = 64, attn_layers = Decoder(dim = 64, depth = 2, heads = 4, attn_flash = True)).to(dev)
+    eager_model = TransformerWrapper(num_tokens = 64, max_seq_len = 64, attn_layers = Decoder(dim = 64, depth = 2, heads = 4, attn_flash = False)).to(dev)
+    eager_model.load_state_dict(flash_model.state_dict())
+
+    tokens = torch.randint(0, 64, (2, 48), device = dev)
+    self_kv_mask = torch.rand(2, 48, device = dev) > 0.25
+    self_kv_mask[:, 0] = True
+    g = torch.randn(2, 48, 64, device = dev)
+
+    calls = 0
+    orig_fn = attend_mod.triton_flash_attention
+    def spy(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_fn(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(attend_mod, 'triton_flash_attention', spy)
+        flash_out = flash_model(tokens, self_attn_kv_mask = self_kv_mask)
+        flash_out.backward(g)
+
+    assert calls == 2
+    eager_out = eager_model(tokens, self_attn_kv_mask = self_kv_mask)
+    eager_out.backward(g)
+
+    assert (flash_out - eager_out).abs().max().item() < 5e-4
+    for (_, p_f), (_, p_e) in zip(flash_model.named_parameters(), eager_model.named_parameters()):
+        assert torch.allclose(p_f.grad, p_e.grad, atol = 1e-3, rtol = 2e-3)

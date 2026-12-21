@@ -4,18 +4,18 @@
 #   "ema_pytorch",
 #   "fire",
 #   "tqdm",
-#   "x-transformers",
-#   "x-mlps-pytorch"
+#   "x-transformers"
 # ]
 # ///
 
 from __future__ import annotations
 
-import fire
 import gzip
+import math
 import random
 from collections import namedtuple, defaultdict
 
+import fire
 import numpy as np
 from tqdm import tqdm
 
@@ -25,167 +25,120 @@ import torch.nn.functional as F
 from torch import nn, Tensor, tensor, is_tensor, cat
 from torch.utils.data import DataLoader, Dataset
 
+from einops import rearrange, repeat
 from ema_pytorch import EMA
 from accelerate import Accelerator
-from torch_einops_utils import trainable_parameters
+from torch_einops_utils import clamp, temp_eval, trainable_parameters
 
 from x_transformers import TransformerWrapper, Decoder, RMSNorm, FeedForward
-from x_transformers.autoregressive_wrapper import AutoregressiveWrapper
+from x_transformers.autoregressive_wrapper import AutoregressiveWrapper, top_p
 
-from x_mlps_pytorch import MLP
-
-# Self-Masked Representation Training
-# following the similar formula as in 'Self-Flow' from Chefer et al. at Black Forest Labs
+# Self-Masked Representation Training for Autoregressive Transformers
+# applying the principles of 'Self-Flow' from Chefer, Esser, Rombach et al. at Black Forest Labs
 # https://bfl.ai/research/self-flow
+
+# constants
+
+LN2 = math.log(2.)
+
+LossBreakdown = namedtuple('LossBreakdown', ['gen_loss', 'ssl_loss', 'ssl_loss_next'])
 
 # helpers
 
-def exists(val):
-    return val is not None
+def exists(v):
+    return v is not None
 
-def default(val, d):
-    return val if exists(val) else d
+def default(v, d):
+    return v if exists(v) else d
 
 def divisible_by(num, den):
     return (num % den) == 0
 
-def set_dropout_(model: nn.Module, prob: float):
-    for module in model.modules():
-        if isinstance(module, nn.Dropout):
-            module.p = prob
+def resolve_align_layers(
+    depth: int,
+    student_layer: float | int = 0.3,
+    teacher_layer: float | int = 0.7
+) -> tuple[int, int]:
+    assert depth >= 2, 'model depth must be at least 2'
 
-def get_extraction_index(target_block, repeated_block, repeats):
-    base_idx = 2 * (target_block + 1)
-    if repeated_block <= target_block:
-        return base_idx + 2 * (repeats - 1)
-    return base_idx
+    if isinstance(student_layer, float):
+        assert 0. < student_layer < 1.
+        student_idx = clamp(round(student_layer * depth) - 1, 0, depth - 2)
+    else:
+        student_idx = student_layer
+
+    if isinstance(teacher_layer, float):
+        assert 0. < teacher_layer <= 1.
+        teacher_idx = clamp(round(teacher_layer * depth) - 1, student_idx + 1, depth - 1)
+    else:
+        teacher_idx = teacher_layer
+
+    assert 0 <= student_idx < teacher_idx < depth
+    return student_idx, teacher_idx
+
+def mask_logits(logits: Tensor, mask_id: int | None) -> Tensor:
+    if not exists(mask_id):
+        return logits
+
+    logits = logits.clone()
+    logits[..., mask_id] = -torch.finfo(logits.dtype).max
+    return logits
+
+def ar_cross_entropy(logits: Tensor, target: Tensor, mask_id: int | None = None) -> Tensor:
+    logits = mask_logits(logits, mask_id)
+    return F.cross_entropy(rearrange(logits, 'b n v -> b v n'), target)
+
+def corrupt_tokens(inp: Tensor, mask: Tensor, mask_id: int | None):
+    if exists(mask_id):
+        corrupted = torch.where(mask, mask_id, inp) if mask.any() else inp
+        return corrupted, None
+
+    return inp, ~mask
+
+def sample_dual_rate_masks(
+    shape: tuple[int, int],
+    max_mask_prob: float,
+    mask_ratio: float,
+    device: torch.device,
+    teacher_clean = False
+) -> tuple[Tensor, Tensor]:
+    # Dual-Timestep Scheduling (Self-Flow Eq. 4 & 5) adapted to discrete AR masking
+    # coupled via a shared uniform draw u so teacher_mask <= student_mask everywhere
+
+    batch, seq_len = shape
+
+    r1 = torch.rand((batch,), device = device) * max_mask_prob
+    r2 = torch.rand((batch,), device = device) * max_mask_prob
+    r_clean = torch.zeros_like(r1) if teacher_clean else torch.minimum(r1, r2)
+
+    r1_seq = repeat(r1, 'b -> b n', n = seq_len)
+    r2_seq = repeat(r2, 'b -> b n', n = seq_len)
+
+    if mask_ratio > 0.:
+        subset_mask = torch.rand(shape, device = device) < mask_ratio
+        rho = torch.where(subset_mask, r2_seq, r1_seq)
+    else:
+        rho = r1_seq
+
+    u = torch.rand(shape, device = device)
+
+    student_mask = u < rho
+    teacher_mask = u < repeat(r_clean, 'b -> b n', n = seq_len)
+
+    # never mask the first token
+
+    student_mask[:, 0] = False
+    teacher_mask[:, 0] = False
+
+    return student_mask, teacher_mask
+
+def cosine_sim_loss(pred: Tensor, target: Tensor) -> Tensor:
+    return 1. - F.cosine_similarity(pred, target, dim = -1).mean()
 
 # ssl wrapper modules
 
-LossBreakdown = namedtuple('LossBreakdown', ['gen_loss', 'ssl_loss', 'ssl_loss_next'])
-
-def default_rep_loss_fn(pred, target):
-    cos_sim = F.cosine_similarity(pred, target, dim = -1)
-    return 1. - cos_sim.mean()
-
-class SelfDistilledTraining(nn.Module):
-    def __init__(
-        self,
-        net: TransformerWrapper,
-        mask_ratio = 0.15,
-        ema_beta = 0.999,
-        kl_loss_weight = 0.1,
-        use_self_attn_kv_mask = True,
-        use_asymmetric_dropout = False,
-        student_dropout_rate = 0.,
-        teacher_dropout_rate = 0.,
-        teacher_extra_repeats = 1,
-        student_recurrent_block_repeat_max = 3,
-        recurrent_block = None
-    ):
-        super().__init__()
-        assert use_self_attn_kv_mask or use_asymmetric_dropout, 'must use either asymmetric dropout, self attention kv masking, or both'
-        assert not use_asymmetric_dropout or student_dropout_rate > teacher_dropout_rate, 'student must have greater dropout rate than teacher to ensure teacher has a better view'
-
-        self.student = AutoregressiveWrapper(net)
-        self.teacher = EMA(net, beta = ema_beta, update_every = 1, include_online_model = False)
-
-        if use_asymmetric_dropout:
-            set_dropout_(self.student, student_dropout_rate)
-            set_dropout_(self.teacher.ema_model, teacher_dropout_rate)
-
-        self.teacher_has_dropout = use_asymmetric_dropout and teacher_dropout_rate > 0.
-
-        self.mask_ratio = mask_ratio
-        self.kl_loss_weight = kl_loss_weight
-        self.has_ssl_loss = kl_loss_weight > 0
-
-        self.use_self_attn_kv_mask = use_self_attn_kv_mask
-        self.teacher_extra_repeats = teacher_extra_repeats
-
-        self.depth = net.attn_layers.depth
-        self.recurrent_block = default(recurrent_block, self.depth // 2)
-        self.student_recurrent_block_repeat_max = student_recurrent_block_repeat_max
-
-        self.register_buffer('zero', tensor(0.))
-
-    def update_teacher(self):
-        self.teacher.update()
-
-    def forward(
-        self,
-        x,
-        **kwargs
-    ):
-        if not self.training:
-            student_loss = self.student(x, **kwargs)
-            return student_loss, LossBreakdown(student_loss, self.zero, None)
-
-        batch, seq_len, device = *x.shape, x.device
-
-        # set block repeats
-        student_repeats = random.randint(1, self.student_recurrent_block_repeat_max)
-        teacher_repeats = student_repeats + self.teacher_extra_repeats
-
-        student_repeat_blocks = (self.recurrent_block, student_repeats)
-        teacher_repeat_blocks = (self.recurrent_block, teacher_repeats)
-
-        # create mask for student
-        # 1 is masked, 0 is unmasked
-
-        mask = torch.rand(x.shape, device = device) < self.mask_ratio
-
-        # don't mask the first token just to be safe for AR
-
-        mask[:, 0] = False
-
-        # student pass with masked inputs
-
-        student_loss, (student_logits, _) = self.student(
-            x,
-            return_outputs = True,
-            self_attn_kv_mask = ~mask if self.use_self_attn_kv_mask else None,
-            repeat_blocks = student_repeat_blocks,
-            **kwargs
-        )
-
-        if not self.has_ssl_loss:
-            return student_loss, LossBreakdown(student_loss, self.zero, None)
-
-        # teacher pass
-
-        self.teacher.ema_model.train(self.teacher_has_dropout)
-
-        with torch.no_grad():
-            teacher_inp = x[:, :-1]
-
-            # ema wraps TransformerWrapper
-
-            teacher_logits, _ = self.teacher.ema_model(
-                teacher_inp,
-                return_intermediates = True,
-                repeat_blocks = teacher_repeat_blocks
-            )
-
-        # reverse KL divergence loss
-
-        student_log_probs = student_logits.log_softmax(dim = -1)
-        teacher_log_probs = teacher_logits.log_softmax(dim = -1)
-
-        ssl_loss = F.kl_div(
-            teacher_log_probs,
-            student_log_probs,
-            log_target = True,
-            reduction = 'none'
-        ).sum(dim = -1).mean()
-
-        total_loss = student_loss + self.kl_loss_weight * ssl_loss
-
-        return total_loss, LossBreakdown(student_loss, ssl_loss, None)
-
 class SelfPredictRepresentation(Module):
-    # https://arxiv.org/abs/2007.05929
-    # Max Schwarzer et al.
+    # https://arxiv.org/abs/2007.05929 - Max Schwarzer et al.
 
     def __init__(
         self,
@@ -195,94 +148,55 @@ class SelfPredictRepresentation(Module):
         detach_actions = True
     ):
         super().__init__()
-        self.state_norm = nn.RMSNorm(dim)
+        hidden_dim = int(dim * expansion_factor)
 
-        self.mlp = MLP(
-            dim + dim_action,
-            int(dim * expansion_factor),
-            dim
+        self.state_norm = RMSNorm(dim)
+        self.mlp = nn.Sequential(
+            nn.Linear(dim + dim_action, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, dim)
         )
 
         self.detach_actions = detach_actions
 
-    def forward(
-        self,
-        states,
-        actions
-    ):
+    def forward(self, states, actions):
         if self.detach_actions:
             actions = actions.detach()
 
-        states = self.state_norm(states)
-
-        state_action = cat((states, actions), dim = -1)
-
+        state_action = cat((self.state_norm(states), actions), dim = -1)
         return self.mlp(state_action)
 
-class SelfMaskedRepTraining(Module):
+class SelfDistilledTraining(Module):
     def __init__(
         self,
         net: TransformerWrapper,
-        mask_ratio = 0.15,
-        ema_beta = 0.999,
-        rep_loss_weight = 0.1,
-        student_layer = 1,
-        teacher_layer = 3,
-        predict_next_teacher = False,
-        predict_head_expansion = 4,
-        loss_fn = default_rep_loss_fn,
-        use_self_attn_kv_mask = True,
-        use_asymmetric_dropout = False,
-        student_dropout_rate = 0.,
-        teacher_dropout_rate = 0.,
-        teacher_extra_repeats = 1,
-        student_recurrent_block_repeat_max = 3,
-        recurrent_block = None
+        mask_id: int | None = None,
+        mask_ratio = 0.25,
+        max_mask_prob = 0.5,
+        ema_beta = 0.99,
+        ema_kwargs: dict = dict(),
+        kl_loss_weight = 0.1
     ):
         super().__init__()
-        assert use_self_attn_kv_mask or use_asymmetric_dropout, 'must use either asymmetric dropout, self attention kv masking, or both'
-        assert not use_asymmetric_dropout or student_dropout_rate > teacher_dropout_rate, 'student must have greater dropout rate than teacher to ensure teacher has a better view'
-
         self.student = AutoregressiveWrapper(net)
-        self.teacher = EMA(net, beta = ema_beta, update_every = 1, include_online_model = False)
+        self.mask_id = mask_id
 
-        if use_asymmetric_dropout:
-            set_dropout_(self.student, student_dropout_rate)
-            set_dropout_(self.teacher.ema_model, teacher_dropout_rate)
+        ema_kwargs = dict(
+            beta = ema_beta,
+            update_after_step = 0,
+            update_every = 1,
+            include_online_model = False,
+            use_foreach = True
+        ) | ema_kwargs
 
-        self.teacher_has_dropout = use_asymmetric_dropout and teacher_dropout_rate > 0.
+        self.teacher = EMA(net, **ema_kwargs)
 
         self.mask_ratio = mask_ratio
-        self.rep_loss_weight = rep_loss_weight
-        self.has_ssl_loss = rep_loss_weight > 0
+        self.max_mask_prob = max_mask_prob
+        self.kl_loss_weight = kl_loss_weight
+        self.has_ssl_loss = kl_loss_weight > 0.
 
-        self.use_self_attn_kv_mask = use_self_attn_kv_mask
-        self.teacher_extra_repeats = teacher_extra_repeats
-
-        assert 0 <= student_layer < teacher_layer < net.attn_layers.depth
-
-        self.student_layer = student_layer
-        self.teacher_layer = teacher_layer
-
-        self.recurrent_block = default(recurrent_block, student_layer + (teacher_layer - student_layer) // 2)
-        self.student_recurrent_block_repeat_max = student_recurrent_block_repeat_max
-
-        self.predict_next_teacher = predict_next_teacher
-        self.loss_fn = loss_fn
-
-        # prediction head logic
-
-        dim = net.attn_layers.dim
-
-        self.student_predict_head = nn.Sequential(
-            RMSNorm(dim),
-            FeedForward(dim, mult = predict_head_expansion)
-        )
-
-        if self.predict_next_teacher:
-            self.student_predict_next_head = SelfPredictRepresentation(dim, dim_action = dim, expansion_factor = predict_head_expansion)
-
-        self.register_buffer('zero', tensor(0.))
+        self.register_buffer('zero', tensor(0.), persistent = False)
 
     def update_teacher(self):
         self.teacher.update()
@@ -290,100 +204,188 @@ class SelfMaskedRepTraining(Module):
     def forward(
         self,
         x,
+        loss_weight_scale = 1.,
+        use_ema = False,
         **kwargs
     ):
+        inp, target = x[:, :-1], x[:, 1:]
+
         if not self.training:
-            student_loss = self.student(x, **kwargs)
+            eval_net = self.teacher.ema_model if use_ema else self.student.net
+            loss = ar_cross_entropy(eval_net(inp, **kwargs), target, mask_id = self.mask_id)
+            return loss, LossBreakdown(loss, self.zero, None)
+
+        # clean generative pass (zero train-inference gap)
+
+        student_loss = ar_cross_entropy(self.student.net(inp, **kwargs), target, mask_id = self.mask_id)
+
+        eff_weight = self.kl_loss_weight * loss_weight_scale
+        if not self.has_ssl_loss or eff_weight <= 0.:
             return student_loss, LossBreakdown(student_loss, self.zero, None)
 
-        batch, seq_len, device = *x.shape, x.device
+        # dual-rate coupled masking
 
-        # set block repeats
+        student_mask, teacher_mask = sample_dual_rate_masks(inp.shape, self.max_mask_prob, self.mask_ratio, x.device)
+        student_inp, student_kv_mask = corrupt_tokens(inp, student_mask, self.mask_id)
+        teacher_inp, teacher_kv_mask = corrupt_tokens(inp, teacher_mask, self.mask_id)
 
-        student_repeats = random.randint(1, self.student_recurrent_block_repeat_max)
-        teacher_repeats = student_repeats + self.teacher_extra_repeats
+        student_logits = self.student.net(student_inp, self_attn_kv_mask = student_kv_mask, **kwargs)
 
-        student_repeat_blocks = (self.recurrent_block, student_repeats)
-        teacher_repeat_blocks = (self.recurrent_block, teacher_repeats)
+        with torch.no_grad(), temp_eval(self.teacher.ema_model):
+            teacher_logits = self.teacher.ema_model(teacher_inp, self_attn_kv_mask = teacher_kv_mask, **kwargs)
 
-        # create mask for student
-        # 1 is masked, 0 is unmasked
+        # reverse KL divergence
 
-        mask = torch.rand(x.shape, device = device) < self.mask_ratio
+        student_log_probs = mask_logits(student_logits, self.mask_id).log_softmax(dim = -1)
+        teacher_log_probs = mask_logits(teacher_logits, self.mask_id).log_softmax(dim = -1)
 
-        # don't mask the first token just to be safe for AR
+        ssl_loss = F.kl_div(teacher_log_probs, student_log_probs, log_target = True, reduction = 'none').sum(dim = -1).mean()
 
-        mask[:, 0] = False
+        total_loss = student_loss + eff_weight * ssl_loss
+        return total_loss, LossBreakdown(student_loss, ssl_loss, None)
 
-        # student pass with masked inputs
+class SelfMaskedRepTraining(Module):
+    def __init__(
+        self,
+        net: TransformerWrapper,
+        mask_id: int | None = None,
+        mask_ratio = 0.25,
+        max_mask_prob = 0.5,
+        ema_beta = 0.99,
+        ema_kwargs: dict = dict(),
+        rep_loss_weight = 0.3,
+        student_layer: float | int = 0.3,
+        teacher_layer: float | int = 0.7,
+        predict_next_teacher = False,
+        predict_head_expansion = 4,
+        loss_fn = cosine_sim_loss
+    ):
+        super().__init__()
+        self.student = AutoregressiveWrapper(net)
+        self.mask_id = mask_id
 
-        student_loss, (student_logits, student_cache) = self.student(
-            x,
-            return_outputs = True,
-            self_attn_kv_mask = ~mask if self.use_self_attn_kv_mask else None,
-            repeat_blocks = student_repeat_blocks,
+        ema_kwargs = dict(
+            beta = ema_beta,
+            update_after_step = 0,
+            update_every = 1,
+            include_online_model = False,
+            use_foreach = True
+        ) | ema_kwargs
+
+        self.teacher = EMA(net, **ema_kwargs)
+
+        assert 0. <= mask_ratio <= 1. and 0. <= max_mask_prob <= 1.
+
+        self.mask_ratio = mask_ratio
+        self.max_mask_prob = max_mask_prob
+        self.rep_loss_weight = rep_loss_weight
+        self.has_ssl_loss = rep_loss_weight > 0.
+
+        depth = net.attn_layers.depth
+        len_block = net.attn_layers.len_default_block
+
+        self.student_layer, self.teacher_layer = resolve_align_layers(depth, student_layer, teacher_layer)
+
+        # early-exit layer execution plans (~0.3D for student, ~0.7D for teacher)
+
+        self.student_exec_order = tuple(range(len_block * (self.student_layer + 1)))
+        self.teacher_exec_order = tuple(range(len_block * (self.teacher_layer + 1)))
+
+        self.predict_next_teacher = predict_next_teacher
+        self.loss_fn = loss_fn
+
+        # prediction head for representation alignment
+
+        dim = net.attn_layers.dim
+
+        self.projector = nn.Sequential(
+            RMSNorm(dim),
+            FeedForward(dim, mult = predict_head_expansion)
+        )
+
+        if predict_next_teacher:
+            self.next_projector = SelfPredictRepresentation(dim, dim_action = dim, expansion_factor = predict_head_expansion)
+
+        self.register_buffer('zero', tensor(0.), persistent = False)
+
+    def update_teacher(self):
+        self.teacher.update()
+
+    def forward(
+        self,
+        x,
+        loss_weight_scale = 1.,
+        use_ema = False,
+        **kwargs
+    ):
+        inp, target = x[:, :-1], x[:, 1:]
+
+        if not self.training:
+            eval_net = self.teacher.ema_model if use_ema else self.student.net
+            loss = ar_cross_entropy(eval_net(inp, **kwargs), target, mask_id = self.mask_id)
+            return loss, LossBreakdown(loss, self.zero, None)
+
+        # clean AR generative pass (zero train-inference gap)
+
+        student_loss = ar_cross_entropy(self.student.net(inp, **kwargs), target, mask_id = self.mask_id)
+
+        eff_weight = self.rep_loss_weight * loss_weight_scale
+        if not self.has_ssl_loss or eff_weight <= 0.:
+            return student_loss, LossBreakdown(student_loss, self.zero, None)
+
+        # dual-rate coupled masking
+
+        student_mask, teacher_mask = sample_dual_rate_masks(
+            inp.shape,
+            max_mask_prob = self.max_mask_prob,
+            mask_ratio = self.mask_ratio,
+            device = x.device,
+            teacher_clean = self.predict_next_teacher
+        )
+
+        student_inp, student_kv_mask = corrupt_tokens(inp, student_mask, self.mask_id)
+        teacher_inp, teacher_kv_mask = corrupt_tokens(inp, teacher_mask, self.mask_id)
+
+        # early-exit masked student pass (~0.3D)
+
+        _, student_cache = self.student.net(
+            student_inp,
+            return_intermediates = True,
+            self_attn_kv_mask = student_kv_mask,
+            layers_execute_order = self.student_exec_order,
             **kwargs
         )
 
-        if not self.has_ssl_loss:
-            return student_loss, LossBreakdown(student_loss, self.zero, None)
+        student_rep = student_cache.layer_hiddens[-1]
 
-        # extract student representation at layer l
+        # early-exit cleaner EMA teacher pass (~0.7D)
 
-        student_hiddens = student_cache.layer_hiddens
-        student_idx = get_extraction_index(self.student_layer, self.recurrent_block, student_repeats)
-        student_rep = student_hiddens[student_idx]
-
-        # teacher pass with unmasked (cleaner) inputs
-
-        self.teacher.ema_model.train(self.teacher_has_dropout)
-
-        with torch.no_grad():
-            teacher_inp = x if self.predict_next_teacher else x[:, :-1]
-
+        with torch.no_grad(), temp_eval(self.teacher.ema_model):
             _, teacher_cache = self.teacher.ema_model(
-                teacher_inp,
+                x if self.predict_next_teacher else teacher_inp,
                 return_intermediates = True,
-                repeat_blocks = teacher_repeat_blocks
+                self_attn_kv_mask = None if self.predict_next_teacher else teacher_kv_mask,
+                layers_execute_order = self.teacher_exec_order
             )
 
-            teacher_hiddens = teacher_cache.layer_hiddens
-            teacher_idx = get_extraction_index(self.teacher_layer, self.recurrent_block, teacher_repeats)
-            teacher_rep = teacher_hiddens[teacher_idx]
+            teacher_rep = teacher_cache.layer_hiddens[-1]
 
-        # cosine similarity representation loss
+        # representation alignment loss
 
-        student_rep = student_rep[:, :-1]
+        student_pred = self.projector(student_rep)
+        teacher_rep_curr = teacher_rep[:, :-1] if self.predict_next_teacher else teacher_rep
 
-        # prediction head
-
-        student_pred = self.student_predict_head(student_rep)
-
-        # teacher_rep is length n if predict_next_teacher else n - 1
-
-        teacher_rep_current = teacher_rep[:, :-1] if self.predict_next_teacher else teacher_rep
-        ssl_loss = self.loss_fn(student_pred, teacher_rep_current)
-
+        ssl_loss = self.loss_fn(student_pred, teacher_rep_curr)
         ssl_loss_next = None
 
         if self.predict_next_teacher:
-            teacher_rep_next = teacher_rep[:, 1:]
+            next_token_embed = self.student.net.token_emb(target)
+            student_pred_next = self.next_projector(student_rep, next_token_embed)
 
-            # sampled token is an 'action'
+            ssl_loss_next = self.loss_fn(student_pred_next, teacher_rep[:, 1:])
+            ssl_loss = 0.5 * (ssl_loss + ssl_loss_next)
 
-            next_sampled_token_ids = x[:, 1:]
-            next_token_embed = self.student.net.token_emb(next_sampled_token_ids)
-
-            # student predicts the teacher representation based off current representation + sampled action
-
-            student_pred_next = self.student_predict_next_head(student_rep, next_token_embed)
-
-            ssl_loss_next = self.loss_fn(student_pred_next, teacher_rep_next)
-
-            ssl_loss = (ssl_loss + ssl_loss_next) / 2
-
-        total_loss = student_loss + self.rep_loss_weight * ssl_loss
-
+        total_loss = student_loss + eff_weight * ssl_loss
         return total_loss, LossBreakdown(student_loss, ssl_loss, ssl_loss_next)
 
 # data helpers
@@ -393,11 +395,8 @@ def cycle(loader):
         for data in loader:
             yield data
 
-def decode_token(token):
-    return str(chr(max(32, token)))
-
 def decode_tokens(tokens):
-    return ''.join(list(map(decode_token, tokens)))
+    return ''.join(chr(max(32, min(126, int(t)))) for t in tokens)
 
 class TextSamplerDataset(Dataset):
     def __init__(self, data, seq_len):
@@ -407,60 +406,90 @@ class TextSamplerDataset(Dataset):
 
     def __getitem__(self, index):
         rand_start = torch.randint(0, self.data.size(0) - self.seq_len - 1, (1,))
-        full_seq = self.data[rand_start: rand_start + self.seq_len + 1].long()
-        return full_seq
+        return self.data[rand_start: rand_start + self.seq_len + 1].long()
 
     def __len__(self):
         return self.data.size(0) // self.seq_len
 
-# training function
+def make_val_windows(val_data: Tensor, seq_len: int, num_windows = 256) -> Tensor:
+    starts = torch.linspace(0, val_data.numel() - seq_len - 1, steps = num_windows).long()
+    offsets = torch.arange(seq_len + 1, dtype = torch.long)
+    return val_data[starts[:, None] + offsets[None, :]].long()
+
+@torch.no_grad()
+def evaluate_val_bpc(ssl_wrapper: Module, val_windows: Tensor, device: torch.device, batch_size = 32):
+    ssl_wrapper.eval()
+    online_loss = ema_loss = 0.
+    chunks = val_windows.split(batch_size)
+
+    for chunk in chunks:
+        chunk = chunk.to(device)
+        online_loss += ssl_wrapper(chunk, use_ema = False)[0].item()
+        ema_loss += ssl_wrapper(chunk, use_ema = True)[0].item()
+
+    n = len(chunks)
+    return (online_loss / n) / LN2, (ema_loss / n) / LN2
+
+# training
 
 def train(
-    num_batches = 2000,
-    batch_size = 4,
+    num_batches = 1000,
+    batch_size = 16,
     gradient_accumulate_every = 4,
-    learning_rate = 1e-4,
-    validate_every = 100,
+    learning_rate = 1.5e-3,
+    weight_decay = 1e-2,
+    validate_every = 200,
     generate_every = 500,
     generate_length = 256,
     seq_len = 256,
-    mask_ratio = 0.15,
-    ema_beta = 0.999,
-    rep_loss_weight = 0.1,
-    student_layer = 1,
-    teacher_layer = 3,
+    dim = 384,
+    depth = 8,
+    heads = 6,
+    attn_flash = True,
+    mask_ratio = 0.25,
+    max_mask_prob = 0.5,
+    ema_beta = 0.99,
+    rep_loss_weight = 0.3,
+    cosine_decay_rep_weight = True,
+    student_layer = 0.3,
+    teacher_layer = 0.7,
     predict_next_teacher = False,
     predict_head_expansion = 4,
     use_ssl = True,
+    use_mask_token = True,
     distill_type = 'cosine',
-    use_self_attn_kv_mask = True,
-    use_asymmetric_dropout = False,
-    student_dropout_rate = 0.,
-    teacher_dropout_rate = 0.,
-    teacher_extra_repeats = 1,
-    student_recurrent_block_repeat_max = 3,
-    recurrent_block = None
+    mixed_precision = None,
+    seed = 42
 ):
+    torch.manual_seed(seed)
+    random.seed(seed)
+
     # accelerator
 
-    accelerator = Accelerator()
-    device = accelerator.device
+    if not exists(mixed_precision):
+        mixed_precision = 'bf16' if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else 'no'
 
-    # rep loss weight
+    accelerator = Accelerator(mixed_precision = mixed_precision)
+    device = accelerator.device
 
     if not use_ssl:
         rep_loss_weight = 0.
 
-    # model
+    # model (reserve token 256 as [MASK] when use_mask_token is enabled)
+
+    num_tokens = 256
+    mask_id = num_tokens if use_mask_token else None
 
     student = TransformerWrapper(
-        num_tokens = 256,
-        max_seq_len = seq_len,
+        num_tokens = num_tokens + (1 if exists(mask_id) else 0),
+        max_seq_len = seq_len + 1,
+        use_abs_pos_emb = False,
         attn_layers = Decoder(
-            dim = 512,
-            depth = 6,
-            heads = 8,
-            rotary_pos_emb = True
+            dim = dim,
+            depth = depth,
+            heads = heads,
+            rotary_pos_emb = True,
+            attn_flash = attn_flash
         )
     )
 
@@ -471,37 +500,25 @@ def train(
     if distill_type == 'cosine':
         ssl_wrapper = SelfMaskedRepTraining(
             student,
+            mask_id = mask_id,
             mask_ratio = mask_ratio,
+            max_mask_prob = max_mask_prob,
             ema_beta = ema_beta,
             rep_loss_weight = rep_loss_weight,
             student_layer = student_layer,
             teacher_layer = teacher_layer,
             predict_next_teacher = predict_next_teacher,
-            predict_head_expansion = predict_head_expansion,
-            use_self_attn_kv_mask = use_self_attn_kv_mask,
-            use_asymmetric_dropout = use_asymmetric_dropout,
-            student_dropout_rate = student_dropout_rate,
-            teacher_dropout_rate = teacher_dropout_rate,
-            teacher_extra_repeats = teacher_extra_repeats,
-            student_recurrent_block_repeat_max = student_recurrent_block_repeat_max,
-            recurrent_block = recurrent_block
+            predict_head_expansion = predict_head_expansion
         )
-    elif distill_type == 'reverse_kl':
+    else:
         ssl_wrapper = SelfDistilledTraining(
             student,
+            mask_id = mask_id,
             mask_ratio = mask_ratio,
+            max_mask_prob = max_mask_prob,
             ema_beta = ema_beta,
-            kl_loss_weight = rep_loss_weight,
-            use_self_attn_kv_mask = use_self_attn_kv_mask,
-            use_asymmetric_dropout = use_asymmetric_dropout,
-            student_dropout_rate = student_dropout_rate,
-            teacher_dropout_rate = teacher_dropout_rate,
-            teacher_extra_repeats = teacher_extra_repeats,
-            student_recurrent_block_repeat_max = student_recurrent_block_repeat_max,
-            recurrent_block = recurrent_block
+            kl_loss_weight = rep_loss_weight
         )
-
-    ssl_wrapper = accelerator.prepare(ssl_wrapper)
 
     # enwik8 data
 
@@ -512,91 +529,84 @@ def train(
 
     train_dataset = TextSamplerDataset(data_train, seq_len)
     val_dataset = TextSamplerDataset(data_val, seq_len)
+    val_windows = make_val_windows(data_val, seq_len)
 
     train_loader = DataLoader(train_dataset, batch_size = batch_size, drop_last = True)
-    val_loader = DataLoader(val_dataset, batch_size = batch_size, drop_last = True)
 
-    # optimizer
+    # optimizer & schedule
 
-    optim = torch.optim.Adam(trainable_parameters(ssl_wrapper), lr = learning_rate)
+    params = list(trainable_parameters(ssl_wrapper))
+    optim = torch.optim.AdamW(params, lr = learning_rate, weight_decay = weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optim, T_max = num_batches, eta_min = 5e-5)
 
-    train_loader, val_loader, optim = accelerator.prepare(train_loader, val_loader, optim)
-
+    ssl_wrapper, train_loader, optim, scheduler = accelerator.prepare(ssl_wrapper, train_loader, optim, scheduler)
     train_loader = cycle(train_loader)
-    val_loader = cycle(val_loader)
 
     # training loop
 
-    pbar = tqdm(range(num_batches), mininterval = 10., desc = 'training')
-
-    for i in pbar:
+    for i in tqdm(range(num_batches), mininterval = 10., desc = 'training'):
         step = i + 1
+        frac = i / max(1, num_batches - 1)
+        weight_scale = 0.5 * (1. + math.cos(math.pi * frac)) if cosine_decay_rep_weight else 1.
 
         ssl_wrapper.train()
 
         total_loss = 0.
-
         total_breakdown = defaultdict(float)
 
-        for __ in range(gradient_accumulate_every):
+        for _ in range(gradient_accumulate_every):
             seq = next(train_loader)
 
-            loss, breakdown = ssl_wrapper(seq)
+            loss, breakdown = ssl_wrapper(seq, loss_weight_scale = weight_scale)
 
             for k, v in breakdown._asdict().items():
-                if not exists(v) or not is_tensor(v):
-                    continue
-                total_breakdown[k] += v.item() / gradient_accumulate_every
+                if exists(v) and is_tensor(v):
+                    total_breakdown[k] += v.item() / gradient_accumulate_every
 
             loss = loss / gradient_accumulate_every
-
             accelerator.backward(loss)
-
             total_loss += loss.item()
 
-        breakdown_str = ' | '.join(f"{k}: {v:.3f}" for k, v in total_breakdown.items())
+        breakdown_str = ' | '.join(f'{k}: {v:.3f}' for k, v in total_breakdown.items())
         accelerator.print(f'{i}: loss: {total_loss:.3f} | {breakdown_str}')
 
-        accelerator.clip_grad_norm_(trainable_parameters(ssl_wrapper), 0.5)
+        accelerator.clip_grad_norm_(params, 1.0)
         optim.step()
+        scheduler.step()
         optim.zero_grad()
-
-        # teacher update
 
         accelerator.unwrap_model(ssl_wrapper).update_teacher()
 
         # validation
 
-        if divisible_by(step, validate_every):
-            ssl_wrapper.eval()
-            with torch.no_grad():
-                seq = next(val_loader)
-                loss, _ = ssl_wrapper(seq)
-
-                accelerator.print(f'validation loss: {loss.item():.3f}')
+        if divisible_by(step, validate_every) or step == num_batches:
+            val_bpc_onl, val_bpc_ema = evaluate_val_bpc(
+                accelerator.unwrap_model(ssl_wrapper),
+                val_windows,
+                device = device,
+                batch_size = max(32, batch_size)
+            )
+            accelerator.print(f'step {step} | val bpc (online): {val_bpc_onl:.4f} | val bpc (ema): {val_bpc_ema:.4f}')
 
         # generation
 
         if divisible_by(step, generate_every) and accelerator.is_main_process:
-            ssl_wrapper.eval()
-
-            # unwrapped student used for generation
-
-            unwrapped_student = accelerator.unwrap_model(ssl_wrapper).student
+            unwrapped = accelerator.unwrap_model(ssl_wrapper)
+            unwrapped.eval()
 
             inp = random.choice(val_dataset)[:-1]
-            prime = decode_tokens(inp.cpu().numpy())
+            accelerator.print(f'\n{decode_tokens(inp.cpu().numpy())} \n\n {"*" * 100}')
 
-            accelerator.print(f'\n{prime} \n\n {"*" * 100}')
+            gen_wrapper = AutoregressiveWrapper(unwrapped.teacher.ema_model)
 
-            sample = unwrapped_student.generate(
+            sample = gen_wrapper.generate(
                 prompts = inp.unsqueeze(0).to(device),
                 seq_len = generate_length,
-                cache_kv = True
+                cache_kv = True,
+                filter_logits_fn = lambda logits, thres = 0.9: top_p(mask_logits(logits, mask_id), thres = thres)
             )
 
-            output_str = decode_tokens(sample[0].cpu().numpy())
-            accelerator.print(f'{output_str}\n')
+            accelerator.print(f'{decode_tokens(sample[0].cpu().numpy())}\n')
 
 if __name__ == '__main__':
     fire.Fire(train)
