@@ -12,11 +12,29 @@ from x_transformers.x_transformers import (
     TransformerWrapper,
     ViTransformerWrapper,
     TransformerBlock,
-    EuclideanLinear,
-    MinkowskiLinear,
     layer_schedule,
     variable_width_schedule,
     default_device
+)
+
+from x_transformers.spaces import (
+    euclidean_dist,
+    minkowski_dist,
+    minkowski_sim,
+    get_distance_backend,
+    set_distance_backend,
+    use_distance_backend,
+    TokenEmbedding,
+    HypersphericalEmbedding,
+    EuclideanEmbedding,
+    MinkowskiEmbedding,
+    MetricLinear,
+    HypersphericalLinear,
+    EuclideanLinear,
+    MinkowskiLinear,
+    EmbeddingSpace,
+    SPACES,
+    register_space
 )
 
 from x_transformers.autoregressive_wrapper import AutoregressiveWrapper

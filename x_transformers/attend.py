@@ -33,6 +33,13 @@ from x_transformers.triton_flash import (
     triton_flash_attention,
     triton_lucid_attention
 )
+from x_transformers.spaces import (
+    qk_dot_and_norms,
+    qk_l2_dist_squared,
+    minkowski_hyp_term,
+    qk_minkowski_sim,
+    augment_l2_distance_qk
+)
 
 # constants
 
@@ -150,49 +157,6 @@ def selective_attn(
     gate = gate.cumsum(dim = -2)
 
     return sim - rearrange(gate, 'b i j -> b 1 i j')
-
-# alternative distance functions
-
-def qk_dot_and_norms(q, k):
-    qf, kf = q.float(), k.float()
-    is_mqa = kf.ndim == 3
-    kv_eq = 'b j d' if is_mqa else 'b h j d'
-    dot = einsum(f'b h i d, {kv_eq} -> b h i j', qf, kf)
-
-    q_sq = rearrange(qf.square().sum(dim = -1), 'b h i -> b h i 1')
-    k_sq = rearrange(kf.square().sum(dim = -1), 'b j -> b 1 1 j' if is_mqa else 'b h j -> b h 1 j')
-    return dot, q_sq, k_sq
-
-def qk_l2_dist_squared(q, k):
-    dot, q_sq, k_sq = qk_dot_and_norms(q, k)
-    return (q_sq + k_sq - 2. * dot).to(q.dtype)
-
-def minkowski_hyp_term(x_sq, y_sq, curvature):
-    u_x = (1. + curvature * x_sq).sqrt()
-    u_y = (1. + curvature * y_sq).sqrt()
-    return (x_sq + y_sq + curvature * x_sq * y_sq) / (1. + u_x * u_y)
-
-def qk_minkowski_sim(q, k, curvature):
-    dot, q_sq, k_sq = qk_dot_and_norms(q, k)
-
-    if torch.is_tensor(curvature):
-        c = curvature.float()
-        c = rearrange(c, 'h -> 1 h 1 1') if (c.ndim == 1 and c.shape[0] > 1) else c.reshape(1, 1, 1, 1)
-    else:
-        c = float(curvature)
-
-    hyp_term = minkowski_hyp_term(q_sq, k_sq, c)
-    return (dot - hyp_term).to(q.dtype)
-
-def augment_l2_distance_qk(q, k):
-    k_norm_sq = k.float().square().sum(dim = -1, keepdim = True).to(k.dtype)
-    k = pad_right_at_dim(k, 1, value = -1.)
-    k = cat((k, k_norm_sq), dim = -1)
-
-    q_norm_sq = q.float().square().sum(dim = -1, keepdim = True).to(q.dtype)
-    q = cat((2 * q, q_norm_sq), dim = -1)
-    q = pad_right_at_dim(q, 1, value = -1.)
-    return q, k
 
 # one-hot straight through softmax
 

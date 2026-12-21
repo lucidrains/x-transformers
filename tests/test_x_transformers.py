@@ -6,7 +6,8 @@ from torch import nn
 from torch.nn import Module
 import torch.nn.functional as F
 
-from einops import rearrange
+from einops import rearrange, reduce
+from torch_einops_utils import trainable_parameters
 
 from x_transformers.x_transformers import (
     XTransformer,
@@ -39,6 +40,10 @@ def with_seed(seed):
             return fn(*args, **kwargs)
         return inner
     return decorator
+
+def assert_all_grads_finite(target):
+    tensors = trainable_parameters(target) if isinstance(target, Module) else target
+    assert all(exists(t.grad) and torch.isfinite(t.grad).all() for t in tensors)
 
 def test_disable_autocast_uses_tensor_device():
     @disable_autocast
@@ -4768,7 +4773,7 @@ def test_lucid_attend(lucid_beta, chunk_size, polar_pos_emb):
     logits.sum().backward()
 
     shape(logits, 'b n d', b = 2, n = 36, d = 64)
-    assert all(exists(p.grad) and torch.isfinite(p.grad).all() for p in model.parameters())
+    assert_all_grads_finite(model)
 
     # cached vs uncached decode equivalence (1-token steps + multi-token chunk)
 
@@ -4830,7 +4835,7 @@ def test_custom_value_preconditioner():
     )
     logits = model_rbf(tokens)
     logits.sum().backward()
-    assert all(exists(p.grad) and torch.isfinite(p.grad).all() for p in model_rbf.parameters())
+    assert_all_grads_finite(model_rbf)
 
     model_rbf.eval()
     with torch.no_grad():
@@ -4854,7 +4859,7 @@ def test_custom_value_preconditioner():
         attn_layers = Decoder(dim = 64, depth = 2, heads = 4, rotary_pos_emb = True, attn_value_preconditioner = neumann, verbose = False)
     )
     model_fn(tokens).sum().backward()
-    assert all(exists(p.grad) and torch.isfinite(p.grad).all() for p in model_fn.parameters())
+    assert_all_grads_finite(model_fn)
 
     model_fn.eval()
     with torch.no_grad():
@@ -4884,7 +4889,7 @@ def test_custom_value_preconditioner():
     assert isinstance(LucidPreconditioner(), nn.Module)
 
     enc(torch.randn(2, 16, 64)).sum().backward()
-    assert all(exists(p.alpha.grad) and torch.isfinite(p.alpha.grad).all() for p in preconds)
+    assert_all_grads_finite(p.alpha for p in preconds)
 
 def test_custom_flash_fn(monkeypatch):
     import x_transformers.mps_flash as mps_flash_mod
@@ -4923,7 +4928,7 @@ def test_custom_flash_fn(monkeypatch):
         out_plugged.sum().backward()
 
         assert torch.allclose(out_eager, out_plugged, atol = 1e-5)
-        assert all(exists(p.grad) and torch.isfinite(p.grad).all() for p in plugged.parameters())
+        assert_all_grads_finite(plugged)
 
         if name != 'sdpa':
             assert calls == [name, name]
@@ -5062,7 +5067,7 @@ def test_euclidean_and_minkowski_logits(head_kwargs):
     assert torch.isfinite(logits).all()
 
     logits.sum().backward()
-    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters() if p.requires_grad)
+    assert_all_grads_finite(model)
 
     # verify MinkowskiLinear smoothly converges to EuclideanLinear as c -> 0+
 
@@ -5074,3 +5079,398 @@ def test_euclidean_and_minkowski_logits(head_kwargs):
 
     h = torch.randn(4, 32)
     assert torch.allclose(mink(h), euc(h), atol = 1e-4, rtol = 1e-4)
+
+def test_minkowski_embedding_maps():
+    from x_transformers import EuclideanEmbedding, MinkowskiEmbedding
+    from x_transformers.spaces import expmap_0_spatial, logmap_0_spatial
+
+    tangent = torch.randn(4, 32) * 0.5
+    assert torch.allclose(logmap_0_spatial(expmap_0_spatial(tangent, 2.0), 2.0), tangent, atol = 1e-5, rtol = 1e-5)
+
+    for mode in ('expmap', 'logmap'):
+        euc_emb = EuclideanEmbedding(32, 16)
+        mink_emb = MinkowskiEmbedding(32, 16, mode = mode, curvature = 1e-5, curvature_eps = 1e-8)
+        with torch.no_grad():
+            mink_emb.emb.weight.copy_(euc_emb.emb.weight)
+
+        ids = torch.randint(0, 16, (2, 8))
+        assert torch.allclose(mink_emb(ids), euc_emb(ids), atol = 1e-4, rtol = 1e-4)
+
+@param('space_kwargs', (
+    dict(hyperspherical_embed = True),
+    dict(hyperspherical_logits = True, logits_head_kwargs = dict(bias = True)),
+    dict(euclidean_embed = True),
+    dict(minkowski_embed = True),
+    dict(minkowski_embed = True, embed_kwargs = dict(mode = 'expmap', curvature = 2., learned_curvature = True)),
+    dict(minkowski_embed = True, embed_kwargs = dict(mode = 'logmap', curvature = 2., learned_curvature = True)),
+    dict(embed_space = 'hyperspherical', logit_space = 'euclidean'),
+    dict(embed_space = 'minkowski', embed_kwargs = dict(mode = 'expmap'), logit_space = 'euclidean', logits_head_kwargs = dict(squared = True)),
+    dict(minkowski_embed = True, embed_kwargs = dict(mode = 'logmap', curvature = 0.5), minkowski_logits = True, logits_head_kwargs = dict(curvature = 2., squared = True)),
+))
+def test_custom_embedding_and_logit_spaces(space_kwargs):
+    from x_transformers import SPACES
+
+    model = TransformerWrapper(
+        num_tokens = 64,
+        max_seq_len = 16,
+        attn_layers = Decoder(dim = 32, depth = 2, heads = 4, rotary_pos_emb = True),
+        **space_kwargs
+    )
+
+    assert isinstance(model.token_emb, SPACES[model.embed_space].embed_cls)
+    expected_logits_cls = nn.Linear if model.logit_space == 'linear' else SPACES[model.logit_space].logits_cls
+    assert isinstance(model.to_logits, expected_logits_cls)
+
+    logits = model(torch.randint(0, 64, (2, 10)))
+    assert logits.shape == (2, 10, 64)
+    assert torch.isfinite(logits).all()
+
+    logits.sum().backward()
+    assert_all_grads_finite(model)
+
+@param('tied_kwargs', (
+    dict(hyperspherical_embed = True),
+    dict(hyperspherical_logits = True, logits_head_kwargs = dict(bias = True)),
+    dict(embed_space = 'hyperspherical'),
+    dict(euclidean_embed = True),
+    dict(euclidean_logits = True, logits_head_kwargs = dict(squared = True)),
+    dict(minkowski_embed = True),
+    dict(minkowski_embed = True, embed_kwargs = dict(mode = 'expmap', curvature = 2., learned_curvature = True), logits_head_kwargs = dict(squared = True)),
+    dict(minkowski_embed = True, embed_kwargs = dict(mode = 'logmap', curvature = 2., learned_curvature = True)),
+    dict(minkowski_logits = True, logits_head_kwargs = dict(curvature = 2., learned_curvature = True, squared = True)),
+    dict(embed_space = 'minkowski', logit_space = 'minkowski', embed_kwargs = dict(curvature = 2., mode = 'expmap'), logits_head_kwargs = dict(curvature = 2., squared = False)),
+    dict(custom_space = 'hyperspherical'),
+    dict(custom_space = 'euclidean', logits_head_kwargs = dict(squared = True)),
+    dict(custom_space = 'minkowski', logits_head_kwargs = dict(squared = True)),
+))
+def test_tied_embedding_mirrors_space(tied_kwargs):
+    from copy import deepcopy
+    from x_transformers import SPACES
+
+    kwargs = dict(tied_kwargs, tie_embedding = True)
+    custom = kwargs.pop('custom_space', None)
+
+    if exists(custom):
+        emb_extra = dict(mode = 'expmap', curvature = 2., learned_curvature = True) if custom == 'minkowski' else dict()
+        kwargs['token_emb'] = SPACES[custom].embed_cls(32, 64, **emb_extra)
+
+    model = TransformerWrapper(
+        num_tokens = 64,
+        max_seq_len = 16,
+        attn_layers = Decoder(dim = 32, depth = 2, heads = 4, rotary_pos_emb = True),
+        **kwargs
+    )
+
+    space = model.embed_space
+    entry = SPACES[space]
+
+    assert space == model.logit_space
+    assert model.tie_embedding
+    assert isinstance(model.token_emb, entry.embed_cls)
+    assert isinstance(model.to_logits, entry.logits_cls)
+    assert not exists(model.to_logits.weight)
+
+    if space == 'hyperspherical':
+        assert torch.allclose(model.token_emb.embedding_weight().norm(dim = -1), torch.ones(64), atol = 1e-5)
+    elif space == 'minkowski':
+        assert not exists(model.to_logits.raw_curvature)
+        assert torch.allclose(model.to_logits.curvature, model.token_emb.curvature)
+
+    # verify logits match a standalone head using token_emb.embedding_weight()
+
+    hidden = torch.randn(2, 6, 32)
+    with torch.no_grad():
+        if space == 'hyperspherical':
+            ref_kwargs = dict(bias = exists(model.to_logits.bias))
+        else:
+            ref_kwargs = dict(squared = model.to_logits.squared)
+            if space == 'minkowski':
+                ref_kwargs['curvature'] = model.token_emb.curvature.item()
+
+        ref = entry.logits_cls(32, 64, **ref_kwargs)
+        ref.weight.copy_(model.token_emb.embedding_weight())
+        ref.scale.copy_(model.to_logits.scale)
+        if exists(ref.bias):
+            ref.bias.copy_(model.to_logits.bias)
+
+        assert torch.allclose(model.to_logits(hidden), ref(hidden), atol = 1e-5, rtol = 1e-5)
+
+    # verify gradients, non-duplicated state_dict, and deepcopy independence
+
+    logits = model(torch.randint(0, 64, (2, 10)))
+    assert logits.shape == (2, 10, 64)
+    assert torch.isfinite(logits).all()
+
+    logits.sum().backward()
+    assert_all_grads_finite(model)
+
+    state = model.state_dict()
+    assert 'to_logits.weight' not in state and 'to_logits.raw_curvature' not in state
+
+    cloned = deepcopy(model)
+    cloned.load_state_dict(state)
+    with torch.no_grad():
+        cloned.token_emb.emb.weight.add_(1.0)
+        assert not torch.allclose(cloned.to_logits(hidden), model.to_logits(hidden))
+
+def test_register_poincare_space():
+    import math
+    from x_transformers import TokenEmbedding, MetricLinear, SPACES, register_space
+
+    dec = lambda: Decoder(dim = 32, depth = 2, heads = 4, rotary_pos_emb = True)
+
+    # custom Poincare ball B^d_c space via TokenEmbedding + MetricLinear
+
+    def poincare_expmap_0(tangent, curvature, eps = 1e-5):
+        sqrt_c = math.sqrt(curvature)
+        norm = tangent.norm(dim = -1, keepdim = True).clamp(min = eps)
+        radius = torch.tanh(sqrt_c * norm).clamp(max = 1. - eps)
+        return (radius / (sqrt_c * norm)) * tangent
+
+    def poincare_dist(x, y, curvature, eps = 1e-6):
+        x_sq = reduce(x.square(), '... d -> ... 1', 'sum')
+        y_sq = reduce(y.square(), 'n d -> n', 'sum')
+        sq_diff = (x_sq + y_sq - 2. * F.linear(x, y)).clamp(min = 0.)
+        denom = ((1. - curvature * x_sq) * (1. - curvature * y_sq)).clamp(min = eps)
+        return (2. / math.sqrt(curvature)) * torch.asinh(((curvature * sq_diff / denom) + eps).sqrt())
+
+    class PoincareLinear(MetricLinear):
+        space = 'poincare'
+
+        def __init__(self, dim, dim_out, *, curvature = 1., **kwargs):
+            super().__init__(dim, dim_out, **kwargs)
+            self.curvature = curvature
+            self.input_scale = dim ** -0.5
+
+        def score(self, hidden, weight):
+            x_ball = poincare_expmap_0(hidden * self.input_scale, self.curvature)
+            w_ball = weight if exists(self.weight_fn) else poincare_expmap_0(weight, self.curvature)
+            return -poincare_dist(x_ball, w_ball, self.curvature)
+
+    class PoincareEmbedding(TokenEmbedding):
+        space = 'poincare'
+        tied_logits_cls = PoincareLinear
+
+        def __init__(self, dim, num_tokens, *, curvature = 1.):
+            super().__init__(dim, num_tokens, init_std = dim ** -0.5)
+            self.curvature = curvature
+            self.init_()
+
+        def embedding_weight(self):
+            return poincare_expmap_0(self.emb.weight, self.curvature)
+
+        def to_tied_logits(self, dim, logits_dim, *, scale = None, **kwargs):
+            return super().to_tied_logits(dim, logits_dim, scale = scale, curvature = self.curvature, **kwargs)
+
+        def forward(self, token_ids):
+            return poincare_expmap_0(self.emb(token_ids.long()), self.curvature)
+
+    register_space('poincare', PoincareEmbedding, PoincareLinear, shared_tied_kwargs = ('curvature',))
+    try:
+        tied = TransformerWrapper(
+            num_tokens = 64,
+            max_seq_len = 16,
+            attn_layers = dec(),
+            embed_space = 'poincare',
+            tie_embedding = True,
+            logits_head_kwargs = dict(curvature = 2.)
+        )
+        assert isinstance(tied.token_emb, PoincareEmbedding)
+        assert isinstance(tied.to_logits, PoincareLinear)
+        assert tied.token_emb.curvature == 2.
+        assert tied.to_logits.curvature == 2.
+        assert not exists(tied.to_logits.weight)
+        assert (2. * reduce(tied.token_emb.embedding_weight().square(), 'n d -> n', 'sum') < 1.).all()
+
+        out = tied(torch.randint(0, 64, (2, 8)))
+        assert out.shape == (2, 8, 64)
+        assert torch.isfinite(out).all()
+
+        out.sum().backward()
+        assert_all_grads_finite(tied)
+
+        untied = TransformerWrapper(
+            num_tokens = 64,
+            max_seq_len = 16,
+            attn_layers = dec(),
+            embed_space = 'poincare',
+            logit_space = 'poincare'
+        )
+        assert exists(untied.to_logits.weight)
+        assert torch.isfinite(untied(torch.randint(0, 64, (2, 8)))).all()
+    finally:
+        SPACES.pop('poincare', None)
+
+def test_tied_space_conflicts_and_wrappers():
+    from x_transformers import MinkowskiEmbedding
+    from x_transformers.full_bandwidth import FullBandwidth
+
+    dec = lambda: Decoder(dim = 32, depth = 2, heads = 4, rotary_pos_emb = True)
+
+    # conflicting spaces, curvatures, or mismatched emb_dim under tie_embedding must raise
+
+    for bad_kwargs in (
+        dict(minkowski_embed = True, euclidean_logits = True),
+        dict(hyperspherical_embed = True, euclidean_logits = True),
+        dict(minkowski_embed = True, minkowski_logits = True, embed_kwargs = dict(curvature = 1.), logits_head_kwargs = dict(curvature = 2.)),
+        dict(token_emb = MinkowskiEmbedding(32, 64, curvature = 1.), logits_head_kwargs = dict(curvature = 2.)),
+        dict(emb_dim = 16, minkowski_embed = True),
+    ):
+        with pytest.raises(AssertionError):
+            TransformerWrapper(num_tokens = 64, max_seq_len = 16, attn_layers = dec(), tie_embedding = True, **bad_kwargs)
+
+    # FullBandwidth with tied non-linear spaces
+
+    for space_name in ('hyperspherical', 'euclidean', 'minkowski'):
+        net = TransformerWrapper(
+            num_tokens = 32,
+            max_seq_len = 16,
+            post_emb_norm = True,
+            attn_layers = Decoder(dim = 32, depth = 2, heads = 4, depth_scale_residual = True),
+            embed_space = space_name,
+            tie_embedding = True
+        )
+        loss = FullBandwidth(net, temporal_parallel_passes = 2)(torch.randint(0, 32, (2, 8)))
+        assert torch.isfinite(loss)
+        loss.backward()
+
+    # XTransformer tie_token_emb with tied linear, hyperspherical, and minkowski spaces
+
+    for space_name in ('linear', 'hyperspherical', 'minkowski'):
+        xt = XTransformer(
+            dim = 32,
+            enc_num_tokens = 64, enc_depth = 1, enc_heads = 4, enc_max_seq_len = 16, enc_embed_space = space_name,
+            dec_num_tokens = 64, dec_depth = 1, dec_heads = 4, dec_max_seq_len = 16, dec_embed_space = space_name,
+            dec_tie_embedding = True, tie_token_emb = True
+        )
+        assert xt.decoder.net.token_emb is xt.encoder.token_emb
+
+        if space_name == 'linear':
+            hidden = torch.randn(2, 4, 32)
+            with torch.no_grad():
+                xt.encoder.token_emb.emb.weight.add_(1.0)
+                expected = F.linear(hidden, xt.encoder.token_emb.embedding_weight()) * xt.decoder.net.tie_embedding_scale
+                assert torch.allclose(xt.decoder.net.to_logits(hidden), expected)
+        else:
+            assert torch.allclose(xt.decoder.net.to_logits.resolved_weight(), xt.encoder.token_emb.embedding_weight())
+
+        loss = xt(torch.randint(0, 64, (2, 8)), torch.randint(0, 64, (2, 8)))
+        assert torch.isfinite(loss)
+        loss.backward()
+
+    with pytest.raises(AssertionError):
+        XTransformer(
+            dim = 32,
+            enc_num_tokens = 64, enc_depth = 1, enc_heads = 4, enc_max_seq_len = 16,
+            dec_num_tokens = 64, dec_depth = 1, dec_heads = 4, dec_max_seq_len = 16,
+            dec_minkowski_embed = True, tie_token_emb = True
+        )
+
+def test_distance_backends_and_parity(monkeypatch):
+    from x_transformers import (
+        MinkowskiLinear,
+        euclidean_dist,
+        minkowski_dist,
+        minkowski_sim,
+        get_distance_backend,
+        set_distance_backend,
+        use_distance_backend,
+        is_mps_flash_available,
+        is_triton_flash_available
+    )
+    from x_transformers.spaces import asinh_over_x, minkowski_hyp_term, qk_dot_and_norms, resolve_distance_backend
+
+    # backend selection, context manager, and env override
+
+    assert get_distance_backend() == 'auto'
+    with use_distance_backend('cpu'):
+        assert get_distance_backend() == 'cpu'
+        assert resolve_distance_backend(torch.device('cpu')) == 'cpu'
+    assert get_distance_backend() == 'auto'
+
+    monkeypatch.setenv('X_TRANSFORMERS_DISTANCE_BACKEND', 'cpu')
+    assert get_distance_backend() == 'cpu'
+    monkeypatch.delenv('X_TRANSFORMERS_DISTANCE_BACKEND')
+    set_distance_backend('auto')
+
+    devices = [torch.device('cpu')]
+    if is_mps_flash_available():
+        devices.append(torch.device('mps'))
+    if torch.cuda.is_available() and is_triton_flash_available():
+        devices.append(torch.device('cuda'))
+
+    torch.manual_seed(0)
+    x_cpu, w_cpu = torch.randn(2, 12, 32), torch.randn(24, 32)
+    q_cpu, k_cpu = torch.randn(2, 4, 10, 16), torch.randn(2, 4, 10, 16)
+    c_heads_cpu = torch.tensor([0.2, 0.8, 1.5, 3.0])
+
+    # fp64 reference for Minkowski geodesic & squared distance with learned curvature
+
+    x64 = x_cpu.double().requires_grad_(True)
+    w64 = w_cpu.double().requires_grad_(True)
+    c64 = torch.tensor(1.5, dtype = torch.float64, requires_grad = True)
+
+    x64_sq = reduce(x64.square(), '... d -> ... 1', 'sum')
+    w64_sq = reduce(w64.square(), 'n d -> n', 'sum')
+    hyp64 = minkowski_hyp_term(x64_sq, w64_sq, c64)
+    d2_64 = (2. * (hyp64 - F.linear(x64, w64))).clamp(min = 0.)
+    dl64 = (d2_64 + 1e-8).sqrt()
+    out64 = dl64 * asinh_over_x(0.5 * c64.sqrt() * dl64)
+
+    g64 = torch.randn_like(out64)
+    out64.backward(g64)
+
+    for dev in devices:
+        backends = ['torch', 'cpu']
+        if dev.type == 'mps':
+            backends.append('mps')
+        elif dev.type == 'cuda':
+            backends.append('triton')
+
+        for bk in backends:
+            x = x_cpu.clone().to(dev).requires_grad_(True)
+            w = w_cpu.clone().to(dev).requires_grad_(True)
+            c = torch.tensor(1.5, device = dev, requires_grad = True)
+
+            out = minkowski_dist(x, w, c, squared = False, backend = bk)
+            assert out.device.type == dev.type
+            out.backward(g64.float().to(dev))
+
+            assert torch.allclose(out.detach().cpu(), out64.detach().float(), atol = 2e-4, rtol = 2e-4)
+            assert torch.allclose(x.grad.cpu(), x64.grad.float(), atol = 2e-4, rtol = 2e-4)
+            assert torch.allclose(w.grad.cpu(), w64.grad.float(), atol = 2e-4, rtol = 2e-4)
+            if bk in ('mps', 'triton'):
+                assert torch.allclose(c.grad.cpu(), c64.grad.float(), atol = 1e-4, rtol = 1e-4)
+
+            mink_sq = minkowski_dist(x.detach(), w.detach(), 1.5, squared = True, backend = bk)
+            assert torch.allclose(mink_sq.cpu(), d2_64.detach().float(), atol = 2e-4, rtol = 2e-4)
+
+            euc_sq = euclidean_dist(x.detach(), w.detach(), squared = True, backend = bk)
+            euc_l2 = euclidean_dist(x.detach(), w.detach(), squared = False, backend = bk)
+            assert torch.allclose(euc_l2.square(), euc_sq + 1e-8, atol = 1e-4, rtol = 1e-4)
+
+            q = q_cpu.clone().to(dev).requires_grad_(True)
+            k = k_cpu.clone().to(dev).requires_grad_(True)
+            ch = c_heads_cpu.clone().to(dev).requires_grad_(True)
+            minkowski_sim(q, k, ch, backend = bk).sum().backward()
+            assert_all_grads_finite((q, k, ch))
+
+            sim_zero = minkowski_sim(q.detach(), k.detach(), 0., backend = bk)
+            assert torch.allclose(sim_zero, -0.5 * euclidean_dist(q.detach(), k.detach(), squared = True, backend = bk), atol = 1e-4, rtol = 1e-4)
+
+            assert euclidean_dist(x_cpu[0, 0].to(dev), w.detach(), backend = bk).shape == (24,)
+
+        # MinkowskiLinear honors forced cpu override while preserving input device
+
+        head = MinkowskiLinear(32, 24, curvature = 1.5, learned_curvature = True, distance_backend = 'cpu').to(dev)
+        h_in = x_cpu.clone().to(dev).requires_grad_(True)
+        logits = head(h_in)
+
+        assert logits.device.type == dev.type
+        assert torch.isfinite(logits).all()
+
+        logits.sum().backward()
+        assert_all_grads_finite((h_in, head.raw_curvature))
+
+    dot, q_sq, k_sq = qk_dot_and_norms(q_cpu, k_cpu)
+    assert dot.shape == (2, 4, 10, 10) and q_sq.shape == (2, 4, 10, 1) and k_sq.shape == (2, 4, 1, 10)

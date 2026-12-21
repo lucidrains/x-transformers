@@ -4133,3 +4133,241 @@ def mps_lucid_decode(
     )
 
     return plan.out, plan.y_new_out
+
+# fused pairwise distances (euclidean & minkowski)
+
+MPS_DISTANCE_SOURCE = """
+#include <metal_stdlib>
+using namespace metal;
+
+#define DIST_MODE_EUCLIDEAN_SQ   0u
+#define DIST_MODE_EUCLIDEAN      1u
+#define DIST_MODE_MINKOWSKI_SIM  2u
+#define DIST_MODE_MINKOWSKI_SQ   3u
+#define DIST_MODE_MINKOWSKI_GEOD 4u
+
+inline float asinh_over_x_f(float z) {
+    if (z < 1e-4f) return 1.0f - (z * z) * (1.0f / 6.0f);
+    return asinh(z) / z;
+}
+
+// cancellation-free form of (x_0 * y_0 - 1/c)
+inline float minkowski_hyp_f(float x_sq, float y_sq, float u_x, float u_y, float c) {
+    return (x_sq + y_sq + c * x_sq * y_sq) / (1.0f + u_x * u_y);
+}
+
+// d(hyp)/dc = -((||x||^2 - ||y||^2)^2) / (2 u_x u_y (u_x + u_y)^2)
+inline float minkowski_dh_dc_f(float x_sq, float y_sq, float u_x, float u_y) {
+    float diff = x_sq - y_sq;
+    float sum_u = u_x + u_y;
+    return -(diff * diff) / (2.0f * u_x * u_y * sum_u * sum_u);
+}
+
+// d(d_H)/dc at fixed d_L, using 4-term Taylor series for z < 0.1 to avoid 0/0 cancellation
+inline float minkowski_geod_dd_dc_f(float lorentz_dist, float z, float c, float inv_sqrt_1pz2) {
+    if (z < 0.1f) {
+        float z2 = z * z;
+        float poly = 1.0f - z2 * (0.9f - z2 * (0.80357143f - z2 * 0.72916667f));
+        return -(lorentz_dist * lorentz_dist * lorentz_dist) * (1.0f / 24.0f) * poly;
+    }
+    return (lorentz_dist / (2.0f * c)) * (inv_sqrt_1pz2 - asinh(z) / z);
+}
+
+kernel void distance_fwd(
+    device const float* dot_buf  [[buffer(0)]],
+    device const float* x_sq_buf [[buffer(1)]],
+    device const float* y_sq_buf [[buffer(2)]],
+    device const float* u_x_buf  [[buffer(3)]],
+    device const float* u_y_buf  [[buffer(4)]],
+    device const float* curv_buf [[buffer(5)]],
+    device float*       out_buf  [[buffer(6)]],
+    constant ulong4&    dims     [[buffer(7)]],
+    constant float4&    params   [[buffer(8)]],
+    uint2 gid                    [[thread_position_in_grid]]
+) {
+    ulong M = dims.x, N = dims.y;
+    uint mode = (uint)dims.z;
+    ulong idx = gid.x, b = gid.y, MN = M * N;
+    if (idx >= MN) return;
+
+    ulong i = idx / N;
+    ulong j = idx - i * N;
+    ulong base_mn = b * MN + idx;
+
+    float dot = dot_buf[base_mn];
+    float x_sq = x_sq_buf[b * M + i];
+    float y_sq = y_sq_buf[b * N + j];
+    float eps = params.x;
+
+    float out = 0.0f;
+    if (mode == DIST_MODE_EUCLIDEAN_SQ) {
+        out = max(x_sq + y_sq - 2.0f * dot, 0.0f);
+    } else if (mode == DIST_MODE_EUCLIDEAN) {
+        out = sqrt(max(x_sq + y_sq - 2.0f * dot, 0.0f) + eps);
+    } else {
+        float c = curv_buf[b];
+        float u_x = u_x_buf[b * M + i];
+        float u_y = u_y_buf[b * N + j];
+        float hyp = minkowski_hyp_f(x_sq, y_sq, u_x, u_y, c);
+
+        if (mode == DIST_MODE_MINKOWSKI_SIM) {
+            out = dot - hyp;
+        } else {
+            float dist_sq = max(2.0f * (hyp - dot), 0.0f);
+            if (mode == DIST_MODE_MINKOWSKI_SQ) {
+                out = dist_sq;
+            } else {
+                float lorentz_dist = sqrt(dist_sq + eps);
+                float z = 0.5f * sqrt(c) * lorentz_dist;
+                out = lorentz_dist * asinh_over_x_f(z);
+            }
+        }
+    }
+
+    out_buf[base_mn] = out;
+}
+
+kernel void distance_bwd(
+    device const float* grad_out_buf [[buffer(0)]],
+    device const float* dot_buf      [[buffer(1)]],
+    device const float* x_sq_buf     [[buffer(2)]],
+    device const float* y_sq_buf     [[buffer(3)]],
+    device const float* u_x_buf      [[buffer(4)]],
+    device const float* u_y_buf      [[buffer(5)]],
+    device const float* curv_buf     [[buffer(6)]],
+    device float*       grad_dot_buf [[buffer(7)]],
+    device float*       dc_partials  [[buffer(8)]],
+    constant ulong4&    dims         [[buffer(9)]],
+    constant float4&    params       [[buffer(10)]],
+    uint2 gid                        [[thread_position_in_grid]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint  sg                         [[simdgroup_index_in_threadgroup]],
+    uint  lane                       [[thread_index_in_simdgroup]]
+) {
+    ulong M = dims.x, N = dims.y;
+    uint mode = (uint)dims.z, need_grad_c = (uint)dims.w;
+    ulong idx = gid.x, b = gid.y, MN = M * N;
+
+    float grad_c_elem = 0.0f;
+
+    if (idx < MN) {
+        ulong i = idx / N;
+        ulong j = idx - i * N;
+        ulong base_mn = b * MN + idx;
+
+        float grad_out = grad_out_buf[base_mn];
+        float dot = dot_buf[base_mn];
+        float x_sq = x_sq_buf[b * M + i];
+        float y_sq = y_sq_buf[b * N + j];
+        float eps = params.x;
+
+        // grad_neg_dot = -dL/d(x . y)
+        float grad_neg_dot = 0.0f;
+
+        if (mode == DIST_MODE_EUCLIDEAN_SQ) {
+            grad_neg_dot = (x_sq + y_sq - 2.0f * dot > 0.0f) ? (2.0f * grad_out) : 0.0f;
+        } else if (mode == DIST_MODE_EUCLIDEAN) {
+            float dist_sq = x_sq + y_sq - 2.0f * dot;
+            grad_neg_dot = (dist_sq > 0.0f) ? (grad_out / sqrt(dist_sq + eps)) : 0.0f;
+        } else {
+            float c = curv_buf[b];
+            float u_x = u_x_buf[b * M + i];
+            float u_y = u_y_buf[b * N + j];
+            float hyp = minkowski_hyp_f(x_sq, y_sq, u_x, u_y, c);
+            float dist_sq = 2.0f * (hyp - dot);
+
+            if (mode == DIST_MODE_MINKOWSKI_SIM) {
+                grad_neg_dot = -grad_out;
+            } else if (mode == DIST_MODE_MINKOWSKI_SQ) {
+                grad_neg_dot = (dist_sq > 0.0f) ? (2.0f * grad_out) : 0.0f;
+            } else {
+                float lorentz_dist = sqrt(max(dist_sq, 0.0f) + eps);
+                float z = 0.5f * sqrt(c) * lorentz_dist;
+                float inv_sqrt_1pz2 = rsqrt(1.0f + z * z);
+                grad_neg_dot = (dist_sq > 0.0f) ? (grad_out * inv_sqrt_1pz2 / lorentz_dist) : 0.0f;
+
+                if (need_grad_c) {
+                    grad_c_elem = grad_out * minkowski_geod_dd_dc_f(lorentz_dist, z, c, inv_sqrt_1pz2);
+                }
+            }
+
+            if (need_grad_c && grad_neg_dot != 0.0f) {
+                grad_c_elem += grad_neg_dot * minkowski_dh_dc_f(x_sq, y_sq, u_x, u_y);
+            }
+        }
+
+        grad_dot_buf[base_mn] = -grad_neg_dot;
+    }
+
+    if (need_grad_c) {
+        threadgroup float sg_sums[8];
+        float sg_val = simd_sum(grad_c_elem);
+        if (lane == 0u) sg_sums[sg] = sg_val;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0u) {
+            float total = simd_sum(lane < 8u ? sg_sums[lane] : 0.0f);
+            if (lane == 0u) {
+                ulong num_groups = (MN + 255ul) / 256ul;
+                dc_partials[b * num_groups + tgid.x] = total;
+            }
+        }
+    }
+}
+"""
+
+@lru_cache(maxsize = 1)
+def compile_distance_lib():
+    return torch.mps.compile_shader(MPS_DISTANCE_SOURCE)
+
+def mps_distance_fwd(
+    dot: Tensor,
+    x_sq: Tensor,
+    y_sq: Tensor,
+    u_x: Tensor,
+    u_y: Tensor,
+    curv: Tensor,
+    mode: int,
+    eps: float
+) -> Tensor:
+    batch, m, n = shape(dot, 'b m n')
+    out = torch.empty_like(dot)
+    num_groups = ceil_div(m * n, 256)
+
+    compile_distance_lib().distance_fwd(
+        dot, x_sq, y_sq, u_x, u_y, curv, out,
+        (m, n, mode, 0),
+        (float(eps), 0.0, 0.0, 0.0),
+        threads = (num_groups * 256, batch),
+        group_size = (256, 1)
+    )
+
+    return out
+
+def mps_distance_bwd(
+    grad_out: Tensor,
+    dot: Tensor,
+    x_sq: Tensor,
+    y_sq: Tensor,
+    u_x: Tensor,
+    u_y: Tensor,
+    curv: Tensor,
+    mode: int,
+    eps: float,
+    need_grad_c: bool
+) -> tuple[Tensor, Tensor | None]:
+    batch, m, n = shape(dot, 'b m n')
+    grad_dot = torch.empty_like(dot)
+    num_groups = ceil_div(m * n, 256)
+    dc_partials = torch.empty((batch, num_groups), device = dot.device, dtype = torch.float32) if need_grad_c else dot.new_empty(1)
+
+    compile_distance_lib().distance_bwd(
+        grad_out, dot, x_sq, y_sq, u_x, u_y, curv, grad_dot, dc_partials,
+        (m, n, mode, int(need_grad_c)),
+        (float(eps), 0.0, 0.0, 0.0),
+        threads = (num_groups * 256, batch),
+        group_size = (256, 1)
+    )
+
+    grad_c = dc_partials.sum(dim = -1) if need_grad_c else None
+    return grad_dot, grad_c

@@ -27,14 +27,24 @@ from x_transformers.attend import (
     pack_one,
     unpack_one,
     log_prob_from_hard_attend,
-    minkowski_hyp_term,
     default_device,
     is_mps_flash_available,
     is_triton_flash_available
 )
-from x_transformers.hyperbolic_attend import HyperbolicAttend, inv_softplus
+from x_transformers.hyperbolic_attend import HyperbolicAttend
 from x_transformers.lucid_attend import LucidAttend, LucidPreconditioner
 from x_transformers.causal_seq_cond import apply_scale_offset, SeqCondRouter
+from x_transformers.spaces import (
+    TokenEmbedding,
+    MetricLinear,
+    EuclideanLinear,
+    MinkowskiLinear,
+    EMBED_SPACE_KWARGS,
+    LOGIT_SPACE_KWARGS,
+    resolve_spaces,
+    build_token_embedding,
+    build_logits_head
+)
 
 import einx
 from einops.layers.torch import Rearrange, Reduce
@@ -404,8 +414,9 @@ def init_depth_scaled_(projection, layer_depth):
 
 # keyword argument helpers
 
-def pick_and_pop(keys, d):
-    values = tuple(d.pop(key) for key in  keys)
+def pick_and_pop(keys, d, strict = True):
+    keys = [key for key in keys if strict or key in d]
+    values = tuple(d.pop(key) for key in keys)
     return dict(zip(keys, values))
 
 def group_dict_by_key(cond, d):
@@ -478,24 +489,6 @@ def softclamp_gelu(t, value):
 
 def softclamp_silu(t, value):
     return softclamp(t, value) * t.sigmoid()
-
-# embedding
-
-class TokenEmbedding(Module):
-    def __init__(self, dim, num_tokens, l2norm_embed = False):
-        super().__init__()
-        self.l2norm_embed = l2norm_embed
-        self.emb = nn.Embedding(num_tokens, dim)
-
-    def forward(self, x):
-        token_emb = self.emb(x.long())
-        return l2norm(token_emb) if self.l2norm_embed else token_emb
-
-    def init_(self):
-        if self.l2norm_embed:
-            nn.init.normal_(self.emb.weight, std=1e-5)
-            return
-        nn.init.kaiming_normal_(self.emb.weight)
 
 # positional embeddings
 
@@ -1196,94 +1189,6 @@ def maybe_grouped_linear(dim_in, dim_out, groups = 1, bias = True, group_dim = N
         return GroupedLinear(dim_in * groups, dim_out, groups = groups, bias = bias, group_dim = group_dim)
 
     return nn.Linear(dim_in, dim_out, bias = bias)
-
-# euclidean and hyperbolic minkowski logit linears
-
-def asinh_over_x(z):
-    small = z.abs() < 1e-4
-    safe_z = torch.where(small, torch.ones_like(z), z)
-    return torch.where(small, 1. - z.square() / 6., torch.asinh(safe_z) / safe_z)
-
-class EuclideanLinear(Module):
-    def __init__(
-        self,
-        dim,
-        dim_out,
-        *,
-        squared = False,
-        bias = False,
-        learnable_scale = True,
-        init_scale = None,
-        input_scale = None,
-        eps = 1e-8
-    ):
-        super().__init__()
-        self.squared = squared
-        self.eps = eps
-        self.input_scale = default(input_scale, dim ** -0.5)
-
-        self.weight = nn.Parameter(torch.randn(dim_out, dim) * (dim ** -0.5))
-        self.bias = nn.Parameter(torch.zeros(dim_out)) if bias else None
-
-        init_scale = float(default(init_scale, (0.5 if squared else 1.) * math.sqrt(dim)))
-        self.scale = nn.Parameter(tensor(init_scale)) if learnable_scale else None
-        self.init_scale = init_scale
-
-    def compute_dist(self, x_sq, w_sq, dot):
-        dist_sq = (x_sq + w_sq - 2. * dot).clamp(min = 0.)
-        return dist_sq if self.squared else (dist_sq + self.eps).sqrt()
-
-    def forward(self, x):
-        dtype = x.dtype
-        xf, wf = x.float() * self.input_scale, self.weight.float()
-
-        x_sq = xf.square().sum(dim = -1, keepdim = True)
-        w_sq = wf.square().sum(dim = -1)
-        dist = self.compute_dist(x_sq, w_sq, F.linear(xf, wf))
-
-        scale = self.scale.float() if exists(self.scale) else self.init_scale
-        out = -scale * dist
-
-        if exists(self.bias):
-            out = out + self.bias.float()
-
-        return out.to(dtype)
-
-class MinkowskiLinear(EuclideanLinear):
-    def __init__(
-        self,
-        dim,
-        dim_out,
-        *,
-        curvature = 1.,
-        learned_curvature = False,
-        curvature_eps = 1e-6,
-        **kwargs
-    ):
-        super().__init__(dim, dim_out, **kwargs)
-        assert curvature > curvature_eps, f'curvature ({curvature}) must exceed curvature_eps ({curvature_eps})'
-
-        self.curvature_eps = curvature_eps
-        raw_curv = tensor(inv_softplus(float(curvature) - curvature_eps))
-
-        if learned_curvature:
-            self.raw_curvature = nn.Parameter(raw_curv)
-        else:
-            self.register_buffer('raw_curvature', raw_curv)
-
-    @property
-    def curvature(self):
-        return F.softplus(self.raw_curvature) + self.curvature_eps
-
-    def compute_dist(self, x_sq, w_sq, dot):
-        c = self.curvature.float()
-        dist_sq = (2. * (minkowski_hyp_term(x_sq, w_sq, c) - dot)).clamp(min = 0.)
-
-        if self.squared:
-            return dist_sq
-
-        d_l = (dist_sq + self.eps).sqrt()
-        return d_l * asinh_over_x(0.5 * c.sqrt() * d_l)
 
 # helper modules
 
@@ -4923,10 +4828,17 @@ class TransformerWrapper(Module):
         attn_pool_depth = 1,
         dim_pooled_tokens = None,
         squeeze_out_last_dim = False,
-        token_emb: TokenEmbedding | None = None,
+        embed_space: str | None = None,
+        hyperspherical_embed = False,
+        euclidean_embed = False,
+        minkowski_embed = False,
+        embed_kwargs: dict = dict(),
+        token_emb: Module | None = None,
         mixture_of_softmax = False,
         mixture_of_softmax_k = 4,
         sigsoftmax_logits = False,
+        logit_space: str | None = None,
+        hyperspherical_logits = False,
         euclidean_logits = False,
         minkowski_logits = False,
         logits_head_kwargs: dict = dict(),
@@ -4951,10 +4863,37 @@ class TransformerWrapper(Module):
 
         self.l2norm_embed = l2norm_embed
 
-        if not exists(token_emb):
-            token_emb = TokenEmbedding(emb_dim, num_tokens, l2norm_embed = l2norm_embed)
+        # embedding and logit space resolution
 
-        self.token_emb = token_emb
+        embed_space, logit_space, embed_kwargs, logits_head_kwargs = resolve_spaces(
+            embed_space = embed_space,
+            logit_space = logit_space,
+            hyperspherical_embed = hyperspherical_embed,
+            euclidean_embed = euclidean_embed,
+            minkowski_embed = minkowski_embed,
+            token_emb = token_emb,
+            hyperspherical_logits = hyperspherical_logits,
+            euclidean_logits = euclidean_logits,
+            minkowski_logits = minkowski_logits,
+            to_logits = to_logits,
+            tie_embedding = tie_embedding,
+            embed_kwargs = embed_kwargs,
+            logits_head_kwargs = logits_head_kwargs
+        )
+
+        assert not (tie_embedding and emb_dim != dim), f'emb_dim ({emb_dim}) must equal dim ({dim}) when tie_embedding is True'
+
+        self.token_emb = build_token_embedding(
+            embed_space,
+            emb_dim,
+            num_tokens,
+            l2norm_embed = l2norm_embed,
+            token_emb = token_emb,
+            embed_kwargs = embed_kwargs
+        )
+        self.embed_space = embed_space
+        self.logit_space = logit_space
+        self.tie_embedding = tie_embedding
 
         no_abs_pos_emb = max_seq_len == 0 or not (use_abs_pos_emb and not attn_layers.disable_abs_pos_emb)
 
@@ -5067,26 +5006,21 @@ class TransformerWrapper(Module):
         logits_dim = default(logits_dim, num_tokens)
 
         self.has_multiple_heads = num_output_heads > 1
+        self.tie_embedding_scale = default(tie_embedding_scale, dim ** -0.5) if (tie_embedding and logit_space == 'linear') else tie_embedding_scale
 
-        assert at_most_one_of(euclidean_logits, minkowski_logits, exists(to_logits), tie_embedding), 'choose at most one of euclidean_logits, minkowski_logits, to_logits, or tie_embedding'
-
-        if minkowski_logits:
-            to_logits_klass = partial(MinkowskiLinear, **logits_head_kwargs)
-        elif euclidean_logits:
-            to_logits_klass = partial(EuclideanLinear, **logits_head_kwargs)
-        else:
-            to_logits_klass = LinearNoBias
-
-        if return_only_embed:
-            self.to_logits = None
-        elif tie_embedding:
-            assert isinstance(token_emb, TokenEmbedding), 'can only tie embedding if using `TokenEmbedding`'
-            self.tie_embedding_scale = default(tie_embedding_scale, dim ** -0.5)
-            self.to_logits = lambda t: (t @ self.token_emb.emb.weight.t()) * self.tie_embedding_scale
-        elif num_output_heads > 1:
-            self.to_logits = ModuleList([to_logits_klass(dim, logits_dim) for _ in range(num_output_heads)])
-        else:
-            self.to_logits = to_logits_klass(dim, logits_dim) if not exists(to_logits) else to_logits
+        self.to_logits = build_logits_head(
+            logit_space,
+            dim,
+            logits_dim,
+            num_tokens = num_tokens,
+            token_emb = self.token_emb,
+            to_logits = to_logits,
+            tie_embedding = tie_embedding,
+            tie_embedding_scale = tie_embedding_scale,
+            num_output_heads = num_output_heads,
+            return_only_embed = return_only_embed,
+            logits_head_kwargs = logits_head_kwargs
+        )
 
         # add a head that predicts the embedding of the next step
 
@@ -5658,11 +5592,13 @@ class XTransformer(Module):
         enc_transformer_kwargs['num_memory_tokens'] = enc_kwargs.pop('num_memory_tokens', None)
         enc_transformer_kwargs['scaled_sinu_pos_emb'] = enc_kwargs.pop('scaled_sinu_pos_emb', False)
         enc_transformer_kwargs['use_abs_pos_emb'] = enc_kwargs.pop('use_abs_pos_emb', True)
+        enc_transformer_kwargs.update(pick_and_pop(EMBED_SPACE_KWARGS, enc_kwargs, strict = False))
 
         dec_transformer_kwargs = pick_and_pop(['num_tokens', 'max_seq_len'], dec_kwargs)
         dec_transformer_kwargs['emb_dropout'] = dec_kwargs.pop('emb_dropout', 0)
         dec_transformer_kwargs['scaled_sinu_pos_emb'] = dec_kwargs.pop('scaled_sinu_pos_emb', False)
         dec_transformer_kwargs['use_abs_pos_emb'] = dec_kwargs.pop('use_abs_pos_emb', True)
+        dec_transformer_kwargs.update(pick_and_pop(EMBED_SPACE_KWARGS + LOGIT_SPACE_KWARGS, dec_kwargs, strict = False))
 
         self.cross_attn_tokens_dropout = cross_attn_tokens_dropout  # how many tokens from the encoder to dropout when cross attending from decoder - seen in a couple papers, including Perceiver AR - this will also be very effective regularization when cross attending to very long memories
 
@@ -5678,7 +5614,14 @@ class XTransformer(Module):
         )
 
         if tie_token_emb:
+            assert self.encoder.embed_space == self.decoder.embed_space, f'cannot tie encoder and decoder token embeddings across different spaces: encoder={self.encoder.embed_space!r} vs decoder={self.decoder.embed_space!r}'
             self.decoder.token_emb = self.encoder.token_emb
+
+            if self.decoder.tie_embedding:
+                if isinstance(self.decoder.to_logits, MetricLinear):
+                    self.decoder.to_logits.tie_to(self.decoder.token_emb)
+                else:
+                    self.decoder.to_logits = self.decoder.token_emb.to_tied_logits(dim, self.decoder.num_tokens, scale = self.decoder.tie_embedding_scale)
 
         self.decoder = AutoregressiveWrapper(self.decoder, ignore_index=ignore_index, pad_value=pad_value)
 

@@ -16,6 +16,11 @@ from x_transformers.flash_utils import (
     PreparedScoreMode,
     SCORE_MODE_DOT,
     SCORE_MODE_MINKOWSKI,
+    DIST_MODE_EUCLIDEAN_SQ,
+    DIST_MODE_EUCLIDEAN,
+    DIST_MODE_MINKOWSKI_SIM,
+    DIST_MODE_MINKOWSKI_SQ,
+    DIST_MODE_MINKOWSKI_GEOD,
     apply_pos_emb_fallback,
     ceil_div,
     check_flash_shapes,
@@ -3070,3 +3075,203 @@ def triton_lucid_decode(
     )
 
     return plan.out, plan.y_new_out
+
+# fused pairwise distances (euclidean & minkowski)
+
+if HAS_TRITON:
+    _DIST_EUCLIDEAN_SQ   = tl.constexpr(DIST_MODE_EUCLIDEAN_SQ)
+    _DIST_EUCLIDEAN      = tl.constexpr(DIST_MODE_EUCLIDEAN)
+    _DIST_MINKOWSKI_SIM  = tl.constexpr(DIST_MODE_MINKOWSKI_SIM)
+    _DIST_MINKOWSKI_SQ   = tl.constexpr(DIST_MODE_MINKOWSKI_SQ)
+    _DIST_MINKOWSKI_GEOD = tl.constexpr(DIST_MODE_MINKOWSKI_GEOD)
+
+    @triton.jit
+    def _triton_asinh_nonneg(z):
+        return tl.log(z + tl.sqrt(z * z + 1.0))
+
+    @triton.jit
+    def _triton_asinh_over_x(z):
+        near_zero = z < 1e-4
+        safe_z = tl.where(near_zero, 1.0, z)
+        return tl.where(near_zero, 1.0 - (z * z) * (1.0 / 6.0), _triton_asinh_nonneg(safe_z) / safe_z)
+
+    @triton.jit
+    def _triton_minkowski_hyp(x_sq, y_sq, u_x, u_y, c):
+        # cancellation-free form of (x_0 * y_0 - 1/c)
+        return (x_sq + y_sq + c * x_sq * y_sq) / (1.0 + u_x * u_y)
+
+    @triton.jit
+    def _triton_minkowski_dh_dc(x_sq, y_sq, u_x, u_y):
+        # d(hyp)/dc = -((||x||^2 - ||y||^2)^2) / (2 u_x u_y (u_x + u_y)^2)
+        diff = x_sq - y_sq
+        sum_u = u_x + u_y
+        return -(diff * diff) / (2.0 * u_x * u_y * sum_u * sum_u)
+
+    @triton.jit
+    def _triton_geod_dd_dc(lorentz_dist, z, c, inv_sqrt_1pz2):
+        # d(d_H)/dc at fixed d_L, using 4-term Taylor series for z < 0.1 to avoid 0/0 cancellation
+        near_zero = z < 0.1
+        safe_c = tl.where(near_zero, 1.0, c)
+        safe_z = tl.where(near_zero, 1.0, z)
+        z2 = z * z
+        poly = 1.0 - z2 * (0.9 - z2 * (0.80357143 - z2 * 0.72916667))
+        taylor = -(lorentz_dist * lorentz_dist * lorentz_dist) * (1.0 / 24.0) * poly
+        exact = (lorentz_dist / (2.0 * safe_c)) * (inv_sqrt_1pz2 - _triton_asinh_nonneg(safe_z) / safe_z)
+        return tl.where(near_zero, taylor, exact)
+
+    @triton.jit
+    def _triton_distance_fwd_kernel(
+        dot_ptr, x_sq_ptr, y_sq_ptr, u_x_ptr, u_y_ptr, curv_ptr, out_ptr,
+        M, N, eps,
+        MODE: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr
+    ):
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        pid_b = tl.program_id(2).to(tl.int64)
+
+        offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+        offs_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+        mask_m = offs_m < M
+        mask_n = offs_n < N
+        mask = mask_m[:, None] & mask_n[None, :]
+
+        mn_offs = pid_b * M * N + offs_m[:, None] * N + offs_n[None, :]
+        dot = tl.load(dot_ptr + mn_offs, mask = mask, other = 0.0)
+        x_sq = tl.load(x_sq_ptr + pid_b * M + offs_m, mask = mask_m, other = 0.0)[:, None]
+        y_sq = tl.load(y_sq_ptr + pid_b * N + offs_n, mask = mask_n, other = 0.0)[None, :]
+
+        if MODE == _DIST_EUCLIDEAN_SQ:
+            out = tl.maximum(x_sq + y_sq - 2.0 * dot, 0.0)
+        elif MODE == _DIST_EUCLIDEAN:
+            out = tl.sqrt(tl.maximum(x_sq + y_sq - 2.0 * dot, 0.0) + eps)
+        else:
+            c = tl.load(curv_ptr + pid_b)
+            u_x = tl.load(u_x_ptr + pid_b * M + offs_m, mask = mask_m, other = 1.0)[:, None]
+            u_y = tl.load(u_y_ptr + pid_b * N + offs_n, mask = mask_n, other = 1.0)[None, :]
+            hyp = _triton_minkowski_hyp(x_sq, y_sq, u_x, u_y, c)
+
+            if MODE == _DIST_MINKOWSKI_SIM:
+                out = dot - hyp
+            elif MODE == _DIST_MINKOWSKI_SQ:
+                out = tl.maximum(2.0 * (hyp - dot), 0.0)
+            else:
+                lorentz_dist = tl.sqrt(tl.maximum(2.0 * (hyp - dot), 0.0) + eps)
+                z = 0.5 * tl.sqrt(c) * lorentz_dist
+                out = lorentz_dist * _triton_asinh_over_x(z)
+
+        tl.store(out_ptr + mn_offs, out, mask = mask)
+
+    @triton.jit
+    def _triton_distance_bwd_kernel(
+        grad_out_ptr, dot_ptr, x_sq_ptr, y_sq_ptr, u_x_ptr, u_y_ptr, curv_ptr, grad_dot_ptr, dc_partials_ptr,
+        M, N, num_tiles_n, eps,
+        MODE: tl.constexpr,
+        NEED_GRAD_C: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr
+    ):
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        pid_b = tl.program_id(2).to(tl.int64)
+
+        offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+        offs_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+        mask_m = offs_m < M
+        mask_n = offs_n < N
+        mask = mask_m[:, None] & mask_n[None, :]
+
+        mn_offs = pid_b * M * N + offs_m[:, None] * N + offs_n[None, :]
+        grad_out = tl.load(grad_out_ptr + mn_offs, mask = mask, other = 0.0)
+        dot = tl.load(dot_ptr + mn_offs, mask = mask, other = 0.0)
+        x_sq = tl.load(x_sq_ptr + pid_b * M + offs_m, mask = mask_m, other = 0.0)[:, None]
+        y_sq = tl.load(y_sq_ptr + pid_b * N + offs_n, mask = mask_n, other = 0.0)[None, :]
+
+        # grad_neg_dot = -dL/d(x . y)
+        if MODE == _DIST_EUCLIDEAN_SQ:
+            dist_sq = x_sq + y_sq - 2.0 * dot
+            grad_neg_dot = tl.where(dist_sq > 0.0, 2.0 * grad_out, 0.0)
+        elif MODE == _DIST_EUCLIDEAN:
+            dist_sq = x_sq + y_sq - 2.0 * dot
+            dist = tl.sqrt(tl.maximum(dist_sq, 0.0) + eps)
+            grad_neg_dot = tl.where(dist_sq > 0.0, grad_out / dist, 0.0)
+        else:
+            c = tl.load(curv_ptr + pid_b)
+            u_x = tl.load(u_x_ptr + pid_b * M + offs_m, mask = mask_m, other = 1.0)[:, None]
+            u_y = tl.load(u_y_ptr + pid_b * N + offs_n, mask = mask_n, other = 1.0)[None, :]
+            hyp = _triton_minkowski_hyp(x_sq, y_sq, u_x, u_y, c)
+
+            if MODE == _DIST_MINKOWSKI_SIM:
+                grad_neg_dot = -grad_out
+            else:
+                dist_sq = 2.0 * (hyp - dot)
+                if MODE == _DIST_MINKOWSKI_SQ:
+                    grad_neg_dot = tl.where(dist_sq > 0.0, 2.0 * grad_out, 0.0)
+                else:
+                    lorentz_dist = tl.sqrt(tl.maximum(dist_sq, 0.0) + eps)
+                    z = 0.5 * tl.sqrt(c) * lorentz_dist
+                    inv_sqrt_1pz2 = 1.0 / tl.sqrt(1.0 + z * z)
+                    grad_neg_dot = tl.where(dist_sq > 0.0, grad_out * inv_sqrt_1pz2 / lorentz_dist, 0.0)
+
+            if NEED_GRAD_C:
+                grad_c_tile = grad_neg_dot * _triton_minkowski_dh_dc(x_sq, y_sq, u_x, u_y)
+
+                if MODE == _DIST_MINKOWSKI_GEOD:
+                    grad_c_tile = grad_c_tile + grad_out * _triton_geod_dd_dc(lorentz_dist, z, c, inv_sqrt_1pz2)
+
+                grad_c_tile = tl.where(mask, grad_c_tile, 0.0)
+                tile_idx = pid_b * tl.num_programs(0) * num_tiles_n + pid_m * num_tiles_n + pid_n
+                tl.store(dc_partials_ptr + tile_idx, tl.sum(grad_c_tile))
+
+        tl.store(grad_dot_ptr + mn_offs, -grad_neg_dot, mask = mask)
+
+def triton_distance_fwd(
+    dot: Tensor,
+    x_sq: Tensor,
+    y_sq: Tensor,
+    u_x: Tensor,
+    u_y: Tensor,
+    curv: Tensor,
+    mode: int,
+    eps: float
+) -> Tensor:
+    batch, m, n = shape(dot, 'b m n')
+    out = torch.empty_like(dot)
+    block_m, block_n = 32, 64
+    grid = (ceil_div(m, block_m), ceil_div(n, block_n), batch)
+
+    _triton_distance_fwd_kernel[grid](
+        dot, x_sq, y_sq, u_x, u_y, curv, out,
+        m, n, float(eps),
+        MODE = mode, BLOCK_M = block_m, BLOCK_N = block_n
+    )
+
+    return out
+
+def triton_distance_bwd(
+    grad_out: Tensor,
+    dot: Tensor,
+    x_sq: Tensor,
+    y_sq: Tensor,
+    u_x: Tensor,
+    u_y: Tensor,
+    curv: Tensor,
+    mode: int,
+    eps: float,
+    need_grad_c: bool
+) -> tuple[Tensor, Tensor | None]:
+    batch, m, n = shape(dot, 'b m n')
+    grad_dot = torch.empty_like(dot)
+    block_m, block_n = 32, 64
+    tiles_m, tiles_n = ceil_div(m, block_m), ceil_div(n, block_n)
+    dc_partials = torch.empty((batch, tiles_m * tiles_n), device = dot.device, dtype = torch.float32) if need_grad_c else dot.new_empty(1)
+
+    _triton_distance_bwd_kernel[(tiles_m, tiles_n, batch)](
+        grad_out, dot, x_sq, y_sq, u_x, u_y, curv, grad_dot, dc_partials,
+        m, n, tiles_n, float(eps),
+        MODE = mode, NEED_GRAD_C = need_grad_c, BLOCK_M = block_m, BLOCK_N = block_n
+    )
+
+    grad_c = dc_partials.sum(dim = -1) if need_grad_c else None
+    return grad_dot, grad_c
