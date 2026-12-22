@@ -15,9 +15,9 @@ from x_transformers.flash_utils import (
     PreparedPosEmb,
     PreparedScoreMode,
     SCORE_MODE_DOT,
-    SCORE_MODE_EUCLIDEAN,
-    SCORE_MODE_MINKOWSKI,
     DIST_MODE_ANTIPODAL_EUCLIDEAN,
+    DIST_MODE_ANTIPODAL_MINKOWSKI,
+    is_minkowski_score_mode,
     apply_pos_emb_fallback,
     ceil_div,
     check_flash_shapes,
@@ -187,6 +187,7 @@ def can_use_mps_flash(
     l2_distance: bool = False,
     l2_distance_antipodal: bool = False,
     minkowski_curvature: float | Tensor | None = None,
+    minkowski_antipodal: bool = False,
     rotary_pos_emb = None,
     context_rotary_pos_emb = None,
     polar_pos_emb = None,
@@ -210,6 +211,7 @@ def can_use_mps_flash(
         l2_distance = l2_distance,
         l2_distance_antipodal = l2_distance_antipodal,
         minkowski_curvature = minkowski_curvature,
+        minkowski_antipodal = minkowski_antipodal,
         rotary_pos_emb = rotary_pos_emb,
         context_rotary_pos_emb = context_rotary_pos_emb,
         polar_pos_emb = polar_pos_emb,
@@ -249,7 +251,7 @@ def select_flash_tiles(
     qk_row_bytes = (dim_qk_pad + bank_pad) * elem_bytes
     v_row_bytes = (dim_v_pad + bank_pad) * elem_bytes
     max_row_bytes = max(qk_row_bytes, v_row_bytes)
-    stat_bytes = 0 if score_mode == SCORE_MODE_DOT else (8 if score_mode == SCORE_MODE_MINKOWSKI else 4)
+    stat_bytes = 0 if score_mode == SCORE_MODE_DOT else (8 if is_minkowski_score_mode(score_mode) else 4)
 
     def make_tile(num_simds, block_inner, extra_bytes, has_diag = False):
         sg_scratch = max(8 * (block_inner + 4) * elem_bytes, 256 if has_diag else 0)
@@ -273,7 +275,7 @@ def select_flash_tiles(
         bwd_simds, bwd_inner, split_dkv = fwd_simds, fwd_inner, True
 
     fwd = make_tile(fwd_simds, fwd_inner, fwd_inner + fwd_inner * stat_bytes, has_diag = True)
-    dq  = make_tile(bwd_simds, bwd_inner, bwd_inner + bwd_inner * stat_bytes + (bwd_simds * 4 if score_mode == SCORE_MODE_MINKOWSKI else 0))
+    dq  = make_tile(bwd_simds, bwd_inner, bwd_inner + bwd_inner * stat_bytes + (bwd_simds * 4 if is_minkowski_score_mode(score_mode) else 0))
     dkv = make_tile(bwd_simds, bwd_inner, 2 * bwd_inner * 4 + bwd_inner * stat_bytes)
 
     assert split_dkv or not dkv.alias_sram
@@ -348,6 +350,7 @@ constant constexpr bool Q_POS_BATCHED  = {msl_bool(spec.q_pos_batched)};
 constant constexpr bool K_POS_BATCHED  = {msl_bool(spec.k_pos_batched)};
 constant constexpr uint REL_R          = {spec.rel_r};
 constant constexpr uint SCORE_MODE     = {spec.score_mode};
+constant constexpr bool HAS_MINKOWSKI  = (SCORE_MODE == 2u) || (SCORE_MODE == 4u);
 constant constexpr bool CURV_IS_TENSOR = {msl_bool(spec.curv_is_tensor)};
 constant constexpr bool CURV_PER_HEAD  = {msl_bool(spec.curv_per_head)};
 #define USE_POPE {int(spec.has_pope)}
@@ -943,8 +946,25 @@ inline void store_sg_tile_qk(
 
 // euclidean & minkowski hyperbolic score helpers
 
+inline float flash_asinh_over_x(float z) {{
+    if (z < 1e-3f) {{
+        float z2 = z * z;
+        return 1.0f - z2 * (1.0f / 6.0f) + (z2 * z2) * (3.0f / 40.0f);
+    }}
+    return asinh(z) / z;
+}}
+
+inline float flash_geod_dd_dc(float d_l, float z, float c, float inv_r) {{
+    if (z < 0.1f) {{
+        float z2 = z * z;
+        float poly = 1.0f - z2 * (0.9f - z2 * (0.80357143f - z2 * 0.72916667f));
+        return -(d_l * d_l * d_l) * (1.0f / 24.0f) * poly;
+    }}
+    return (d_l / (2.0f * c)) * (inv_r - asinh(z) / z);
+}}
+
 inline float get_curv(device const float* curv_ptr, uint head_q, float curv_scalar) {{
-    if (SCORE_MODE != 2u) return 0.0f;
+    if (!HAS_MINKOWSKI) return 0.0f;
     return CURV_IS_TENSOR ? curv_ptr[CURV_PER_HEAD ? head_q : 0u] : curv_scalar;
 }}
 
@@ -962,6 +982,16 @@ inline float eval_raw_score(float dot, float a_sq, float u_a, float b_sq, float 
         float d_plus  = sqrt(max(sum_sq + two_dot, 0.0f) + ANTIPODAL_EPS);
         float d_minus = sqrt(max(sum_sq - two_dot, 0.0f) + ANTIPODAL_EPS);
         return d_plus - d_minus;
+    }}
+    if (SCORE_MODE == 4u) {{
+        float num = fma(curv * a_sq, b_sq, a_sq + b_sq);
+        float den = fma(u_a, u_b, 1.0f);
+        float two_hyp = 2.0f * (num / den);
+        float two_dot = 2.0f * dot;
+        float d_plus  = sqrt(max(two_hyp + two_dot, 0.0f) + ANTIPODAL_EPS);
+        float d_minus = sqrt(max(two_hyp - two_dot, 0.0f) + ANTIPODAL_EPS);
+        float half_sc = 0.5f * sqrt(curv);
+        return d_plus * flash_asinh_over_x(half_sc * d_plus) - d_minus * flash_asinh_over_x(half_sc * d_minus);
     }}
     return dot;
 }}
@@ -983,6 +1013,43 @@ inline float minkowski_dc_factor(float a_sq, float u_a, float b_sq, float u_b) {
     return (diff * diff) / (2.0f * prod * p1 * p1);
 }}
 
+inline float3 antipodal_minkowski_bwd_weights(
+    float dot, float a_sq, float u_a, float b_sq, float u_b, float curv, bool need_dc
+) {{
+    float num = fma(curv * a_sq, b_sq, a_sq + b_sq);
+    float den = fma(u_a, u_b, 1.0f);
+    float two_hyp = 2.0f * (num / den);
+    float two_dot = 2.0f * dot;
+    float sp = two_hyp + two_dot;
+    float sm = two_hyp - two_dot;
+    float dp = sqrt(max(sp, 0.0f) + ANTIPODAL_EPS);
+    float dm = sqrt(max(sm, 0.0f) + ANTIPODAL_EPS);
+    float half_sc = 0.5f * sqrt(curv);
+    float zp = half_sc * dp;
+    float zm = half_sc * dm;
+    float inv_rp = rsqrt(1.0f + zp * zp);
+    float inv_rm = rsqrt(1.0f + zm * zm);
+    float gp = (sp > 0.0f) ? (inv_rp / dp) : 0.0f;
+    float gm = (sm > 0.0f) ? (inv_rm / dm) : 0.0f;
+    float g_self = gm - gp;
+    float dc = need_dc ? fma(g_self, minkowski_dc_factor(a_sq, u_a, b_sq, u_b),
+                             flash_geod_dd_dc(dp, zp, curv, inv_rp) - flash_geod_dd_dc(dm, zm, curv, inv_rm))
+                       : 0.0f;
+    return float3(gp + gm, g_self * u_b, dc);
+}}
+
+inline float3 eval_score_bwd_weights(
+    float dot, float a_sq, float u_a, float b_sq, float u_b, float curv, bool need_dc
+) {{
+    if (SCORE_MODE == 3u) {{
+        float2 aw = antipodal_bwd_weights(dot, a_sq, b_sq);
+        return float3(aw.x, aw.y, 0.0f);
+    }}
+    if (SCORE_MODE == 4u)
+        return antipodal_minkowski_bwd_weights(dot, a_sq, u_a, b_sq, u_b, curv, need_dc);
+    return float3(1.0f, 0.0f, 0.0f);
+}}
+
 inline void load_stat_tile(
     device const float* sq_ptr, threadgroup float* smem_sq, threadgroup float* smem_u,
     int start, uint max_rows, uint len, float curv, uint tid
@@ -991,7 +1058,7 @@ inline void load_stat_tile(
     uint gr = (uint)start + tid;
     float sq = (gr < max_rows) ? sq_ptr[gr] : 0.0f;
     smem_sq[tid] = sq;
-    if (SCORE_MODE == 2u)
+    if (HAS_MINKOWSKI)
         smem_u[tid] = sqrt(fma(curv, sq, 1.0f));
 }}
 
@@ -1212,7 +1279,7 @@ kernel void flash_fwd(
     threadgroup T* smem_v = FWD_ALIAS ? smem_a : smem_b;
     threadgroup uchar smem_mask[HAS_KEY_MASK ? FWD_BI : 1];
     threadgroup float smem_k_sq[(SCORE_MODE != 0u) ? FWD_BI : 1];
-    threadgroup float smem_u_k[(SCORE_MODE == 2u) ? FWD_BI : 1];
+    threadgroup float smem_u_k[HAS_MINKOWSKI ? FWD_BI : 1];
     threadgroup union {{ T probs[8 * FWD_SS]; float diag[64]; }} sg_scratch[FWD_NSG];
 
     simdgroup_matrix<T, 8, 8> q_frag[DK_QK];
@@ -1233,7 +1300,7 @@ kernel void flash_fwd(
     const ulong full_mask_row = HAS_FULL_MASK ? ((ulong)batch_idx * mask_sb + (ulong)head_q * mask_sh + (ulong)min(q_row, N_q - 1u) * mask_sq) : 0;
     const float curv = get_curv(curv_ptr, head_q, curv_scalar);
     const float a_sq = (SCORE_MODE != 0u && q_row < N_q) ? Q_sq[q_off + q_row] : 0.0f;
-    const float u_q = (SCORE_MODE == 2u) ? sqrt(fma(curv, a_sq, 1.0f)) : 1.0f;
+    const float u_q = HAS_MINKOWSKI ? sqrt(fma(curv, a_sq, 1.0f)) : 1.0f;
     float run_max = -INFINITY, run_sum = 0.0f;
 
     if (HAS_SINK && q_row < N_q) {{
@@ -1289,7 +1356,7 @@ kernel void flash_fwd(
                     float raw = eval_raw_score(
                         s_frag[t].thread_elements()[e], a_sq, u_q,
                         (SCORE_MODE != 0u) ? smem_k_sq[c] : 0.0f,
-                        (SCORE_MODE == 2u) ? smem_u_k[c] : 1.0f, curv
+                        HAS_MINKOWSKI ? smem_u_k[c] : 1.0f, curv
                     );
                     float bias = eval_rel_proj(rel_w, rel_bank, q_off + q_row, (int)q_row, gk, causal_offset, rel_max_dist, prefix_kv);
                     float sc = score_log2(raw, score_scale, softclamp, inv_softclamp, bias);
@@ -1399,7 +1466,7 @@ kernel void flash_bwd_dq(
     const bool do_pope_bias = HAS_POPE_BIAS && ((grad_flags & 2u) != 0u);
     const bool do_rel_w     = HAS_REL_PROJ  && ((grad_flags & 4u) != 0u);
     const bool do_rel_bank  = HAS_REL_PROJ  && ((grad_flags & 8u) != 0u);
-    const bool do_dcurv     = (SCORE_MODE == 2u) && ((grad_flags & 16u) != 0u);
+    const bool do_dcurv     = HAS_MINKOWSKI && ((grad_flags & 16u) != 0u);
 
     const uint head_q = tg.y, batch_idx = tg.z;
     const uint head_kv = map_q_to_kv(head_q, H_kv, H_q / H_kv);
@@ -1424,8 +1491,8 @@ kernel void flash_bwd_dq(
     threadgroup T* smem_v = DQ_ALIAS ? smem_a : smem_b;
     threadgroup uchar smem_mask[HAS_KEY_MASK ? DQ_BI : 1];
     threadgroup float smem_k_sq[(SCORE_MODE != 0u) ? DQ_BI : 1];
-    threadgroup float smem_u_k[(SCORE_MODE == 2u) ? DQ_BI : 1];
-    threadgroup float smem_dc[(SCORE_MODE == 2u) ? DQ_NSG : 1];
+    threadgroup float smem_u_k[HAS_MINKOWSKI ? DQ_BI : 1];
+    threadgroup float smem_dc[HAS_MINKOWSKI ? DQ_NSG : 1];
     threadgroup T smem_p[DQ_NSG * 8 * DQ_SS];
 
     simdgroup_matrix<T, 8, 8> q_frag[DK_QK], do_frag[DK_V];
@@ -1451,7 +1518,7 @@ kernel void flash_bwd_dq(
     const float delta_i = (q_row < N_q) ? D_vec[q_off + q_row] : 0.0f;
     const float curv = get_curv(curv_ptr, head_q, curv_scalar);
     const float a_sq = (SCORE_MODE != 0u && q_row < N_q) ? Q_sq[q_off + q_row] : 0.0f;
-    const float u_q = (SCORE_MODE == 2u) ? sqrt(fma(curv, a_sq, 1.0f)) : 1.0f;
+    const float u_q = HAS_MINKOWSKI ? sqrt(fma(curv, a_sq, 1.0f)) : 1.0f;
     float row_coef_local = 0.0f;
     float dcurv_local = 0.0f;
 
@@ -1499,14 +1566,14 @@ kernel void flash_bwd_dq(
                     continue;
                 }}
                 float b_sq = (SCORE_MODE != 0u) ? smem_k_sq[c] : 0.0f;
-                float u_k = (SCORE_MODE == 2u) ? smem_u_k[c] : 1.0f;
+                float u_k = HAS_MINKOWSKI ? smem_u_k[c] : 1.0f;
                 float dot = s_frag[t].thread_elements()[e];
                 float raw = eval_raw_score(dot, a_sq, u_q, b_sq, u_k, curv);
                 float sec2;
                 float bias = eval_rel_proj(rel_w, rel_bank, q_off + q_row, (int)q_row, gk, causal_offset, rel_max_dist, prefix_kv);
                 float prob = prob_and_sec2(raw, lse_i, score_scale, softclamp, inv_softclamp, sec2, bias);
                 float ds = prob * (dp_frag[t].thread_elements()[e] - delta_i) * sec2;
-                float2 aw = (SCORE_MODE == 3u) ? antipodal_bwd_weights(dot, a_sq, b_sq) : float2(1.0f, 0.0f);
+                float3 aw = eval_score_bwd_weights(dot, a_sq, u_q, b_sq, u_k, curv, do_dcurv);
                 p_row[t * 8u + e] = T(ds * aw.x);
                 ds_vals[t * 2u + e] = ds;
 
@@ -1516,8 +1583,10 @@ kernel void flash_bwd_dq(
                     row_coef_local = fma(ds, u_k, row_coef_local);
                     if (do_dcurv)
                         dcurv_local = fma(ds, minkowski_dc_factor(a_sq, u_q, b_sq, u_k), dcurv_local);
-                }} else if (SCORE_MODE == 3u) {{
+                }} else if (SCORE_MODE == 3u || SCORE_MODE == 4u) {{
                     row_coef_local = fma(ds, aw.y, row_coef_local);
+                    if (SCORE_MODE == 4u && do_dcurv)
+                        dcurv_local = fma(ds, aw.z, dcurv_local);
                 }}
             }}
         }}
@@ -1541,7 +1610,7 @@ kernel void flash_bwd_dq(
     }}
 
     const float post_scale = (SCORE_MODE == 1u) ? (2.0f * scale) : scale;
-    const float row_coef = (SCORE_MODE == 0u) ? 0.0f : ((SCORE_MODE == 2u) ? (sg_row_sum(row_coef_local) / u_q) : sg_row_sum(row_coef_local));
+    const float row_coef = (SCORE_MODE == 0u) ? 0.0f : (HAS_MINKOWSKI ? (sg_row_sum(row_coef_local) / u_q) : sg_row_sum(row_coef_local));
 
 #if USE_POPE
     if (do_dq || do_pope_bias)
@@ -1559,7 +1628,7 @@ kernel void flash_bwd_dq(
     }}
 #endif
 
-    if (SCORE_MODE == 2u && do_dcurv) {{
+    if (HAS_MINKOWSKI && do_dcurv) {{
         float dc_sg = simd_sum(dcurv_local) * scale;
         if (lane == 0u) smem_dc[sg] = dc_sg;
         SYNC();
@@ -1610,7 +1679,7 @@ kernel void flash_bwd_dkv(
     alignas(16) threadgroup T smem_do[DKV_BI * D_V_STRIDE];
     threadgroup float smem_lse[DKV_BI], smem_delta[DKV_BI];
     threadgroup float smem_q_sq[(SCORE_MODE != 0u) ? DKV_BI : 1];
-    threadgroup float smem_u_q[(SCORE_MODE == 2u) ? DKV_BI : 1];
+    threadgroup float smem_u_q[HAS_MINKOWSKI ? DKV_BI : 1];
     threadgroup T smem_p[DKV_NSG * 8 * DKV_SS];
 
     simdgroup_matrix<T, 8, 8> k_frag[DK_QK], v_frag[DK_V];
@@ -1642,7 +1711,7 @@ kernel void flash_bwd_dkv(
         device const T* Q_ptr = Q + q_off * D_QK;
         device const T* dO_ptr = dO + q_off * D_V;
         const float curv = get_curv(curv_ptr, head_q, curv_scalar);
-        const float u_k = (SCORE_MODE == 2u) ? sqrt(fma(curv, b_sq, 1.0f)) : 1.0f;
+        const float u_k = HAS_MINKOWSKI ? sqrt(fma(curv, b_sq, 1.0f)) : 1.0f;
         float col_coef_g = 0.0f;
 
         for (int q_start = q_bounds.x; q_start < q_bounds.y; q_start += DKV_BI) {{
@@ -1680,7 +1749,7 @@ kernel void flash_bwd_dkv(
                     float raw = eval_raw_score(
                         s_frag[t].thread_elements()[e],
                         (SCORE_MODE != 0u) ? smem_q_sq[c] : 0.0f,
-                        (SCORE_MODE == 2u) ? smem_u_q[c] : 1.0f,
+                        HAS_MINKOWSKI ? smem_u_q[c] : 1.0f,
                         b_sq, u_k, curv
                     );
                     float sec2;
@@ -1699,11 +1768,11 @@ kernel void flash_bwd_dkv(
                 for (uint e = 0; e < 2u; ++e) {{
                     uint c = t * 8u + coord.y + e;
                     float ds = prob_sec2[t * 2u + e] * (dp_frag[t].thread_elements()[e] - smem_delta[c]);
-                    float2 aw = (SCORE_MODE == 3u) ? antipodal_bwd_weights(s_frag[t].thread_elements()[e], smem_q_sq[c], b_sq) : float2(1.0f, 0.0f);
+                    float3 aw = eval_score_bwd_weights(s_frag[t].thread_elements()[e], b_sq, u_k, smem_q_sq[c], smem_u_q[c], curv, false);
                     p_row[t * 8u + e] = T(ds * aw.x);
                     if (SCORE_MODE == 1u) col_coef_g += ds;
                     else if (SCORE_MODE == 2u) col_coef_g = fma(ds, smem_u_q[c], col_coef_g);
-                    else if (SCORE_MODE == 3u) col_coef_g = fma(ds, aw.y, col_coef_g);
+                    else if (SCORE_MODE == 3u || SCORE_MODE == 4u) col_coef_g = fma(ds, aw.y, col_coef_g);
                 }}
             }}
 
@@ -1712,7 +1781,7 @@ kernel void flash_bwd_dkv(
         }}
 
         if (SCORE_MODE == 1u || SCORE_MODE == 3u) col_coef_total += col_coef_g;
-        else if (SCORE_MODE == 2u) col_coef_total += col_coef_g / u_k;
+        else if (HAS_MINKOWSKI) col_coef_total += col_coef_g / u_k;
     }}
 
     const float post_scale = (SCORE_MODE == 1u) ? (2.0f * scale) : scale;
@@ -1761,7 +1830,7 @@ kernel void flash_bwd_dv(
     threadgroup T* smem_do = DKV_ALIAS ? smem_a : smem_b;
     threadgroup float smem_lse[DKV_BI];
     threadgroup float smem_q_sq[(SCORE_MODE != 0u) ? DKV_BI : 1];
-    threadgroup float smem_u_q[(SCORE_MODE == 2u) ? DKV_BI : 1];
+    threadgroup float smem_u_q[HAS_MINKOWSKI ? DKV_BI : 1];
     threadgroup T smem_p[DKV_NSG * 8 * DKV_SS];
 
     simdgroup_matrix<T, 8, 8> k_frag[DK_QK];
@@ -1795,7 +1864,7 @@ kernel void flash_bwd_dv(
         device const T* dO_ptr = dO + q_off * D_V;
         device const float* q_pos1 = q_pos1_ptr(pos_q1, batch_idx, head_q, N_q);
         const float curv = get_curv(curv_ptr, head_q, curv_scalar);
-        const float u_k = (SCORE_MODE == 2u) ? sqrt(fma(curv, b_sq, 1.0f)) : 1.0f;
+        const float u_k = HAS_MINKOWSKI ? sqrt(fma(curv, b_sq, 1.0f)) : 1.0f;
 
         for (int q_start = q_bounds.x; q_start < q_bounds.y; q_start += DKV_BI) {{
             if (tid < DKV_BI) {{
@@ -1833,7 +1902,7 @@ kernel void flash_bwd_dv(
                     float raw = eval_raw_score(
                         s_frag[t].thread_elements()[e],
                         (SCORE_MODE != 0u) ? smem_q_sq[c] : 0.0f,
-                        (SCORE_MODE == 2u) ? smem_u_q[c] : 1.0f,
+                        HAS_MINKOWSKI ? smem_u_q[c] : 1.0f,
                         b_sq, u_k, curv
                     );
                     float sec2;
@@ -1889,7 +1958,7 @@ kernel void flash_bwd_dk(
     threadgroup T* smem_do = DKV_ALIAS ? smem_a : smem_b;
     threadgroup float smem_lse[DKV_BI], smem_delta[DKV_BI];
     threadgroup float smem_q_sq[(SCORE_MODE != 0u) ? DKV_BI : 1];
-    threadgroup float smem_u_q[(SCORE_MODE == 2u) ? DKV_BI : 1];
+    threadgroup float smem_u_q[HAS_MINKOWSKI ? DKV_BI : 1];
     threadgroup T smem_p[DKV_NSG * 8 * DKV_SS];
 
     simdgroup_matrix<T, 8, 8> k_frag[DK_QK], v_frag[DK_V];
@@ -1928,7 +1997,7 @@ kernel void flash_bwd_dk(
         device const T* dO_ptr = dO + q_off * D_V;
         device const float* q_pos1 = q_pos1_ptr(pos_q1, batch_idx, head_q, N_q);
         const float curv = get_curv(curv_ptr, head_q, curv_scalar);
-        const float u_k = (SCORE_MODE == 2u) ? sqrt(fma(curv, b_sq, 1.0f)) : 1.0f;
+        const float u_k = HAS_MINKOWSKI ? sqrt(fma(curv, b_sq, 1.0f)) : 1.0f;
         float col_coef_g = 0.0f;
 
         for (int q_start = q_bounds.x; q_start < q_bounds.y; q_start += DKV_BI) {{
@@ -1973,18 +2042,18 @@ kernel void flash_bwd_dk(
                     float raw = eval_raw_score(
                         dot,
                         (SCORE_MODE != 0u) ? smem_q_sq[c] : 0.0f,
-                        (SCORE_MODE == 2u) ? smem_u_q[c] : 1.0f,
+                        HAS_MINKOWSKI ? smem_u_q[c] : 1.0f,
                         b_sq, u_k, curv
                     );
                     float sec2;
                     float bias = eval_rel_proj(rel_w, rel_bank, q_off + (uint)gq, gq, (int)k_row, causal_offset, rel_max_dist, prefix_kv);
                     float prob = prob_and_sec2(raw, smem_lse[c], score_scale, softclamp, inv_softclamp, sec2, bias);
                     float ds = prob * sec2 * (dp_frag[t].thread_elements()[e] - smem_delta[c]);
-                    float2 aw = (SCORE_MODE == 3u) ? antipodal_bwd_weights(dot, smem_q_sq[c], b_sq) : float2(1.0f, 0.0f);
+                    float3 aw = eval_score_bwd_weights(dot, b_sq, u_k, smem_q_sq[c], smem_u_q[c], curv, false);
                     p_row[t * 8u + e] = T(ds * aw.x);
                     if (SCORE_MODE == 1u) col_coef_g += ds;
                     else if (SCORE_MODE == 2u) col_coef_g = fma(ds, smem_u_q[c], col_coef_g);
-                    else if (SCORE_MODE == 3u) col_coef_g = fma(ds, aw.y, col_coef_g);
+                    else if (SCORE_MODE == 3u || SCORE_MODE == 4u) col_coef_g = fma(ds, aw.y, col_coef_g);
                 }}
             }}
 
@@ -1999,7 +2068,7 @@ kernel void flash_bwd_dk(
         }}
 
         if (SCORE_MODE == 1u || SCORE_MODE == 3u) col_coef_total += col_coef_g;
-        else if (SCORE_MODE == 2u) col_coef_total += col_coef_g / u_k;
+        else if (HAS_MINKOWSKI) col_coef_total += col_coef_g / u_k;
     }}
 
     const float post_scale = (SCORE_MODE == 1u) ? (2.0f * scale) : scale;
@@ -2158,7 +2227,7 @@ class MPSFlashAttention(torch.autograd.Function):
         need_pope_bias = spec.has_pope_bias and need_pope_in
         need_rel_w = spec.has_rel_proj and need_rw_in
         need_rel_bank = spec.has_rel_proj and need_rb_in
-        need_curv = (spec.score_mode == SCORE_MODE_MINKOWSKI) and spec.curv_is_tensor and need_curv_in
+        need_curv = is_minkowski_score_mode(spec.score_mode) and spec.curv_is_tensor and need_curv_in
 
         grad_q = grad_k = grad_v = grad_sink = grad_pope_bias = grad_rel_w = grad_rel_bank = grad_curv = None
         dims_cfg = (q_len, k_len, heads, kv_heads)
@@ -2421,7 +2490,7 @@ inline void talking_accum_head_mma(
         uint r = e / TH_BK;
         uint c = e - r * TH_BK;
         float w = weight_head[e];
-        if (!IS_V && SCORE_MODE == 3u) {{
+        if (!IS_V && (SCORE_MODE == 3u || SCORE_MODE == 4u)) {{
             uint gr = row_base + r;
             uint gi = inner_start + c;
             if (gr < max_rows && gi < inner_max && w != 0.0f) {{
@@ -2429,8 +2498,10 @@ inline void talking_accum_head_mma(
                 threadgroup const T* i_row = b_smem + c * STRIDE;
                 float dot = 0.0f;
                 for (uint d = 0; d < EXACT; ++d) dot = fma(float(o_row[d]), float(i_row[d]), dot);
-                float2 aw = antipodal_bwd_weights(dot, outer_sq[gr], inner_sq[gi]);
-                w *= aw.x;
+                float o_sq = outer_sq[gr], i_sq = inner_sq[gi];
+                float u_o = HAS_MINKOWSKI ? sqrt(fma(curv, o_sq, 1.0f)) : 1.0f;
+                float u_i = HAS_MINKOWSKI ? sqrt(fma(curv, i_sq, 1.0f)) : 1.0f;
+                w *= eval_score_bwd_weights(dot, o_sq, u_o, i_sq, u_i, curv, false).x;
             }} else {{
                 w = 0.0f;
             }}
@@ -2449,7 +2520,7 @@ inline void talking_accum_head_mma(
         if (!IS_V && SCORE_MODE != 0u) {{
             uint r = sg * 8u + coord.x;
             float outer_a = outer_sq[global_row];
-            float u_outer = (SCORE_MODE == 2u) ? sqrt(fma(curv, outer_a, 1.0f)) : 1.0f;
+            float u_outer = HAS_MINKOWSKI ? sqrt(fma(curv, outer_a, 1.0f)) : 1.0f;
             device const T* row_src = outer_src + (ulong)global_row * EXACT;
             float s_acc = 0.0f;
             for (uint c = 0; c < TH_BK; ++c) {{
@@ -2464,11 +2535,12 @@ inline void talking_accum_head_mma(
                     threadgroup const T* i_row = b_smem + c * STRIDE;
                     float dot = 0.0f;
                     for (uint d = 0; d < EXACT; ++d) dot = fma(float(row_src[d]), float(i_row[d]), dot);
-                    float2 aw = antipodal_bwd_weights(dot, outer_a, inner_sq[gi]);
-                    s_acc = fma(w, aw.y, s_acc);
+                    float i_sq = inner_sq[gi];
+                    float u_i = HAS_MINKOWSKI ? sqrt(fma(curv, i_sq, 1.0f)) : 1.0f;
+                    s_acc = fma(w, eval_score_bwd_weights(dot, outer_a, u_outer, i_sq, u_i, curv, false).y, s_acc);
                 }}
             }}
-            float row_coef = (SCORE_MODE == 2u) ? (s_acc / u_outer) : s_acc;
+            float row_coef = HAS_MINKOWSKI ? (s_acc / u_outer) : s_acc;
             float mult = (SCORE_MODE == 1u) ? 2.0f : 1.0f;
             #pragma unroll
             for (uint dk = 0; dk < TILES; ++dk) {{
@@ -2511,8 +2583,8 @@ inline void talking_apply_score_mode(
             float a_sq = Q_sq[(ulong)(batch_idx * H_Q + h) * N_q + gq];
             float b_sq = K_sq[(ulong)(batch_idx * H_kv + h_kv) * N_k + gk];
             float curv = get_curv(curv_ptr, h, curv_scalar);
-            float u_a = (SCORE_MODE == 2u) ? sqrt(fma(curv, a_sq, 1.0f)) : 1.0f;
-            float u_b = (SCORE_MODE == 2u) ? sqrt(fma(curv, b_sq, 1.0f)) : 1.0f;
+            float u_a = HAS_MINKOWSKI ? sqrt(fma(curv, a_sq, 1.0f)) : 1.0f;
+            float u_b = HAS_MINKOWSKI ? sqrt(fma(curv, b_sq, 1.0f)) : 1.0f;
             smem_s[h * TH_ELEMS + e] = eval_raw_score(smem_s[h * TH_ELEMS + e], a_sq, u_a, b_sq, u_b, curv);
         }}
     }}
@@ -2565,7 +2637,7 @@ inline void talking_accum_q_heads(
         for (uint g = 0; g < group_size; ++g) {{
             uint head_q = map_kv_to_q(head_kv, g, H_kv, group_size);
             ulong q_off = (ulong)(batch_idx * H_Q + head_q) * N_q;
-            float curv = (!IS_V && SCORE_MODE == 2u) ? get_curv(curv_ptr, head_q, curv_scalar) : 0.0f;
+            float curv = (!IS_V && HAS_MINKOWSKI) ? get_curv(curv_ptr, head_q, curv_scalar) : 0.0f;
             talking_accum_head_mma<IS_V>(
                 smem_weights + head_q * TH_ELEMS, smem_p_tile, smem_b, dst_f32 + q_off * EXACT, q_start, N_q, tid, sg, coord,
                 (!IS_V && SCORE_MODE != 0u) ? (Q_src + q_off * D_QK) : nullptr,
@@ -2873,7 +2945,7 @@ kernel void talking_bwd_dq(
     const uint window_size = (uint)mask_cfg.x, mask_sb = (uint)mask_cfg.y, mask_sh = (uint)mask_cfg.z, mask_sq = (uint)mask_cfg.w;
     const float scale = f_cfg.x, softclamp = f_cfg.y, curv_scalar = f_cfg.z;
     const bool do_dq = (grad_flags & 1u) != 0u;
-    const bool do_dcurv = (SCORE_MODE == 2u) && ((grad_flags & 2u) != 0u);
+    const bool do_dcurv = HAS_MINKOWSKI && ((grad_flags & 2u) != 0u);
 
     const uint num_q_blocks = (N_q + TH_BO - 1u) / TH_BO;
     const uint q_block = lpt_q_block(tg.x, N_q, TH_BO);
@@ -2890,11 +2962,11 @@ kernel void talking_bwd_dq(
     alignas(16) threadgroup T smem_b[TH_BK * D_MAX_STRIDE];
     threadgroup T smem_p_tile[TH_BO * TH_PS];
     threadgroup float smem_s[H_Q * TH_ELEMS], smem_dp[H_Q * TH_ELEMS], smem_lse[H_Q * TH_BO], smem_delta[H_Q * TH_BO];
-    threadgroup float smem_dc[(SCORE_MODE == 2u) ? TH_NSG : 1];
+    threadgroup float smem_dc[HAS_MINKOWSKI ? TH_NSG : 1];
     threadgroup uchar smem_mask[HAS_KEY_MASK ? TH_BK : 1];
 
     float dcurv_acc[H_Q];
-    if (SCORE_MODE == 2u && do_dcurv) {{
+    if (HAS_MINKOWSKI && do_dcurv) {{
         for (uint h = 0; h < H_Q; ++h) dcurv_acc[h] = 0.0f;
     }}
 
@@ -2970,7 +3042,7 @@ kernel void talking_bwd_dq(
             SYNC();
         }}
 
-        if (SCORE_MODE == 2u && do_dcurv) {{
+        if (HAS_MINKOWSKI && do_dcurv) {{
             const uint group_size = H_Q / H_kv;
             for (uint e = tid; e < TH_ELEMS; e += TH_TG) {{
                 uint r = e / TH_BK, c = e - r * TH_BK;
@@ -2981,12 +3053,24 @@ kernel void talking_bwd_dq(
                     float w = smem_s[h * TH_ELEMS + e];
                     if (w == 0.0f) continue;
                     uint h_kv = map_q_to_kv(h, H_kv, group_size);
-                    float a_sq = Q_sq[(ulong)(batch_idx * H_Q + h) * N_q + gq];
-                    float b_sq = K_sq[(ulong)(batch_idx * H_kv + h_kv) * N_k + (uint)gk];
+                    ulong q_idx = (ulong)(batch_idx * H_Q + h) * N_q + gq;
+                    ulong k_idx = (ulong)(batch_idx * H_kv + h_kv) * N_k + (uint)gk;
+                    float a_sq = Q_sq[q_idx];
+                    float b_sq = K_sq[k_idx];
                     float curv = get_curv(curv_ptr, h, curv_scalar);
                     float u_a = sqrt(fma(curv, a_sq, 1.0f));
                     float u_b = sqrt(fma(curv, b_sq, 1.0f));
-                    dcurv_acc[h] = fma(w, minkowski_dc_factor(a_sq, u_a, b_sq, u_b), dcurv_acc[h]);
+                    float dc_f;
+                    if (SCORE_MODE == 2u) {{
+                        dc_f = minkowski_dc_factor(a_sq, u_a, b_sq, u_b);
+                    }} else {{
+                        device const T* q_r = Q + q_idx * D_QK;
+                        device const T* k_r = K + k_idx * D_QK;
+                        float dot = 0.0f;
+                        for (uint d = 0; d < D_QK; ++d) dot = fma(float(q_r[d]), float(k_r[d]), dot);
+                        dc_f = antipodal_minkowski_bwd_weights(dot, a_sq, u_a, b_sq, u_b, curv, true).z;
+                    }}
+                    dcurv_acc[h] = fma(w, dc_f, dcurv_acc[h]);
                 }}
             }}
         }}
@@ -2998,7 +3082,7 @@ kernel void talking_bwd_dq(
             );
     }}
 
-    if (SCORE_MODE == 2u && do_dcurv) {{
+    if (HAS_MINKOWSKI && do_dcurv) {{
         for (uint h = 0; h < H_Q; ++h) {{
             float v = simd_sum(dcurv_acc[h]);
             if (lane == 0u) smem_dc[sg] = v;
@@ -3093,7 +3177,7 @@ kernel void talking_bwd_dkv(
                 if (do_dk) {{
                     load_tile<TH_BK, TH_TG, false>(Q + q_off * D_QK, smem_b, (uint)q_start, N_q, tid);
                     SYNC();
-                    float curv = (SCORE_MODE == 2u) ? get_curv(curv_ptr, head_q, curv_scalar) : 0.0f;
+                    float curv = HAS_MINKOWSKI ? get_curv(curv_ptr, head_q, curv_scalar) : 0.0f;
                     talking_accum_head_mma<false>(
                         smem_s + head_q * TH_ELEMS, smem_p_tile, smem_b, dK_f32 + kv_off * D_QK, k_start, N_k, tid, sg, coord,
                         (SCORE_MODE != 0u) ? (K + kv_off * D_QK) : nullptr,
@@ -3240,7 +3324,7 @@ class MPSTalkingHeadsFlashAttention(torch.autograd.Function):
 
         need_q, need_k, need_v = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
         need_pre = spec.has_pre and ctx.needs_input_grad[7]
-        need_curv = (spec.score_mode == SCORE_MODE_MINKOWSKI) and spec.curv_is_tensor and ctx.needs_input_grad[10]
+        need_curv = is_minkowski_score_mode(spec.score_mode) and spec.curv_is_tensor and ctx.needs_input_grad[10]
 
         if need_q or need_pre or need_curv:
             dq_f32 = torch.zeros((batch, heads, q_len, dim_qk), dtype = torch.float32, device = q.device) if need_q else dummy_f32
@@ -3299,6 +3383,7 @@ def mps_flash_attention(
     l2_distance: bool = False,
     l2_distance_antipodal: bool = False,
     minkowski_curvature: float | Tensor | None = None,
+    minkowski_antipodal: bool = False,
     rotary_pos_emb: Tensor | tuple[Tensor, Tensor | float | None] | None = None,
     context_rotary_pos_emb: Tensor | tuple[Tensor, Tensor | float | None] | None = None,
     polar_pos_emb: Tensor | tuple[Tensor, Tensor | None] | None = None,
@@ -3318,6 +3403,7 @@ def mps_flash_attention(
     score = prepare_score_mode(
         l2_distance, minkowski_curvature, heads, q.device,
         l2_distance_antipodal = l2_distance_antipodal,
+        minkowski_antipodal = minkowski_antipodal,
         finalize = ensure_aligned
     )
     curv_in = minkowski_curvature if torch.is_tensor(minkowski_curvature) else None
@@ -3332,7 +3418,7 @@ def mps_flash_attention(
             polar_bias, rel_w, rel_bank, curv_in
         )
 
-    default_scale = (2. ** -0.5) if l2_distance_antipodal else (dim_qk ** -0.5)
+    default_scale = (2. ** -0.5) if (l2_distance_antipodal or minkowski_antipodal) else (dim_qk ** -0.5)
     attn_scale = float(default(scale, default_scale))
     softclamp = float(default(softclamp_value, 0.))
     mask_u8, is_full_mask, mask_strides, row_alive = normalize_flash_mask(
@@ -4207,6 +4293,7 @@ using namespace metal;
 #define DIST_MODE_MINKOWSKI_SQ        3u
 #define DIST_MODE_MINKOWSKI_GEOD      4u
 #define DIST_MODE_ANTIPODAL_EUCLIDEAN 5u
+#define DIST_MODE_ANTIPODAL_MINKOWSKI 6u
 
 inline float asinh_over_x_f(float z) {
     if (z < 1e-4f) return 1.0f - (z * z) * (1.0f / 6.0f);
@@ -4280,6 +4367,13 @@ kernel void distance_fwd(
 
         if (mode == DIST_MODE_MINKOWSKI_SIM) {
             out = dot - hyp;
+        } else if (mode == DIST_MODE_ANTIPODAL_MINKOWSKI) {
+            float two_hyp = 2.0f * hyp;
+            float two_dot = 2.0f * dot;
+            float dp = sqrt(max(two_hyp + two_dot, 0.0f) + eps);
+            float dm = sqrt(max(two_hyp - two_dot, 0.0f) + eps);
+            float half_sc = 0.5f * sqrt(c);
+            out = dp * asinh_over_x_f(half_sc * dp) - dm * asinh_over_x_f(half_sc * dm);
         } else {
             float dist_sq = max(2.0f * (hyp - dot), 0.0f);
             if (mode == DIST_MODE_MINKOWSKI_SQ) {
@@ -4355,25 +4449,50 @@ kernel void distance_bwd(
             float u_x = u_x_buf[b * M + i];
             float u_y = u_y_buf[b * N + j];
             float hyp = minkowski_hyp_f(x_sq, y_sq, u_x, u_y, c);
-            float dist_sq = 2.0f * (hyp - dot);
 
-            if (mode == DIST_MODE_MINKOWSKI_SIM) {
-                grad_neg_dot = -grad_out;
-            } else if (mode == DIST_MODE_MINKOWSKI_SQ) {
-                grad_neg_dot = (dist_sq > 0.0f) ? (2.0f * grad_out) : 0.0f;
-            } else {
-                float lorentz_dist = sqrt(max(dist_sq, 0.0f) + eps);
-                float z = 0.5f * sqrt(c) * lorentz_dist;
-                float inv_sqrt_1pz2 = rsqrt(1.0f + z * z);
-                grad_neg_dot = (dist_sq > 0.0f) ? (grad_out * inv_sqrt_1pz2 / lorentz_dist) : 0.0f;
+            if (mode == DIST_MODE_ANTIPODAL_MINKOWSKI) {
+                float two_hyp = 2.0f * hyp;
+                float two_dot = 2.0f * dot;
+                float sp = two_hyp + two_dot;
+                float sm = two_hyp - two_dot;
+                float dp = sqrt(max(sp, 0.0f) + eps);
+                float dm = sqrt(max(sm, 0.0f) + eps);
+                float half_sc = 0.5f * sqrt(c);
+                float zp = half_sc * dp;
+                float zm = half_sc * dm;
+                float inv_rp = rsqrt(1.0f + zp * zp);
+                float inv_rm = rsqrt(1.0f + zm * zm);
+                float gp = (sp > 0.0f) ? (inv_rp / dp) : 0.0f;
+                float gm = (sm > 0.0f) ? (inv_rm / dm) : 0.0f;
+                float g_hyp = grad_out * (gp - gm);
+                grad_neg_dot = -grad_out * (gp + gm);
+                grad_sq_buf[base_mn] = g_hyp;
 
                 if (need_grad_c) {
-                    grad_c_elem = grad_out * minkowski_geod_dd_dc_f(lorentz_dist, z, c, inv_sqrt_1pz2);
+                    grad_c_elem = g_hyp * minkowski_dh_dc_f(x_sq, y_sq, u_x, u_y)
+                        + grad_out * (minkowski_geod_dd_dc_f(dp, zp, c, inv_rp) - minkowski_geod_dd_dc_f(dm, zm, c, inv_rm));
                 }
-            }
+            } else {
+                float dist_sq = 2.0f * (hyp - dot);
 
-            if (need_grad_c && grad_neg_dot != 0.0f) {
-                grad_c_elem += grad_neg_dot * minkowski_dh_dc_f(x_sq, y_sq, u_x, u_y);
+                if (mode == DIST_MODE_MINKOWSKI_SIM) {
+                    grad_neg_dot = -grad_out;
+                } else if (mode == DIST_MODE_MINKOWSKI_SQ) {
+                    grad_neg_dot = (dist_sq > 0.0f) ? (2.0f * grad_out) : 0.0f;
+                } else {
+                    float lorentz_dist = sqrt(max(dist_sq, 0.0f) + eps);
+                    float z = 0.5f * sqrt(c) * lorentz_dist;
+                    float inv_sqrt_1pz2 = rsqrt(1.0f + z * z);
+                    grad_neg_dot = (dist_sq > 0.0f) ? (grad_out * inv_sqrt_1pz2 / lorentz_dist) : 0.0f;
+
+                    if (need_grad_c) {
+                        grad_c_elem = grad_out * minkowski_geod_dd_dc_f(lorentz_dist, z, c, inv_sqrt_1pz2);
+                    }
+                }
+
+                if (need_grad_c && grad_neg_dot != 0.0f) {
+                    grad_c_elem += grad_neg_dot * minkowski_dh_dc_f(x_sq, y_sq, u_x, u_y);
+                }
             }
         }
 
@@ -4439,7 +4558,7 @@ def mps_distance_bwd(
 ) -> tuple[Tensor, Tensor | None, Tensor | None]:
     batch, m, n = shape(dot, 'b m n')
     grad_dot = torch.empty_like(dot)
-    is_antipodal = mode == DIST_MODE_ANTIPODAL_EUCLIDEAN
+    is_antipodal = mode in (DIST_MODE_ANTIPODAL_EUCLIDEAN, DIST_MODE_ANTIPODAL_MINKOWSKI)
     grad_sq = torch.empty_like(dot) if is_antipodal else dot.new_empty(1)
     num_groups = ceil_div(m * n, 256)
     dc_partials = torch.empty((batch, num_groups), device = dot.device, dtype = torch.float32) if need_grad_c else dot.new_empty(1)

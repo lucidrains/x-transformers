@@ -432,24 +432,10 @@ def test_l2_distance_flash_parity(antipodal):
     assert torch.allclose(dk_f, dk_e, atol = 1e-4, rtol = 1e-4)
     assert torch.allclose(dv_f, dv_e, atol = 1e-4, rtol = 1e-4)
 
-@param('attn_hyperbolic_type', ('minkowski', 'geodesic'))
+@param('attn_hyperbolic_antipodal', (False, True))
 @param('attn_one_kv_head', (True, False))
 @param('attn_flash', (False, True))
-def test_hyperbolic(attn_hyperbolic_type, attn_one_kv_head, attn_flash):
-
-    if attn_hyperbolic_type == 'geodesic' and attn_flash:
-        with pytest.raises(AssertionError):
-            Decoder(
-                dim = 128,
-                depth = 2,
-                heads = 4,
-                rotary_pos_emb = True,
-                attn_flash = True,
-                attn_one_kv_head = attn_one_kv_head,
-                attn_hyperbolic_type = 'geodesic',
-            )
-        return
-
+def test_hyperbolic(attn_hyperbolic_antipodal, attn_one_kv_head, attn_flash):
     model = TransformerWrapper(
         num_tokens = 256,
         max_seq_len = 128,
@@ -460,7 +446,8 @@ def test_hyperbolic(attn_hyperbolic_type, attn_one_kv_head, attn_flash):
             rotary_pos_emb = True,
             attn_flash = attn_flash,
             attn_one_kv_head = attn_one_kv_head,
-            attn_hyperbolic_type = attn_hyperbolic_type,
+            attn_hyperbolic = not attn_hyperbolic_antipodal,
+            attn_hyperbolic_antipodal = attn_hyperbolic_antipodal,
         )
     )
 
@@ -468,7 +455,8 @@ def test_hyperbolic(attn_hyperbolic_type, attn_one_kv_head, attn_flash):
 
     model(x)
 
-def test_hyperbolic_learned_curvature():
+@param('antipodal', (False, True))
+def test_hyperbolic_learned_curvature(antipodal):
     from x_transformers import HyperbolicAttend
 
     model = TransformerWrapper(
@@ -479,6 +467,7 @@ def test_hyperbolic_learned_curvature():
             depth = 2,
             heads = 4,
             rotary_pos_emb = True,
+            attn_hyperbolic_antipodal = antipodal,
             attn_hyperbolic_curvature = 0.75,
             attn_hyperbolic_learned_curvature = True,
         )
@@ -489,7 +478,7 @@ def test_hyperbolic_learned_curvature():
 
     for attend in attends:
         assert isinstance(attend, HyperbolicAttend)
-        assert attend.mode == 'minkowski'
+        assert attend.antipodal is antipodal
         assert attend.raw_curvature is not None
         assert attend.raw_curvature.shape == (4,)
         assert torch.allclose(attend.get_curvature(), torch.full((4,), 0.75), atol = 1e-6)
@@ -507,24 +496,10 @@ def test_hyperbolic_learned_curvature():
         attends[0].raw_curvature.fill_(-100.)
         assert (attends[0].get_curvature() >= 0.).all()
 
-def test_hyperbolic_geodesic_assertions():
+def test_hyperbolic_zero_curvature_is_euclidean():
     from x_transformers import HyperbolicAttend
-
-    with pytest.raises(AssertionError):
-        HyperbolicAttend(heads = 4, dim_head = 32, mode = 'geodesic', learned_curvature = True)
-
-    with pytest.raises(AssertionError):
-        HyperbolicAttend(heads = 4, dim_head = 32, mode = 'geodesic', flash = True)
-
-    with pytest.raises(AssertionError):
-        HyperbolicAttend(heads = 4, dim_head = 32, mode = 'geodesic', flash_fn = F.scaled_dot_product_attention)
-
-    with pytest.raises(AssertionError):
-        Decoder(dim = 128, depth = 1, heads = 4, attn_hyperbolic_type = 'geodesic', attn_hyperbolic_learned_curvature = True)
-
-def test_hyperbolic_minkowski_zero_curvature_is_euclidean():
-    from x_transformers import HyperbolicAttend
-    from x_transformers.attend import Attend, qk_l2_dist_squared, qk_minkowski_sim
+    from x_transformers.attend import Attend
+    from x_transformers.spaces import qk_l2_dist_squared, qk_minkowski_sim, qk_antipodal_euclidean_sim, qk_antipodal_minkowski_sim
 
     torch.manual_seed(0)
     q = torch.randn(2, 4, 24, 32, requires_grad = True)
@@ -532,10 +507,11 @@ def test_hyperbolic_minkowski_zero_curvature_is_euclidean():
     v = torch.randn(2, 4, 24, 32, requires_grad = True)
 
     assert torch.allclose(qk_minkowski_sim(q, k, 0.), -0.5 * qk_l2_dist_squared(q, k), atol = 1e-5, rtol = 1e-5)
+    assert torch.allclose(qk_antipodal_minkowski_sim(q, k, 0.), qk_antipodal_euclidean_sim(q, k), atol = 1e-5, rtol = 1e-5)
 
     scale = 32 ** -0.5
     euclid = Attend(l2_distance = True, causal = True, scale = scale)
-    mink = HyperbolicAttend(heads = 4, dim_head = 32, mode = 'minkowski', curvature = 0., causal = True, scale = 2. * scale)
+    mink = HyperbolicAttend(heads = 4, dim_head = 32, antipodal = False, curvature = 0., causal = True, scale = 2. * scale)
 
     out_e, _ = euclid(q, k, v)
     dq_e, dk_e, dv_e = torch.autograd.grad(out_e.square().sum(), (q, k, v))
@@ -548,16 +524,24 @@ def test_hyperbolic_minkowski_zero_curvature_is_euclidean():
     assert torch.allclose(dk_m, dk_e, atol = 1e-5, rtol = 1e-5)
     assert torch.allclose(dv_m, dv_e, atol = 1e-5, rtol = 1e-5)
 
-def test_hyperbolic_geodesic_attn():
-    attn = Attention(dim = 128, dim_head = 32, heads = 4, causal = True, hyperbolic_type = 'geodesic')
-    x = torch.randn(2, 32, 128)
-    out = attn(x)
-    assert out.shape == x.shape
+    anti_e = Attend(l2_distance_antipodal = True, causal = True)
+    anti_m = HyperbolicAttend(heads = 4, dim_head = 32, antipodal = True, curvature = 0., causal = True)
+
+    out_ae, _ = anti_e(q, k, v)
+    dq_ae, dk_ae, dv_ae = torch.autograd.grad(out_ae.square().sum(), (q, k, v))
+
+    out_am = anti_m(q, k, v)
+    dq_am, dk_am, dv_am = torch.autograd.grad(out_am.square().sum(), (q, k, v))
+
+    assert torch.allclose(out_am, out_ae, atol = 1e-6, rtol = 1e-6)
+    assert torch.allclose(dq_am, dq_ae, atol = 1e-5, rtol = 1e-5)
+    assert torch.allclose(dk_am, dk_ae, atol = 1e-5, rtol = 1e-5)
+    assert torch.allclose(dv_am, dv_ae, atol = 1e-5, rtol = 1e-5)
 
 def test_custom_attend_hyperbolic():
     from x_transformers import HyperbolicAttend
 
-    attend = HyperbolicAttend(heads = 4, dim_head = 32)
+    attend = HyperbolicAttend(heads = 4, dim_head = 32, antipodal = True, learned_curvature = True)
 
     model = TransformerWrapper(
         num_tokens = 256,
@@ -574,13 +558,13 @@ def test_custom_attend_hyperbolic():
 
     attends = [layer.attend for _, layer, _ in model.attn_layers.layers if isinstance(layer, Attention)]
     assert attends[0] is not attends[1] and attends[0] is not attend
-    assert attends[0].q_weight is not attends[1].q_weight
+    assert attends[0].raw_curvature is not attends[1].raw_curvature
 
     x = torch.randint(0, 256, (2, 32))
     logits = model(x)
     logits.sum().backward()
 
-    assert all(a.log_scale.grad is not None for a in attends)
+    assert all(a.raw_curvature.grad is not None for a in attends)
 
 def test_custom_attend_fisher_rao():
     from einops import einsum
@@ -5054,6 +5038,7 @@ def test_cached_inference_past_max_seq_len_and_chunk_boundaries():
     dict(minkowski_logits = True),
     dict(minkowski_logits = True, logits_head_kwargs = dict(curvature = 4., learned_curvature = True)),
     dict(minkowski_logits = True, logits_head_kwargs = dict(curvature = 4., squared = True)),
+    dict(minkowski_logits = True, logits_head_kwargs = dict(curvature = 1., antipodal = True, learned_curvature = True)),
 ))
 def test_euclidean_and_minkowski_logits(head_kwargs):
     from x_transformers import EuclideanLinear, MinkowskiLinear
@@ -5378,6 +5363,7 @@ def test_distance_backends_and_parity(monkeypatch):
         antipodal_euclidean_sim,
         minkowski_dist,
         minkowski_sim,
+        antipodal_minkowski_sim,
         get_distance_backend,
         set_distance_backend,
         use_distance_backend,
@@ -5434,6 +5420,18 @@ def test_distance_backends_and_parity(monkeypatch):
     antipodal64 = ((xa_sq + wa_sq + 2. * dot64).clamp(min = 0.) + 1e-6).sqrt() - ((xa_sq + wa_sq - 2. * dot64).clamp(min = 0.) + 1e-6).sqrt()
     antipodal64.backward(g64)
 
+    xm64 = x_cpu.double().requires_grad_(True)
+    wm64 = w_cpu.double().requires_grad_(True)
+    cm64 = torch.tensor(1.5, dtype = torch.float64, requires_grad = True)
+    xm_sq = reduce(xm64.square(), '... d -> ... 1', 'sum')
+    wm_sq = reduce(wm64.square(), 'n d -> n', 'sum')
+    hypm64 = minkowski_hyp_term(xm_sq, wm_sq, cm64)
+    dotm64 = F.linear(xm64, wm64)
+    dp64 = ((2. * (hypm64 + dotm64)).clamp(min = 0.) + 1e-6).sqrt()
+    dm64 = ((2. * (hypm64 - dotm64)).clamp(min = 0.) + 1e-6).sqrt()
+    antipodal_mink64 = dp64 * asinh_over_x(0.5 * cm64.sqrt() * dp64) - dm64 * asinh_over_x(0.5 * cm64.sqrt() * dm64)
+    antipodal_mink64.backward(g64)
+
     for dev in devices:
         backends = ['torch', 'cpu']
         if dev.type == 'mps':
@@ -5470,6 +5468,19 @@ def test_distance_backends_and_parity(monkeypatch):
             assert torch.allclose(anti.detach().cpu(), antipodal64.detach().float(), atol = 2e-4, rtol = 2e-4)
             assert torch.allclose(xa.grad.cpu(), xa64.grad.float(), atol = 2e-4, rtol = 2e-4)
             assert torch.allclose(wa.grad.cpu(), wa64.grad.float(), atol = 2e-4, rtol = 2e-4)
+
+            xm = x_cpu.clone().to(dev).requires_grad_(True)
+            wm = w_cpu.clone().to(dev).requires_grad_(True)
+            cm = torch.tensor(1.5, device = dev, requires_grad = True)
+            anti_m = antipodal_minkowski_sim(xm, wm, cm, backend = bk)
+            anti_m.backward(g64.float().to(dev))
+            assert torch.allclose(anti_m.detach().cpu(), antipodal_mink64.detach().float(), atol = 2e-4, rtol = 2e-4)
+            assert torch.allclose(xm.grad.cpu(), xm64.grad.float(), atol = 2e-4, rtol = 2e-4)
+            assert torch.allclose(wm.grad.cpu(), wm64.grad.float(), atol = 2e-4, rtol = 2e-4)
+            assert torch.allclose(cm.grad.cpu(), cm64.grad.float(), atol = 2e-4, rtol = 2e-4)
+
+            anti_m_zero = antipodal_minkowski_sim(xm.detach(), wm.detach(), 0., backend = bk)
+            assert torch.allclose(anti_m_zero, antipodal_euclidean_sim(xm.detach(), wm.detach(), backend = bk), atol = 1e-4, rtol = 1e-4)
 
             q = q_cpu.clone().to(dev).requires_grad_(True)
             k = k_cpu.clone().to(dev).requires_grad_(True)

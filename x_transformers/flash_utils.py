@@ -26,6 +26,7 @@ SCORE_MODE_DOT = 0
 SCORE_MODE_EUCLIDEAN = 1
 SCORE_MODE_MINKOWSKI = 2
 SCORE_MODE_ANTIPODAL_EUCLIDEAN = 3
+SCORE_MODE_ANTIPODAL_MINKOWSKI = 4
 
 DIST_MODE_EUCLIDEAN_SQ = 0
 DIST_MODE_EUCLIDEAN = 1
@@ -33,6 +34,7 @@ DIST_MODE_MINKOWSKI_SIM = 2
 DIST_MODE_MINKOWSKI_SQ = 3
 DIST_MODE_MINKOWSKI_GEOD = 4
 DIST_MODE_ANTIPODAL_EUCLIDEAN = 5
+DIST_MODE_ANTIPODAL_MINKOWSKI = 6
 
 ANTIPODAL_EPS = 1e-6
 
@@ -303,6 +305,9 @@ def is_valid_minkowski_curvature(curvature: float | Tensor | None, heads: int, d
 
     return isinstance(curvature, (int, float)) and not isinstance(curvature, bool) and float(curvature) >= 0.
 
+def is_minkowski_score_mode(score_mode: int) -> bool:
+    return score_mode in (SCORE_MODE_MINKOWSKI, SCORE_MODE_ANTIPODAL_MINKOWSKI)
+
 def prepare_score_mode(
     l2_distance: bool,
     minkowski_curvature: float | Tensor | None,
@@ -310,10 +315,12 @@ def prepare_score_mode(
     device: torch.device,
     *,
     l2_distance_antipodal: bool = False,
+    minkowski_antipodal: bool = False,
     finalize: Callable[[Tensor], Tensor] | None = None
 ) -> PreparedScoreMode:
     has_l2 = l2_distance or l2_distance_antipodal
     assert not (has_l2 and exists(minkowski_curvature)), 'l2_distance and minkowski_curvature are mutually exclusive'
+    assert not (minkowski_antipodal and not exists(minkowski_curvature)), 'minkowski_antipodal requires minkowski_curvature'
 
     if l2_distance_antipodal:
         return PreparedScoreMode(score_mode = SCORE_MODE_ANTIPODAL_EUCLIDEAN)
@@ -323,6 +330,8 @@ def prepare_score_mode(
 
     if not exists(minkowski_curvature):
         return PreparedScoreMode(score_mode = SCORE_MODE_DOT)
+
+    score_mode = SCORE_MODE_ANTIPODAL_MINKOWSKI if minkowski_antipodal else SCORE_MODE_MINKOWSKI
 
     if torch.is_tensor(minkowski_curvature):
         assert minkowski_curvature.device == device and minkowski_curvature.is_floating_point(), (
@@ -335,7 +344,7 @@ def prepare_score_mode(
         per_head = minkowski_curvature.ndim == 1 and minkowski_curvature.shape[0] == heads and heads > 1
         curv_f32 = fin(minkowski_curvature.detach().float().reshape(-1))
         return PreparedScoreMode(
-            score_mode = SCORE_MODE_MINKOWSKI,
+            score_mode = score_mode,
             curv_scalar = 0.0,
             curv_f32 = curv_f32,
             curv_per_head = per_head,
@@ -347,7 +356,7 @@ def prepare_score_mode(
     )
     c_val = float(minkowski_curvature)
     assert c_val >= 0., f'minkowski_curvature must be non-negative, got {c_val}'
-    return PreparedScoreMode(score_mode = SCORE_MODE_MINKOWSKI, curv_scalar = c_val)
+    return PreparedScoreMode(score_mode = score_mode, curv_scalar = c_val)
 
 # positional embeddings (rotary, pope, inkling rel-proj)
 
@@ -645,6 +654,7 @@ def check_flash_shapes(
     l2_distance: bool = False,
     l2_distance_antipodal: bool = False,
     minkowski_curvature: float | Tensor | None = None,
+    minkowski_antipodal: bool = False,
     rotary_pos_emb = None,
     context_rotary_pos_emb = None,
     polar_pos_emb = None,
@@ -652,6 +662,8 @@ def check_flash_shapes(
     pos_emb_prefix_kv: int = 0
 ) -> tuple[int, int, int, int, int] | None:
     if (l2_distance or l2_distance_antipodal) and exists(minkowski_curvature):
+        return None
+    if minkowski_antipodal and not exists(minkowski_curvature):
         return None
 
     if not is_shape(q, 'b h n d'):

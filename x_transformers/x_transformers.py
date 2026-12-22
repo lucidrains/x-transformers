@@ -2138,8 +2138,8 @@ class Attention(Module):
         value_rmsnorm = False,      # used in alphagenome and bytedance's GR3 for further stability
         l2_distance = False,
         l2_distance_antipodal = False,
-        hyperbolic = False,                         # https://arxiv.org/abs/2610.20009
-        hyperbolic_type: Literal['minkowski', 'geodesic'] | None = None,
+        hyperbolic = False,                         # https://arxiv.org/abs/2610.20009 (Minkowski / Lorentz hyperboloid)
+        hyperbolic_antipodal = False,               # antipodal geodesic d_H(q, k^-) - d_H(q, k) on H^d_c
         hyperbolic_curvature = None,
         hyperbolic_learned_curvature = False,
         lucid = False,                              # https://arxiv.org/abs/2602.10410
@@ -2438,22 +2438,20 @@ class Attention(Module):
         self.is_lucid = False
         self.to_lucid_beta = None
 
-        use_hyperbolic = hyperbolic or exists(hyperbolic_type) or hyperbolic_learned_curvature
+        use_hyperbolic = hyperbolic or hyperbolic_antipodal or hyperbolic_learned_curvature
 
         if exists(custom_attend):
             self.attend = deepcopy(custom_attend)
         elif use_hyperbolic:
             assert not (l2_distance or l2_distance_antipodal)
             assert not use_value_precond, 'cannot combine value preconditioning and hyperbolic attention'
-            hyperbolic_mode = default(hyperbolic_type, 'minkowski')
             self.attend = HyperbolicAttend(
                 heads = heads,
                 dim_head = dim_head,
-                kv_heads = (kv_heads - latent_rope_subheads) if exists(latent_rope_subheads) else kv_heads,
-                mode = hyperbolic_mode,
+                antipodal = hyperbolic_antipodal,
                 curvature = hyperbolic_curvature,
                 learned_curvature = hyperbolic_learned_curvature,
-                scale = qk_norm_scale if qk_norm else (None if hyperbolic_mode == 'geodesic' else self.scale),
+                scale = qk_norm_scale if qk_norm else (None if hyperbolic_antipodal else self.scale),
                 qk_norm = qk_norm,
                 causal = causal,
                 dropout = dropout,
@@ -2540,18 +2538,6 @@ class Attention(Module):
                 sdp_kwargs = attend_sdp_kwargs,
                 flash_pack_seq = flash_pack_seq,
             )
-
-        can_share_qk = (
-            getattr(self.attend, 'share_qk_proj', False)
-            and not exists(dim_context)
-            and not exists(latent_rope_subheads)
-            and dim_q_input == dim_kv_input
-            and q_dim == k_dim
-            and res_heads == kv_res_heads
-        )
-
-        if can_share_qk:
-            self.to_k = self.to_q
 
         # head scaling
 
@@ -2869,9 +2855,6 @@ class Attention(Module):
         q = self.split_q_heads(q)
         k = q if same_qk else self.split_k_heads(k)
         v = self.split_v_heads(v)
-
-        if hasattr(self.attend, 'transform_qk'):
-            q, k = self.attend.transform_qk(q, k)
 
         # take care of decoupled rope from multi-latent attention
 

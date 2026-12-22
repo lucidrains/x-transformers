@@ -1023,7 +1023,12 @@ def test_mps_flash_cached_inference_past_max_seq_len(cfg):
 
 # euclidean distance & minkowski hyperbolic (including learned per-head softplus curvature)
 
-@param('score_kind', ('euclidean', 'antipodal_euclidean', 'minkowski_scalar', 'minkowski_zero', 'minkowski_tiny', 'minkowski_learned_scalar', 'minkowski_learned_per_head'))
+@param('score_kind', (
+    'euclidean', 'antipodal_euclidean',
+    'minkowski_scalar', 'minkowski_zero', 'minkowski_tiny', 'minkowski_learned_scalar', 'minkowski_learned_per_head',
+    'antipodal_minkowski_scalar', 'antipodal_minkowski_zero', 'antipodal_minkowski_tiny',
+    'antipodal_minkowski_learned_scalar', 'antipodal_minkowski_learned_per_head'
+))
 @param('dtype', (torch.float32, torch.float16, torch.bfloat16))
 @param('causal', (False, True))
 def test_mps_flash_euclidean_and_minkowski_dtypes(score_kind, dtype, causal):
@@ -1035,17 +1040,19 @@ def test_mps_flash_euclidean_and_minkowski_dtypes(score_kind, dtype, causal):
 
     l2_distance = score_kind == 'euclidean'
     l2_distance_antipodal = score_kind == 'antipodal_euclidean'
+    minkowski_antipodal = score_kind.startswith('antipodal_minkowski_')
+    base_kind = score_kind.removeprefix('antipodal_') if minkowski_antipodal else score_kind
     raw_c = raw_c_ref = None
 
-    if score_kind in ('euclidean', 'antipodal_euclidean'):
+    if base_kind in ('euclidean', 'antipodal_euclidean'):
         curv = curv_ref = None
-    elif score_kind == 'minkowski_scalar':
+    elif base_kind == 'minkowski_scalar':
         curv = curv_ref = 1.25
-    elif score_kind == 'minkowski_zero':
+    elif base_kind == 'minkowski_zero':
         curv = curv_ref = 0.0
-    elif score_kind == 'minkowski_tiny':
+    elif base_kind == 'minkowski_tiny':
         curv = curv_ref = 1e-6
-    elif score_kind == 'minkowski_learned_scalar':
+    elif base_kind == 'minkowski_learned_scalar':
         raw_c = torch.tensor(-0.3, device = 'mps', dtype = torch.float32, requires_grad = True)
         raw_c_ref = raw_c.detach().clone().requires_grad_(True)
         curv = torch.nn.functional.softplus(raw_c)
@@ -1056,10 +1063,10 @@ def test_mps_flash_euclidean_and_minkowski_dtypes(score_kind, dtype, causal):
         curv = torch.nn.functional.softplus(raw_c)
         curv_ref = torch.nn.functional.softplus(raw_c_ref)
 
-    out, _ = Attend(causal = causal, l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = True)(q, k, v, minkowski_curvature = curv)
+    out, _ = Attend(causal = causal, l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = True)(q, k, v, minkowski_curvature = curv, minkowski_antipodal = minkowski_antipodal)
     out.backward(grad_out)
 
-    ref, _ = Attend(causal = causal, l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(q_ref, k_ref, v_ref, minkowski_curvature = curv_ref)
+    ref, _ = Attend(causal = causal, l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(q_ref, k_ref, v_ref, minkowski_curvature = curv_ref, minkowski_antipodal = minkowski_antipodal)
     ref.backward(grad_out.float())
     torch.mps.synchronize()
 
@@ -1074,7 +1081,7 @@ def test_mps_flash_euclidean_and_minkowski_dtypes(score_kind, dtype, causal):
     if exists(raw_c):
         assert_grads_close((raw_c.grad,), (raw_c_ref.grad,), tol * 4., rtol = 2e-2 if dtype != torch.float32 else 1e-3)
 
-@param('score_kind', ('euclidean', 'antipodal_euclidean', 'minkowski'))
+@param('score_kind', ('euclidean', 'antipodal_euclidean', 'minkowski', 'antipodal_minkowski'))
 @param('shape_cfg', (
     (4, 1, 64, 64, 64, 64),    # MQA
     (4, 2, 40, 73, 37, 51),    # cross-attn + odd non-square dims
@@ -1088,6 +1095,7 @@ def test_mps_flash_euclidean_and_minkowski_shapes(score_kind, shape_cfg):
     heads, kv_heads, q_len, k_len, dim_qk, dim_v = shape_cfg
     l2_distance = score_kind == 'euclidean'
     l2_distance_antipodal = score_kind == 'antipodal_euclidean'
+    minkowski_antipodal = score_kind == 'antipodal_minkowski'
 
     q = torch.randn(2, heads, q_len, dim_qk, device = 'mps', requires_grad = True)
     k = torch.randn(2, kv_heads, k_len, dim_qk, device = 'mps', requires_grad = True)
@@ -1096,7 +1104,7 @@ def test_mps_flash_euclidean_and_minkowski_shapes(score_kind, shape_cfg):
     grad_out = torch.randn(2, heads, q_len, dim_v, device = 'mps')
 
     raw_c = raw_c_ref = curv = curv_ref = None
-    if score_kind == 'minkowski':
+    if score_kind in ('minkowski', 'antipodal_minkowski'):
         raw_c = torch.linspace(-1.5, 1.0, heads, device = 'mps', requires_grad = True)
         raw_c_ref = raw_c.detach().clone().requires_grad_(True)
         curv = torch.nn.functional.softplus(raw_c)
@@ -1109,6 +1117,7 @@ def test_mps_flash_euclidean_and_minkowski_shapes(score_kind, shape_cfg):
         l2_distance = l2_distance,
         l2_distance_antipodal = l2_distance_antipodal,
         minkowski_curvature = curv,
+        minkowski_antipodal = minkowski_antipodal,
     )
     out.backward(grad_out)
 
@@ -1120,7 +1129,7 @@ def test_mps_flash_euclidean_and_minkowski_shapes(score_kind, shape_cfg):
             assert torch.isfinite(raw_c.grad).all() and (raw_c.grad == 0).all()
         return
 
-    ref, _ = Attend(causal = (q_len == k_len), l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(q_ref, k_ref, v_ref, minkowski_curvature = curv_ref)
+    ref, _ = Attend(causal = (q_len == k_len), l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(q_ref, k_ref, v_ref, minkowski_curvature = curv_ref, minkowski_antipodal = minkowski_antipodal)
     ref.backward(grad_out)
     torch.mps.synchronize()
 
@@ -1157,7 +1166,7 @@ def test_mps_flash_minkowski_zero_curvature_matches_euclidean():
     assert_grads_close((out_m, q2.grad, k2.grad, v2.grad), (out_e, q.grad, k.grad, v.grad), 1e-5)
     assert_grads_close((c_zero.grad,), (c_zero_ref.grad,), 2e-4, rtol = 1e-3)
 
-@param('score_kind', ('euclidean', 'antipodal_euclidean', 'minkowski'))
+@param('score_kind', ('euclidean', 'antipodal_euclidean', 'minkowski', 'antipodal_minkowski'))
 @param('feature_cfg', ('mask_sink_clamp', 'window_4d_mask', 'talking_heads', 'rotary_xpos', 'pope_rel_proj'))
 def test_mps_flash_euclidean_and_minkowski_features(score_kind, feature_cfg):
     from x_transformers.x_transformers import RotaryEmbedding, PolarEmbedding, RelativeProjPositionalBias, apply_rotary_to_qk, apply_polar_to_qk
@@ -1170,8 +1179,9 @@ def test_mps_flash_euclidean_and_minkowski_features(score_kind, feature_cfg):
 
     l2_distance = score_kind == 'euclidean'
     l2_distance_antipodal = score_kind == 'antipodal_euclidean'
+    minkowski_antipodal = score_kind == 'antipodal_minkowski'
     raw_c = raw_c_ref = curv = curv_ref = None
-    if score_kind == 'minkowski':
+    if score_kind in ('minkowski', 'antipodal_minkowski'):
         raw_c = torch.tensor([-1.2, 0.0, 0.7, 1.8], device = 'mps', requires_grad = True)
         raw_c_ref = raw_c.detach().clone().requires_grad_(True)
         curv = torch.nn.functional.softplus(raw_c)
@@ -1194,11 +1204,12 @@ def test_mps_flash_euclidean_and_minkowski_features(score_kind, feature_cfg):
             l2_distance = l2_distance,
             l2_distance_antipodal = l2_distance_antipodal,
             minkowski_curvature = curv,
+            minkowski_antipodal = minkowski_antipodal,
         )
         out.backward(grad_out)
 
         ref, _ = Attend(causal = True, softclamp_logits = True, logit_softclamp_value = 15., l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(
-            q_ref, k_ref, v_ref, mask = mask, sink_logits = sink_ref, minkowski_curvature = curv_ref
+            q_ref, k_ref, v_ref, mask = mask, sink_logits = sink_ref, minkowski_curvature = curv_ref, minkowski_antipodal = minkowski_antipodal
         )
         ref.backward(grad_out)
         torch.mps.synchronize()
@@ -1220,11 +1231,12 @@ def test_mps_flash_euclidean_and_minkowski_features(score_kind, feature_cfg):
             l2_distance = l2_distance,
             l2_distance_antipodal = l2_distance_antipodal,
             minkowski_curvature = curv,
+            minkowski_antipodal = minkowski_antipodal,
         )
         out.backward(grad_out)
 
         ref, _ = Attend(causal = False, l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(
-            q_ref, k_ref, v_ref, mask = m4 & rearrange(win_mask, 'i j -> 1 1 i j'), minkowski_curvature = curv_ref
+            q_ref, k_ref, v_ref, mask = m4 & rearrange(win_mask, 'i j -> 1 1 i j'), minkowski_curvature = curv_ref, minkowski_antipodal = minkowski_antipodal
         )
         ref.backward(grad_out)
         torch.mps.synchronize()
@@ -1248,10 +1260,10 @@ def test_mps_flash_euclidean_and_minkowski_features(score_kind, feature_cfg):
                 p.normal_(0., 0.2)
             eager_attend.load_state_dict(flash_attend.state_dict())
 
-        out, _ = flash_attend(q, k, v, minkowski_curvature = curv)
+        out, _ = flash_attend(q, k, v, minkowski_curvature = curv, minkowski_antipodal = minkowski_antipodal)
         out.backward(grad_out)
 
-        ref, _ = eager_attend(q_ref, k_ref, v_ref, minkowski_curvature = curv_ref)
+        ref, _ = eager_attend(q_ref, k_ref, v_ref, minkowski_curvature = curv_ref, minkowski_antipodal = minkowski_antipodal)
         ref.backward(grad_out)
         torch.mps.synchronize()
 
@@ -1272,11 +1284,12 @@ def test_mps_flash_euclidean_and_minkowski_features(score_kind, feature_cfg):
             l2_distance = l2_distance,
             l2_distance_antipodal = l2_distance_antipodal,
             minkowski_curvature = curv,
+            minkowski_antipodal = minkowski_antipodal,
         )
         out.backward(grad_out)
 
         qr, kr = apply_rotary_to_qk(q_ref, k_ref, rotary_emb, prefix_kv = 4)
-        ref, _ = Attend(causal = True, l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(qr, kr, v_ref, minkowski_curvature = curv_ref)
+        ref, _ = Attend(causal = True, l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(qr, kr, v_ref, minkowski_curvature = curv_ref, minkowski_antipodal = minkowski_antipodal)
         ref.backward(grad_out)
         torch.mps.synchronize()
 
@@ -1309,13 +1322,14 @@ def test_mps_flash_euclidean_and_minkowski_features(score_kind, feature_cfg):
             l2_distance = l2_distance,
             l2_distance_antipodal = l2_distance_antipodal,
             minkowski_curvature = curv,
+            minkowski_antipodal = minkowski_antipodal,
         )
         out.backward(grad_out)
 
         qp, kp = apply_polar_to_qk(q_ref, k_ref, pope_ref(pos))
         rel_bias = rel_proj_ref(x_in, seq_len_k = n)
-        pope_scale = (2. ** -0.5) if l2_distance_antipodal else (d ** -0.5)
-        ref, _ = Attend(causal = True, scale = pope_scale, l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(qp, kp, v_ref, attn_bias = rel_bias, minkowski_curvature = curv_ref)
+        pope_scale = (2. ** -0.5) if (l2_distance_antipodal or minkowski_antipodal) else (d ** -0.5)
+        ref, _ = Attend(causal = True, scale = pope_scale, l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(qp, kp, v_ref, attn_bias = rel_bias, minkowski_curvature = curv_ref, minkowski_antipodal = minkowski_antipodal)
         ref.backward(grad_out)
         torch.mps.synchronize()
 
@@ -1328,13 +1342,14 @@ def test_mps_flash_euclidean_and_minkowski_features(score_kind, feature_cfg):
     if exists(raw_c):
         assert_grads_close((raw_c.grad,), (raw_c_ref.grad,), 5e-4, rtol = 2e-3)
 
-@param('mode', ('l2_rotary', 'l2_pope', 'antipodal_rotary', 'antipodal_pope', 'minkowski_rotary', 'minkowski_pope_rel_proj'))
+@param('mode', ('l2_rotary', 'l2_pope', 'antipodal_rotary', 'antipodal_pope', 'minkowski_rotary', 'minkowski_pope_rel_proj', 'antipodal_minkowski_rotary', 'antipodal_minkowski_pope_rel_proj'))
 def test_mps_flash_e2e_euclidean_and_hyperbolic(mode, monkeypatch):
     import x_transformers.x_transformers as xt
 
     torch.manual_seed(44)
     is_l2 = mode.startswith('l2_')
-    is_antipodal = mode.startswith('antipodal_')
+    is_antipodal_mink = mode.startswith('antipodal_minkowski_')
+    is_antipodal = mode.startswith('antipodal_') and not is_antipodal_mink
     is_hyp = not (is_l2 or is_antipodal)
     use_pope = 'pope' in mode
     use_rel_proj = 'rel_proj' in mode
@@ -1351,7 +1366,8 @@ def test_mps_flash_e2e_euclidean_and_hyperbolic(mode, monkeypatch):
         attn_rel_proj_max_dist = 48,
         attn_l2_distance = is_l2,
         attn_l2_distance_antipodal = is_antipodal,
-        attn_hyperbolic = is_hyp,
+        attn_hyperbolic = is_hyp and not is_antipodal_mink,
+        attn_hyperbolic_antipodal = is_antipodal_mink,
         attn_hyperbolic_curvature = 0.8,
         attn_hyperbolic_learned_curvature = is_hyp,
         verbose = False

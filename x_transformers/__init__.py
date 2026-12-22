@@ -22,6 +22,7 @@ from x_transformers.spaces import (
     antipodal_euclidean_sim,
     minkowski_dist,
     minkowski_sim,
+    antipodal_minkowski_sim,
     get_distance_backend,
     set_distance_backend,
     use_distance_backend,
