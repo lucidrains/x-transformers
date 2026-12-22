@@ -1897,6 +1897,26 @@ def test_attn_pooler(
 
     assert out.shape == (2, num_pooled_tokens, 77)
 
+@param('depth', (1, 3))
+def test_attn_pool_attn_kwargs(depth):
+    from x_transformers.x_transformers import AttentionPool
+
+    pool = AttentionPool(
+        dim = 32,
+        depth = depth,
+        heads = 2,
+        dim_head = 16,
+        attn_kwargs = dict(qk_norm = True)
+    )
+
+    attns = [module for module in pool.modules() if isinstance(module, Attention)]
+
+    assert len(attns) == depth
+    assert all(attn.qk_norm for attn in attns)
+
+    pooled = pool(torch.randn(2, 10, 32))
+    assert pooled.shape == (2, 1, 32)
+
 @pytest.mark.parametrize('shift_tokens', (1, 2, (0, 1, 0, 1)))
 def test_shift_tokens_ignores_padding(shift_tokens):
     model = TransformerWrapper(
