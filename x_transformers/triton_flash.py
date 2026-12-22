@@ -21,6 +21,7 @@ from x_transformers.flash_utils import (
     DIST_MODE_MINKOWSKI_SIM,
     DIST_MODE_MINKOWSKI_SQ,
     DIST_MODE_MINKOWSKI_GEOD,
+    DIST_MODE_ANTIPODAL_EUCLIDEAN,
     apply_pos_emb_fallback,
     ceil_div,
     check_flash_shapes,
@@ -188,6 +189,7 @@ def can_use_triton_flash(
     training: bool = False,
     talking_heads: bool = False,
     l2_distance: bool = False,
+    l2_distance_antipodal: bool = False,
     minkowski_curvature: float | Tensor | None = None,
     rotary_pos_emb = None,
     context_rotary_pos_emb = None,
@@ -211,6 +213,7 @@ def can_use_triton_flash(
         allow_bias = True,
         allow_rel_proj_talking = True,
         l2_distance = l2_distance,
+        l2_distance_antipodal = l2_distance_antipodal,
         minkowski_curvature = minkowski_curvature,
         rotary_pos_emb = rotary_pos_emb,
         context_rotary_pos_emb = context_rotary_pos_emb,
@@ -424,7 +427,23 @@ if HAS_TRITON:
             num = a_sq[:, None] + b_sq[None, :] + (curv * a_sq[:, None]) * b_sq[None, :]
             den = 1.0 + u_a[:, None] * u_b[None, :]
             return dot - num / den
+        if SCORE_MODE == 3:
+            sum_sq = a_sq[:, None] + b_sq[None, :]
+            two_dot = 2.0 * dot
+            d_plus = tl.sqrt(tl.maximum(sum_sq + two_dot, 0.0) + 1e-6)
+            d_minus = tl.sqrt(tl.maximum(sum_sq - two_dot, 0.0) + 1e-6)
+            return d_plus - d_minus
         return dot
+
+    @triton.jit
+    def _antipodal_bwd_weights(dot, a_sq, b_sq):
+        sum_sq = a_sq[:, None] + b_sq[None, :]
+        two_dot = 2.0 * dot
+        sp = sum_sq + two_dot
+        sm = sum_sq - two_dot
+        gp = tl.where(sp > 0.0, 1.0 / tl.sqrt(tl.maximum(sp, 0.0) + 1e-6), 0.0)
+        gm = tl.where(sm > 0.0, 1.0 / tl.sqrt(tl.maximum(sm, 0.0) + 1e-6), 0.0)
+        return gp + gm, gm - gp
 
     @triton.jit
     def _minkowski_dc_factor(a_sq, u_a, b_sq, u_b):
@@ -801,7 +820,8 @@ if HAS_TRITON:
                 qk = tl.dot(q, tl.trans(k), input_precision = 'ieee')
 
             u_k = tl.sqrt(1.0 + curv * k_sq) if SCORE_MODE == 2 else 1.0
-            qk = _eval_raw_score(qk, q_sq, u_q, k_sq, u_k, curv, SCORE_MODE)
+            dot_qk = qk
+            qk = _eval_raw_score(dot_qk, q_sq, u_q, k_sq, u_k, curv, SCORE_MODE)
 
             dp = tl.dot(do, tl.trans(v), input_precision = 'ieee')
 
@@ -830,7 +850,12 @@ if HAS_TRITON:
 
             ds = tl.where(valid, prob * (dp - delta[:, None]) * sec2, 0.0)
 
-            if SCORE_MODE == 1:
+            ds_dot = ds
+            if SCORE_MODE == 3:
+                aw_dot, aw_self = _antipodal_bwd_weights(dot_qk, q_sq, k_sq)
+                ds_dot = ds * aw_dot
+                row_coef = row_coef + tl.sum(ds * aw_self, axis = 1)
+            elif SCORE_MODE == 1:
                 row_coef = row_coef + tl.sum(ds, axis = 1)
             elif SCORE_MODE == 2:
                 row_coef = row_coef + tl.sum(ds * u_k[None, :], axis = 1)
@@ -852,11 +877,11 @@ if HAS_TRITON:
                 )
 
             if HAS_POPE and (DO_DQ or DO_POPE_BIAS):
-                ds_cast = ds.to(k_c.dtype)
+                ds_cast = ds_dot.to(k_c.dtype)
                 dq_acc = dq_acc + tl.dot(ds_cast, k_c, input_precision = 'ieee')
                 dqs_acc = dqs_acc + tl.dot(ds_cast, k_s, input_precision = 'ieee')
             elif DO_DQ:
-                dq_acc = dq_acc + tl.dot(ds.to(k.dtype), k, input_precision = 'ieee')
+                dq_acc = dq_acc + tl.dot(ds_dot.to(k.dtype), k, input_precision = 'ieee')
 
         if DO_DCURV:
             cta_id = (batch_idx * num_q_blocks + q_block).to(tl.int64)
@@ -1004,7 +1029,8 @@ if HAS_TRITON:
                     s_t = tl.dot(k, tl.trans(q), input_precision = 'ieee')
 
                 u_q = tl.sqrt(1.0 + curv * q_sq) if SCORE_MODE == 2 else 1.0
-                s_t = _eval_raw_score(s_t, k_sq, u_k, q_sq, u_q, curv, SCORE_MODE)
+                dot_t = s_t
+                s_t = _eval_raw_score(dot_t, k_sq, u_k, q_sq, u_q, curv, SCORE_MODE)
 
                 rel_overlap = _rel_proj_overlaps(q_start, k_start, causal_offset, prefix_kv, rel_max_dist, BLOCK_M, BLOCK_N, HAS_REL_PROJ)
                 rel_b = _load_rel_proj_tile(
@@ -1039,19 +1065,24 @@ if HAS_TRITON:
                     if HAS_DROPOUT:
                         dp_t = tl.where(keep, dp_t * inv_keep_prob, 0.0)
                     ds_t = tl.where(valid, prob * (dp_t - delta[None, :]) * sec2, 0.0)
-                    if SCORE_MODE == 1:
+                    ds_t_dot = ds_t
+                    if SCORE_MODE == 3:
+                        aw_dot, aw_self = _antipodal_bwd_weights(dot_t, k_sq, q_sq)
+                        ds_t_dot = ds_t * aw_dot
+                        col_coef_g = col_coef_g + tl.sum(ds_t * aw_self, axis = 1)
+                    elif SCORE_MODE == 1:
                         col_coef_g = col_coef_g + tl.sum(ds_t, axis = 1)
                     elif SCORE_MODE == 2:
                         col_coef_g = col_coef_g + tl.sum(ds_t * u_q[None, :], axis = 1)
                     if HAS_POPE:
-                        ds_t_cast = ds_t.to(q_c.dtype)
+                        ds_t_cast = ds_t_dot.to(q_c.dtype)
                         dk_acc = dk_acc + tl.dot(ds_t_cast, q_c, input_precision = 'ieee')
                         dks_acc = dks_acc + tl.dot(ds_t_cast, q_s, input_precision = 'ieee')
                     else:
-                        dk_acc = dk_acc + tl.dot(ds_t.to(q.dtype), q, input_precision = 'ieee')
+                        dk_acc = dk_acc + tl.dot(ds_t_dot.to(q.dtype), q, input_precision = 'ieee')
 
             if DO_DK:
-                if SCORE_MODE == 1:
+                if SCORE_MODE == 1 or SCORE_MODE == 3:
                     col_coef_total = col_coef_total + col_coef_g
                 elif SCORE_MODE == 2:
                     col_coef_total = col_coef_total + col_coef_g / u_k
@@ -1174,12 +1205,20 @@ if HAS_TRITON:
 
                 if DO_OUT:
                     o_cur = _load_tile(Out_f32_ptr, q_base, offs_m, m_valid, offs_d, D)
-                    dot_wk = tl.dot(w_h.to(kv_tile.dtype), kv_tile, input_precision = 'ieee')
+                    w_dot = w_h
+                    if SCORE_MODE == 3:
+                        dot_qk = tl.dot(q_tile, tl.trans(kv_tile), input_precision = 'ieee')
+                        aw_dot, aw_self = _antipodal_bwd_weights(dot_qk, q_sq, k_sq)
+                        w_dot = w_h * aw_dot
+                    dot_wk = tl.dot(w_dot.to(kv_tile.dtype), kv_tile, input_precision = 'ieee')
                     if SCORE_MODE == 1:
                         row_coef = tl.sum(w_h, axis = 1)
                         o_next = o_cur + 2.0 * (dot_wk - row_coef[:, None] * q_f32)
                     elif SCORE_MODE == 2:
                         row_coef = tl.sum(w_h * u_k[None, :], axis = 1) / u_q
+                        o_next = o_cur + dot_wk - row_coef[:, None] * q_f32
+                    elif SCORE_MODE == 3:
+                        row_coef = tl.sum(w_h * aw_self, axis = 1)
                         o_next = o_cur + dot_wk - row_coef[:, None] * q_f32
                     else:
                         o_next = o_cur + dot_wk
@@ -1230,7 +1269,14 @@ if HAS_TRITON:
                 if DO_DK:
                     q_tile = _load_tile(Q_ptr, q_base, offs_q, q_valid, offs_dk, D_QK)
                     ds_h = tl.load(S_cta_ptr + head_q * (BO * BI) + offs_bo[:, None] * BI + offs_bi[None, :])
-                    dot_dsq = tl.dot(ds_h.to(q_tile.dtype), q_tile, input_precision = 'ieee')
+                    ds_dot = ds_h
+                    if SCORE_MODE == 3:
+                        q_f32 = q_tile.to(tl.float32)
+                        q_sq = tl.sum(q_f32 * q_f32, axis = 1)
+                        dot_kq = tl.dot(k_tile, tl.trans(q_tile), input_precision = 'ieee')
+                        aw_dot, aw_self = _antipodal_bwd_weights(dot_kq, k_sq, q_sq)
+                        ds_dot = ds_h * aw_dot
+                    dot_dsq = tl.dot(ds_dot.to(q_tile.dtype), q_tile, input_precision = 'ieee')
                     if SCORE_MODE == 1:
                         col_coef = tl.sum(ds_h, axis = 1)
                         dk_cur = dk_cur + 2.0 * (dot_dsq - col_coef[:, None] * k_f32)
@@ -1241,6 +1287,9 @@ if HAS_TRITON:
                         u_k = tl.sqrt(1.0 + curv * k_sq)
                         u_q = tl.sqrt(1.0 + curv * q_sq)
                         col_coef = tl.sum(ds_h * u_q[None, :], axis = 1) / u_k
+                        dk_cur = dk_cur + dot_dsq - col_coef[:, None] * k_f32
+                    elif SCORE_MODE == 3:
+                        col_coef = tl.sum(ds_h * aw_self, axis = 1)
                         dk_cur = dk_cur + dot_dsq - col_coef[:, None] * k_f32
                     else:
                         dk_cur = dk_cur + dot_dsq
@@ -2751,6 +2800,7 @@ def triton_flash_attention(
     post_talking_heads: Tensor | None = None,
     pre_scale_post_talking_heads: Tensor | None = None,
     l2_distance: bool = False,
+    l2_distance_antipodal: bool = False,
     minkowski_curvature: float | Tensor | None = None,
     rotary_pos_emb: Tensor | tuple[Tensor, Tensor | float | None] | None = None,
     context_rotary_pos_emb: Tensor | tuple[Tensor, Tensor | float | None] | None = None,
@@ -2768,7 +2818,7 @@ def triton_flash_attention(
 
     k, v, batch, heads, _, q_len, k_len, dim_qk, dim_v = validate_flash_qkv(q, k, v, max_dim = 256)
 
-    score = prepare_score_mode(l2_distance, minkowski_curvature, heads, q.device)
+    score = prepare_score_mode(l2_distance, minkowski_curvature, heads, q.device, l2_distance_antipodal = l2_distance_antipodal)
     curv_in = minkowski_curvature if torch.is_tensor(minkowski_curvature) else None
 
     _, pope_bias_in = unpack_polar_pair(polar_pos_emb)
@@ -2781,7 +2831,8 @@ def triton_flash_attention(
             pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads
         )
 
-    attn_scale = float(default(scale, dim_qk ** -0.5))
+    default_scale = (2. ** -0.5) if l2_distance_antipodal else (dim_qk ** -0.5)
+    attn_scale = float(default(scale, default_scale))
     softclamp = float(default(softclamp_value, 0.))
     window = int(default(window_size, 0))
     assert window >= 0, f'window_size must be non-negative, got {window}'
@@ -3079,11 +3130,12 @@ def triton_lucid_decode(
 # fused pairwise distances (euclidean & minkowski)
 
 if HAS_TRITON:
-    _DIST_EUCLIDEAN_SQ   = tl.constexpr(DIST_MODE_EUCLIDEAN_SQ)
-    _DIST_EUCLIDEAN      = tl.constexpr(DIST_MODE_EUCLIDEAN)
-    _DIST_MINKOWSKI_SIM  = tl.constexpr(DIST_MODE_MINKOWSKI_SIM)
-    _DIST_MINKOWSKI_SQ   = tl.constexpr(DIST_MODE_MINKOWSKI_SQ)
-    _DIST_MINKOWSKI_GEOD = tl.constexpr(DIST_MODE_MINKOWSKI_GEOD)
+    _DIST_EUCLIDEAN_SQ        = tl.constexpr(DIST_MODE_EUCLIDEAN_SQ)
+    _DIST_EUCLIDEAN           = tl.constexpr(DIST_MODE_EUCLIDEAN)
+    _DIST_MINKOWSKI_SIM       = tl.constexpr(DIST_MODE_MINKOWSKI_SIM)
+    _DIST_MINKOWSKI_SQ        = tl.constexpr(DIST_MODE_MINKOWSKI_SQ)
+    _DIST_MINKOWSKI_GEOD      = tl.constexpr(DIST_MODE_MINKOWSKI_GEOD)
+    _DIST_ANTIPODAL_EUCLIDEAN = tl.constexpr(DIST_MODE_ANTIPODAL_EUCLIDEAN)
 
     @triton.jit
     def _triton_asinh_nonneg(z):
@@ -3146,6 +3198,12 @@ if HAS_TRITON:
             out = tl.maximum(x_sq + y_sq - 2.0 * dot, 0.0)
         elif MODE == _DIST_EUCLIDEAN:
             out = tl.sqrt(tl.maximum(x_sq + y_sq - 2.0 * dot, 0.0) + eps)
+        elif MODE == _DIST_ANTIPODAL_EUCLIDEAN:
+            sum_sq = x_sq + y_sq
+            two_dot = 2.0 * dot
+            d_plus = tl.sqrt(tl.maximum(sum_sq + two_dot, 0.0) + eps)
+            d_minus = tl.sqrt(tl.maximum(sum_sq - two_dot, 0.0) + eps)
+            out = d_plus - d_minus
         else:
             c = tl.load(curv_ptr + pid_b)
             u_x = tl.load(u_x_ptr + pid_b * M + offs_m, mask = mask_m, other = 1.0)[:, None]
@@ -3165,7 +3223,7 @@ if HAS_TRITON:
 
     @triton.jit
     def _triton_distance_bwd_kernel(
-        grad_out_ptr, dot_ptr, x_sq_ptr, y_sq_ptr, u_x_ptr, u_y_ptr, curv_ptr, grad_dot_ptr, dc_partials_ptr,
+        grad_out_ptr, dot_ptr, x_sq_ptr, y_sq_ptr, u_x_ptr, u_y_ptr, curv_ptr, grad_dot_ptr, grad_sq_ptr, dc_partials_ptr,
         M, N, num_tiles_n, eps,
         MODE: tl.constexpr,
         NEED_GRAD_C: tl.constexpr,
@@ -3187,6 +3245,17 @@ if HAS_TRITON:
         dot = tl.load(dot_ptr + mn_offs, mask = mask, other = 0.0)
         x_sq = tl.load(x_sq_ptr + pid_b * M + offs_m, mask = mask_m, other = 0.0)[:, None]
         y_sq = tl.load(y_sq_ptr + pid_b * N + offs_n, mask = mask_n, other = 0.0)[None, :]
+
+        if MODE == _DIST_ANTIPODAL_EUCLIDEAN:
+            sum_sq = x_sq + y_sq
+            two_dot = 2.0 * dot
+            sp = sum_sq + two_dot
+            sm = sum_sq - two_dot
+            gp = tl.where(sp > 0.0, 1.0 / tl.sqrt(tl.maximum(sp, 0.0) + eps), 0.0)
+            gm = tl.where(sm > 0.0, 1.0 / tl.sqrt(tl.maximum(sm, 0.0) + eps), 0.0)
+            tl.store(grad_dot_ptr + mn_offs, grad_out * (gp + gm), mask = mask)
+            tl.store(grad_sq_ptr + mn_offs, 0.5 * grad_out * (gp - gm), mask = mask)
+            return
 
         # grad_neg_dot = -dL/d(x . y)
         if MODE == _DIST_EUCLIDEAN_SQ:
@@ -3260,18 +3329,20 @@ def triton_distance_bwd(
     mode: int,
     eps: float,
     need_grad_c: bool
-) -> tuple[Tensor, Tensor | None]:
+) -> tuple[Tensor, Tensor | None, Tensor | None]:
     batch, m, n = shape(dot, 'b m n')
     grad_dot = torch.empty_like(dot)
+    is_antipodal = mode == DIST_MODE_ANTIPODAL_EUCLIDEAN
+    grad_sq = torch.empty_like(dot) if is_antipodal else dot.new_empty(1)
     block_m, block_n = 32, 64
     tiles_m, tiles_n = ceil_div(m, block_m), ceil_div(n, block_n)
     dc_partials = torch.empty((batch, tiles_m * tiles_n), device = dot.device, dtype = torch.float32) if need_grad_c else dot.new_empty(1)
 
     _triton_distance_bwd_kernel[(tiles_m, tiles_n, batch)](
-        grad_out, dot, x_sq, y_sq, u_x, u_y, curv, grad_dot, dc_partials,
+        grad_out, dot, x_sq, y_sq, u_x, u_y, curv, grad_dot, grad_sq, dc_partials,
         m, n, tiles_n, float(eps),
         MODE = mode, NEED_GRAD_C = need_grad_c, BLOCK_M = block_m, BLOCK_N = block_n
     )
 
     grad_c = dc_partials.sum(dim = -1) if need_grad_c else None
-    return grad_dot, grad_c
+    return grad_dot, (grad_sq if is_antipodal else None), grad_c

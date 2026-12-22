@@ -386,7 +386,8 @@ def test_mos():
 @param('attn_one_kv_head', (True, False))
 @param('attn_qk_norm_dim_scale', (False, True))
 @param('attn_flash', (False, True))
-def test_l2_distance(attn_one_kv_head, attn_qk_norm_dim_scale, attn_flash):
+@param('attn_l2_distance_antipodal', (False, True))
+def test_l2_distance(attn_one_kv_head, attn_qk_norm_dim_scale, attn_flash, attn_l2_distance_antipodal):
 
     model = TransformerWrapper(
         num_tokens = 20000,
@@ -398,6 +399,7 @@ def test_l2_distance(attn_one_kv_head, attn_qk_norm_dim_scale, attn_flash):
             attn_qk_norm = True,
             attn_qk_norm_dim_scale = attn_qk_norm_dim_scale,
             attn_l2_distance = True,
+            attn_l2_distance_antipodal = attn_l2_distance_antipodal,
             attn_one_kv_head = attn_one_kv_head,
             attn_flash = attn_flash,
         )
@@ -407,7 +409,8 @@ def test_l2_distance(attn_one_kv_head, attn_qk_norm_dim_scale, attn_flash):
 
     model(x)
 
-def test_l2_distance_flash_parity():
+@param('antipodal', (False, True))
+def test_l2_distance_flash_parity(antipodal):
     from x_transformers.attend import Attend
 
     torch.manual_seed(0)
@@ -415,8 +418,8 @@ def test_l2_distance_flash_parity():
     k = torch.randn(2, 4, 32, 24, requires_grad = True)
     v = torch.randn(2, 4, 32, 24, requires_grad = True)
 
-    eager = Attend(l2_distance = True, causal = True, flash = False)
-    flash = Attend(l2_distance = True, causal = True, flash = True)
+    eager = Attend(l2_distance = True, l2_distance_antipodal = antipodal, causal = True, flash = False)
+    flash = Attend(l2_distance = True, l2_distance_antipodal = antipodal, causal = True, flash = True)
 
     out_e, _ = eager(q, k, v)
     dq_e, dk_e, dv_e = torch.autograd.grad(out_e.square().sum(), (q, k, v))
@@ -5047,6 +5050,7 @@ def test_cached_inference_past_max_seq_len_and_chunk_boundaries():
 @param('head_kwargs', (
     dict(euclidean_logits = True),
     dict(euclidean_logits = True, logits_head_kwargs = dict(squared = True)),
+    dict(euclidean_logits = True, logits_head_kwargs = dict(antipodal = True)),
     dict(minkowski_logits = True),
     dict(minkowski_logits = True, logits_head_kwargs = dict(curvature = 4., learned_curvature = True)),
     dict(minkowski_logits = True, logits_head_kwargs = dict(curvature = 4., squared = True)),
@@ -5368,8 +5372,10 @@ def test_tied_space_conflicts_and_wrappers():
 
 def test_distance_backends_and_parity(monkeypatch):
     from x_transformers import (
+        EuclideanLinear,
         MinkowskiLinear,
         euclidean_dist,
+        antipodal_euclidean_sim,
         minkowski_dist,
         minkowski_sim,
         get_distance_backend,
@@ -5420,6 +5426,14 @@ def test_distance_backends_and_parity(monkeypatch):
     g64 = torch.randn_like(out64)
     out64.backward(g64)
 
+    xa64 = x_cpu.double().requires_grad_(True)
+    wa64 = w_cpu.double().requires_grad_(True)
+    xa_sq = reduce(xa64.square(), '... d -> ... 1', 'sum')
+    wa_sq = reduce(wa64.square(), 'n d -> n', 'sum')
+    dot64 = F.linear(xa64, wa64)
+    antipodal64 = ((xa_sq + wa_sq + 2. * dot64).clamp(min = 0.) + 1e-6).sqrt() - ((xa_sq + wa_sq - 2. * dot64).clamp(min = 0.) + 1e-6).sqrt()
+    antipodal64.backward(g64)
+
     for dev in devices:
         backends = ['torch', 'cpu']
         if dev.type == 'mps':
@@ -5449,6 +5463,14 @@ def test_distance_backends_and_parity(monkeypatch):
             euc_l2 = euclidean_dist(x.detach(), w.detach(), squared = False, backend = bk)
             assert torch.allclose(euc_l2.square(), euc_sq + 1e-8, atol = 1e-4, rtol = 1e-4)
 
+            xa = x_cpu.clone().to(dev).requires_grad_(True)
+            wa = w_cpu.clone().to(dev).requires_grad_(True)
+            anti = antipodal_euclidean_sim(xa, wa, backend = bk)
+            anti.backward(g64.float().to(dev))
+            assert torch.allclose(anti.detach().cpu(), antipodal64.detach().float(), atol = 2e-4, rtol = 2e-4)
+            assert torch.allclose(xa.grad.cpu(), xa64.grad.float(), atol = 2e-4, rtol = 2e-4)
+            assert torch.allclose(wa.grad.cpu(), wa64.grad.float(), atol = 2e-4, rtol = 2e-4)
+
             q = q_cpu.clone().to(dev).requires_grad_(True)
             k = k_cpu.clone().to(dev).requires_grad_(True)
             ch = c_heads_cpu.clone().to(dev).requires_grad_(True)
@@ -5471,6 +5493,13 @@ def test_distance_backends_and_parity(monkeypatch):
 
         logits.sum().backward()
         assert_all_grads_finite((h_in, head.raw_curvature))
+
+        euc_head = EuclideanLinear(32, 24, antipodal = True, distance_backend = 'cpu').to(dev)
+        h_euc = x_cpu.clone().to(dev).requires_grad_(True)
+        euc_logits = euc_head(h_euc)
+        assert euc_logits.device.type == dev.type and torch.isfinite(euc_logits).all()
+        euc_logits.sum().backward()
+        assert_all_grads_finite((h_euc, euc_head.weight))
 
     dot, q_sq, k_sq = qk_dot_and_norms(q_cpu, k_cpu)
     assert dot.shape == (2, 4, 10, 10) and q_sq.shape == (2, 4, 10, 1) and k_sq.shape == (2, 4, 1, 10)

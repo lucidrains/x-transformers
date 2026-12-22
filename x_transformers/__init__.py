@@ -19,6 +19,7 @@ from x_transformers.x_transformers import (
 
 from x_transformers.spaces import (
     euclidean_dist,
+    antipodal_euclidean_sim,
     minkowski_dist,
     minkowski_sim,
     get_distance_backend,

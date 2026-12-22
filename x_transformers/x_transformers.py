@@ -2137,6 +2137,7 @@ class Attention(Module):
         k_rmsnorm = False,
         value_rmsnorm = False,      # used in alphagenome and bytedance's GR3 for further stability
         l2_distance = False,
+        l2_distance_antipodal = False,
         hyperbolic = False,                         # https://arxiv.org/abs/2610.20009
         hyperbolic_type: Literal['minkowski', 'geodesic'] | None = None,
         hyperbolic_curvature = None,
@@ -2228,7 +2229,7 @@ class Attention(Module):
 
         self.to_sink = init_zero_(LinearNoBias(dim, heads)) if head_learned_sink_input_dependent else None
 
-        self.scale = dim_head ** -0.5
+        self.scale = (2. ** -0.5) if l2_distance_antipodal else (dim_head ** -0.5)
 
         self.heads = heads
         self.causal = causal
@@ -2442,7 +2443,7 @@ class Attention(Module):
         if exists(custom_attend):
             self.attend = deepcopy(custom_attend)
         elif use_hyperbolic:
-            assert not l2_distance
+            assert not (l2_distance or l2_distance_antipodal)
             assert not use_value_precond, 'cannot combine value preconditioning and hyperbolic attention'
             hyperbolic_mode = default(hyperbolic_type, 'minkowski')
             self.attend = HyperbolicAttend(
@@ -2469,7 +2470,7 @@ class Attention(Module):
         elif use_value_precond:
             self.is_lucid = True
             assert not self.use_latent_kv, 'value preconditioning is not compatible with multi-latent attention'
-            assert not l2_distance, 'cannot combine value preconditioning and l2_distance'
+            assert not (l2_distance or l2_distance_antipodal), 'cannot combine value preconditioning and l2_distance'
             assert not qkvo_rope, 'value preconditioning is not compatible with qkvo_rope'
             assert not any((
                 exists(custom_attn_fn), hard, sigmoid, gumbel_softmax,
@@ -2519,6 +2520,7 @@ class Attention(Module):
                 qk_norm = qk_norm,
                 scale = qk_norm_scale if qk_norm else self.scale,
                 l2_distance = l2_distance,
+                l2_distance_antipodal = l2_distance_antipodal,
                 sigmoid = sigmoid,
                 gumbel_softmax = gumbel_softmax,
                 gumbel_softmax_temp = gumbel_softmax_temp,

@@ -18,11 +18,13 @@ from torch_einops_utils import pad_right_at_dim, pack_with_inverse, tree_map_ten
 from torch_einops_utils.shape import exists, default, is_shape, size
 
 from x_transformers.flash_utils import (
+    ANTIPODAL_EPS,
     DIST_MODE_EUCLIDEAN_SQ,
     DIST_MODE_EUCLIDEAN,
     DIST_MODE_MINKOWSKI_SIM,
     DIST_MODE_MINKOWSKI_SQ,
-    DIST_MODE_MINKOWSKI_GEOD
+    DIST_MODE_MINKOWSKI_GEOD,
+    DIST_MODE_ANTIPODAL_EUCLIDEAN
 )
 from x_transformers.mps_flash import (
     is_mps_flash_available,
@@ -248,7 +250,7 @@ class FusedPairwiseDistance(torch.autograd.Function):
         x = x.float().contiguous()
         y = y.float().contiguous()
 
-        is_minkowski = mode >= DIST_MODE_MINKOWSKI_SIM
+        is_minkowski = mode in (DIST_MODE_MINKOWSKI_SIM, DIST_MODE_MINKOWSKI_SQ, DIST_MODE_MINKOWSKI_GEOD)
 
         dot = batched_mm(x, y.mT).contiguous()
         x_sq = reduce(x.square(), 'b m d -> b m', 'sum').contiguous()
@@ -278,11 +280,12 @@ class FusedPairwiseDistance(torch.autograd.Function):
         x, y, dot, x_sq, y_sq, u_x, u_y, curv = ctx.saved_tensors
         need_grad_x, need_grad_y, need_grad_curv = ctx.needs_input_grad[:3]
 
-        is_minkowski = ctx.mode >= DIST_MODE_MINKOWSKI_SIM
+        is_minkowski = ctx.mode in (DIST_MODE_MINKOWSKI_SIM, DIST_MODE_MINKOWSKI_SQ, DIST_MODE_MINKOWSKI_GEOD)
+        is_antipodal = ctx.mode == DIST_MODE_ANTIPODAL_EUCLIDEAN
         need_grad_c = is_minkowski and need_grad_curv
 
         _, bwd_fn = FUSED_KERNELS[ctx.backend]
-        grad_dot, grad_c = bwd_fn(
+        grad_dot, grad_sq, grad_c = bwd_fn(
             grad_out.float().contiguous(), dot, x_sq, y_sq, u_x, u_y, curv,
             ctx.mode, ctx.eps, need_grad_c
         )
@@ -297,6 +300,9 @@ class FusedPairwiseDistance(torch.autograd.Function):
             if is_minkowski:
                 grad_x_sq = -einsum(grad_dot, u_y, 'b m n, b n -> b m') / (2. * u_x)
                 grad_y_sq = -einsum(grad_dot, u_x, 'b m n, b m -> b n') / (2. * u_y)
+            elif is_antipodal:
+                grad_x_sq = reduce(grad_sq, 'b m n -> b m', 'sum')
+                grad_y_sq = reduce(grad_sq, 'b m n -> b n', 'sum')
             else:
                 grad_x_sq = -0.5 * reduce(grad_dot, 'b m n -> b m', 'sum')
                 grad_y_sq = -0.5 * reduce(grad_dot, 'b m n -> b n', 'sum')
@@ -327,6 +333,13 @@ def torch_pairwise_distance(x: Tensor, y: Tensor, curv: Tensor | None, mode: int
         dist_sq = (x_sq + y_sq - 2. * dot).clamp(min = 0.)
         out = dist_sq if mode == DIST_MODE_EUCLIDEAN_SQ else (dist_sq + eps).sqrt()
         return out.to(orig_dtype)
+
+    if mode == DIST_MODE_ANTIPODAL_EUCLIDEAN:
+        sum_sq = x_sq + y_sq
+        two_dot = 2. * dot
+        d_plus = ((sum_sq + two_dot).clamp(min = 0.) + eps).sqrt()
+        d_minus = ((sum_sq - two_dot).clamp(min = 0.) + eps).sqrt()
+        return (d_plus - d_minus).to(orig_dtype)
 
     c = rearrange(curv.float(), 'b -> b 1 1')
     hyp = minkowski_hyp_term(x_sq, y_sq, c)
@@ -408,6 +421,15 @@ def euclidean_dist(
     mode = DIST_MODE_EUCLIDEAN_SQ if squared else DIST_MODE_EUCLIDEAN
     return run_pairwise(x, y, None, mode, eps, backend)
 
+def antipodal_euclidean_sim(
+    x: Tensor,
+    y: Tensor,
+    *,
+    eps: float = ANTIPODAL_EPS,
+    backend: DistanceBackend | None = None
+) -> Tensor:
+    return run_pairwise(x, y, None, DIST_MODE_ANTIPODAL_EUCLIDEAN, eps, backend)
+
 def minkowski_dist(
     x: Tensor,
     y: Tensor,
@@ -450,6 +472,12 @@ def qk_l2_dist_squared(q, k, *, backend: DistanceBackend | None = None):
         k = rearrange(k, 'b j d -> b 1 j d')
 
     return euclidean_dist(q, k, squared = True, backend = backend)
+
+def qk_antipodal_euclidean_sim(q, k, *, eps: float = ANTIPODAL_EPS, backend: DistanceBackend | None = None):
+    if is_shape(k, 'b j d'):
+        k = rearrange(k, 'b j d -> b 1 j d')
+
+    return antipodal_euclidean_sim(q, k, eps = eps, backend = backend)
 
 def qk_minkowski_sim(q, k, curvature, *, backend: DistanceBackend | None = None):
     if is_shape(k, 'b j d'):
@@ -532,21 +560,33 @@ class EuclideanLinear(MetricLinear):
         dim_out,
         *,
         squared = False,
+        antipodal = False,
         init_scale = None,
         input_scale = None,
-        eps = 1e-8,
+        eps = None,
         distance_backend: DistanceBackend | None = None,
         **kwargs
     ):
-        init_scale = default(init_scale, (0.5 if squared else 1.) * math.sqrt(dim))
+        assert not (squared and antipodal), 'cannot combine squared and antipodal'
+        default_scale = math.sqrt(dim / 2.) if antipodal else ((0.5 if squared else 1.) * math.sqrt(dim))
+        init_scale = default(init_scale, default_scale)
         super().__init__(dim, dim_out, init_scale = init_scale, **kwargs)
 
         self.squared = squared
-        self.eps = eps
+        self.antipodal = antipodal
+        self.eps = default(eps, ANTIPODAL_EPS if antipodal else 1e-8)
         self.input_scale = default(input_scale, dim ** -0.5)
         self.distance_backend = distance_backend
 
     def score(self, hidden, weight):
+        if self.antipodal:
+            return antipodal_euclidean_sim(
+                hidden * self.input_scale,
+                weight,
+                eps = self.eps,
+                backend = self.distance_backend
+            )
+
         return -euclidean_dist(
             hidden * self.input_scale,
             weight,
