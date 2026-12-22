@@ -33,6 +33,14 @@ from x_transformers.triton_flash import (
     triton_flash_attention,
     triton_lucid_attention
 )
+from x_transformers.spaces import (
+    qk_dot_and_norms,
+    qk_l2_dist_squared,
+    qk_antipodal_euclidean_sim,
+    minkowski_hyp_term,
+    qk_minkowski_sim,
+    augment_l2_distance_qk
+)
 
 # constants
 
@@ -150,49 +158,6 @@ def selective_attn(
     gate = gate.cumsum(dim = -2)
 
     return sim - rearrange(gate, 'b i j -> b 1 i j')
-
-# alternative distance functions
-
-def qk_dot_and_norms(q, k):
-    qf, kf = q.float(), k.float()
-    is_mqa = kf.ndim == 3
-    kv_eq = 'b j d' if is_mqa else 'b h j d'
-    dot = einsum(f'b h i d, {kv_eq} -> b h i j', qf, kf)
-
-    q_sq = rearrange(qf.square().sum(dim = -1), 'b h i -> b h i 1')
-    k_sq = rearrange(kf.square().sum(dim = -1), 'b j -> b 1 1 j' if is_mqa else 'b h j -> b h 1 j')
-    return dot, q_sq, k_sq
-
-def qk_l2_dist_squared(q, k):
-    dot, q_sq, k_sq = qk_dot_and_norms(q, k)
-    return (q_sq + k_sq - 2. * dot).to(q.dtype)
-
-def minkowski_hyp_term(x_sq, y_sq, curvature):
-    u_x = (1. + curvature * x_sq).sqrt()
-    u_y = (1. + curvature * y_sq).sqrt()
-    return (x_sq + y_sq + curvature * x_sq * y_sq) / (1. + u_x * u_y)
-
-def qk_minkowski_sim(q, k, curvature):
-    dot, q_sq, k_sq = qk_dot_and_norms(q, k)
-
-    if torch.is_tensor(curvature):
-        c = curvature.float()
-        c = rearrange(c, 'h -> 1 h 1 1') if (c.ndim == 1 and c.shape[0] > 1) else c.reshape(1, 1, 1, 1)
-    else:
-        c = float(curvature)
-
-    hyp_term = minkowski_hyp_term(q_sq, k_sq, c)
-    return (dot - hyp_term).to(q.dtype)
-
-def augment_l2_distance_qk(q, k):
-    k_norm_sq = k.float().square().sum(dim = -1, keepdim = True).to(k.dtype)
-    k = pad_right_at_dim(k, 1, value = -1.)
-    k = cat((k, k_norm_sq), dim = -1)
-
-    q_norm_sq = q.float().square().sum(dim = -1, keepdim = True).to(q.dtype)
-    q = cat((2 * q, q_norm_sq), dim = -1)
-    q = pad_right_at_dim(q, 1, value = -1.)
-    return q, k
 
 # one-hot straight through softmax
 
@@ -364,6 +329,7 @@ def call_flash_fn(
     post_talking_heads = None,
     pre_scale_post_talking_heads = None,
     l2_distance = False,
+    l2_distance_antipodal = False,
     minkowski_curvature = None,
     **pos_emb_kwargs
 ):
@@ -373,10 +339,15 @@ def call_flash_fn(
         k, v = expand_kv(k, v, heads)
 
     orig_dim = size(q, 'b h n [d]')
-    attn_scale = default(scale, orig_dim ** -0.5)
+    default_scale = (2. ** -0.5) if l2_distance_antipodal else (orig_dim ** -0.5)
+    attn_scale = default(scale, default_scale)
     kwargs = dict()
 
-    if l2_distance:
+    if l2_distance_antipodal:
+        antipodal_key = pick_param(params, has_var_kw, 'l2_distance_antipodal')
+        assert exists(antipodal_key), 'custom flash_fn does not accept l2_distance_antipodal'
+        kwargs[antipodal_key] = True
+    elif l2_distance:
         l2_key = pick_param(params, has_var_kw, 'l2_distance')
         if exists(l2_key):
             kwargs[l2_key] = True
@@ -449,6 +420,7 @@ class Attend(Module):
         scale = None,
         qk_norm = False,
         l2_distance = False,
+        l2_distance_antipodal = False,
         sigmoid = False,
         gumbel_softmax = False,
         gumbel_softmax_temp = 1.,
@@ -498,7 +470,7 @@ class Attend(Module):
         assert not (flash and is_sparse_topk_attn), 'topk attention not available for flash'
         assert not (flash and inverted_attention), 'flash attention not compatible with inverted attention'
 
-        assert at_most_one_of(sigmoid, hard, l2_distance, gumbel_softmax, is_sparse_topk_attn)
+        assert at_most_one_of(sigmoid, hard, l2_distance or l2_distance_antipodal, gumbel_softmax, is_sparse_topk_attn)
 
         self.inverted_attention = inverted_attention
         attn_dim = -2 if inverted_attention else -1
@@ -551,7 +523,8 @@ class Attend(Module):
 
         # l2 distance attention
 
-        self.l2_distance = l2_distance
+        self.l2_distance_antipodal = l2_distance_antipodal
+        self.l2_distance = l2_distance and not l2_distance_antipodal
 
         # add a key / value token composed of zeros
         # in case this helps controlling outliers, proposed by https://www.evanmiller.org/attention-is-off-by-one.html
@@ -645,6 +618,7 @@ class Attend(Module):
             training = self.training,
             talking_heads = self.has_talking_heads,
             l2_distance = self.l2_distance,
+            l2_distance_antipodal = self.l2_distance_antipodal,
             minkowski_curvature = minkowski_curvature,
             **(pos_emb_kwargs or {})
         )
@@ -684,7 +658,8 @@ class Attend(Module):
         check_kwargs = dict(
             mask = mask, attn_bias = attn_bias, dropout = self.dropout,
             training = self.training, talking_heads = self.has_talking_heads,
-            l2_distance = self.l2_distance, minkowski_curvature = minkowski_curvature,
+            l2_distance = self.l2_distance, l2_distance_antipodal = self.l2_distance_antipodal,
+            minkowski_curvature = minkowski_curvature,
             **pos_emb_kwargs
         )
 
@@ -703,6 +678,8 @@ class Attend(Module):
         ]
         if self.l2_distance:
             needed.append('l2_distance')
+        if self.l2_distance_antipodal:
+            needed.append('l2_distance_antipodal')
         if exists(minkowski_curvature):
             needed.append('minkowski_curvature')
         return all(exists(pick_param(self.flash_fn_params, self.flash_fn_has_var_kw, name)) for name in needed)
@@ -750,6 +727,7 @@ class Attend(Module):
                 post_talking_heads = post_talking_heads,
                 pre_scale_post_talking_heads = pre_scale_post_talking_heads,
                 l2_distance = self.l2_distance,
+                l2_distance_antipodal = self.l2_distance_antipodal,
                 minkowski_curvature = minkowski_curvature,
                 **pos_emb_kwargs
             )
@@ -763,6 +741,7 @@ class Attend(Module):
             or exists(resolved_sink)
             or has_pos_emb(pos_emb_kwargs)
             or exists(minkowski_curvature)
+            or self.l2_distance_antipodal
         )
 
         backend = self.auto_flash_backend(
@@ -772,7 +751,7 @@ class Attend(Module):
             minkowski_curvature = minkowski_curvature,
             pos_emb_kwargs = pos_emb_kwargs,
             prefer_mps = needs_grad or exists(mask) or q_len > 1 or has_fused_only or self.l2_distance,
-            allow_triton = has_fused_only or self.l2_distance
+            allow_triton = has_fused_only or self.l2_distance or exists(mask)
         )
 
         if exists(backend):
@@ -787,6 +766,7 @@ class Attend(Module):
                 post_talking_heads = post_talking_heads,
                 pre_scale_post_talking_heads = pre_scale_post_talking_heads,
                 l2_distance = self.l2_distance,
+                l2_distance_antipodal = self.l2_distance_antipodal,
                 minkowski_curvature = minkowski_curvature,
                 **pos_emb_kwargs
             )
@@ -802,7 +782,7 @@ class Attend(Module):
             )
             return out, Intermediates()
 
-        assert not has_fused_only, 'talking heads, softclamp, sink logits, minkowski hyperbolic, and fused positional embeddings with flash = True require MPS/Triton flash attention or a compatible flash_fn'
+        assert not has_fused_only, 'talking heads, softclamp, sink logits, antipodal l2, minkowski hyperbolic, and fused positional embeddings with flash = True require MPS/Triton flash attention or a compatible flash_fn'
 
         k, v = expand_kv(k, v, heads)
 
@@ -930,11 +910,11 @@ class Attend(Module):
         d - feature dimension
         """
 
-        assert not (self.l2_distance and exists(minkowski_curvature)), 'l2_distance and minkowski_curvature are mutually exclusive'
+        assert not ((self.l2_distance or self.l2_distance_antipodal) and exists(minkowski_curvature)), 'l2_distance and minkowski_curvature are mutually exclusive'
 
         n, heads, kv_heads, device = q.shape[-2], q.shape[1], k.shape[1], q.device
 
-        scale = default(self.scale, q.shape[-1] ** -0.5)
+        scale = default(self.scale, (2. ** -0.5) if self.l2_distance_antipodal else (q.shape[-1] ** -0.5))
 
         causal = default(causal, self.causal)
 
@@ -965,6 +945,7 @@ class Attend(Module):
             or exists(resolved_sink)
             or has_fused_pos_emb
             or exists(minkowski_curvature)
+            or self.l2_distance_antipodal
         )
         use_flash = self.flash and not exists(attn_delta) and num_unrotated_kv == 0
 
@@ -974,7 +955,7 @@ class Attend(Module):
             attn_bias = attn_bias,
             minkowski_curvature = minkowski_curvature,
             pos_emb_kwargs = pos_emb_kwargs,
-            allow_triton = has_fused_only or self.l2_distance
+            allow_triton = has_fused_only or self.l2_distance or exists(mask)
         )
 
         if use_flash and has_fused_only and not exists(self.flash_fn) and not exists(auto_backend):
@@ -989,7 +970,8 @@ class Attend(Module):
         )
 
         grouped_kv = 1 < kv_heads < heads and not (
-            self.flash or is_block_mask or self.l2_distance or exists(minkowski_curvature) or num_unrotated_kv > 0
+            self.flash or is_block_mask or self.l2_distance or self.l2_distance_antipodal
+            or exists(minkowski_curvature) or num_unrotated_kv > 0
         )
 
         if kv_heads == 1:
@@ -1002,7 +984,7 @@ class Attend(Module):
         if is_block_mask:
             assert not causal, 'causal masking should be encoded inside the BlockMask'
             assert not exists(attn_bias) and not exists(prev_attn) and not self.add_zero_kv and not has_fused_pos_emb
-            assert not exists(attn_delta) and num_unrotated_kv == 0 and not exists(minkowski_curvature) and not self.l2_distance
+            assert not exists(attn_delta) and num_unrotated_kv == 0 and not exists(minkowski_curvature) and not self.l2_distance and not self.l2_distance_antipodal
 
             if k.ndim == 3:
                 k, v = tuple(repeat(t, 'b ... -> b h ...', h = heads) for t in (k, v))
@@ -1042,6 +1024,8 @@ class Attend(Module):
 
         if exists(minkowski_curvature):
             sim = qk_minkowski_sim(q, k, minkowski_curvature)
+        elif self.l2_distance_antipodal:
+            sim = qk_antipodal_euclidean_sim(q, k)
         elif self.l2_distance:
             sim = -qk_l2_dist_squared(q, k)
         elif grouped_kv:

@@ -1261,7 +1261,7 @@ def test_triton_sm80_bf16_ptx_compilation():
 
 # euclidean distance & minkowski hyperbolic (including learned per-head softplus curvature)
 
-@param('score_kind', ('euclidean', 'minkowski_scalar', 'minkowski_zero', 'minkowski_tiny', 'minkowski_learned_scalar', 'minkowski_learned_per_head'))
+@param('score_kind', ('euclidean', 'antipodal_euclidean', 'minkowski_scalar', 'minkowski_zero', 'minkowski_tiny', 'minkowski_learned_scalar', 'minkowski_learned_per_head'))
 @param('dtype', (torch.float32, torch.float16, torch.bfloat16))
 @param('causal', (False, True))
 def test_triton_flash_euclidean_and_minkowski_dtypes(score_kind, dtype, causal):
@@ -1277,9 +1277,10 @@ def test_triton_flash_euclidean_and_minkowski_dtypes(score_kind, dtype, causal):
     grad_out = torch.randn_like(q)
 
     l2_distance = score_kind == 'euclidean'
+    l2_distance_antipodal = score_kind == 'antipodal_euclidean'
     raw_c = raw_c_ref = None
 
-    if score_kind == 'euclidean':
+    if score_kind in ('euclidean', 'antipodal_euclidean'):
         curv = curv_ref = None
     elif score_kind == 'minkowski_scalar':
         curv = curv_ref = 1.25
@@ -1298,10 +1299,10 @@ def test_triton_flash_euclidean_and_minkowski_dtypes(score_kind, dtype, causal):
         curv = torch.nn.functional.softplus(raw_c)
         curv_ref = torch.nn.functional.softplus(raw_c_ref)
 
-    out, _ = Attend(causal = causal, l2_distance = l2_distance, flash = True)(q, k, v, minkowski_curvature = curv)
+    out, _ = Attend(causal = causal, l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = True)(q, k, v, minkowski_curvature = curv)
     out.backward(grad_out)
 
-    ref, _ = Attend(causal = causal, l2_distance = l2_distance, flash = False)(q_ref, k_ref, v_ref, minkowski_curvature = curv_ref)
+    ref, _ = Attend(causal = causal, l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(q_ref, k_ref, v_ref, minkowski_curvature = curv_ref)
     ref.backward(grad_out.float())
 
     tol = DTYPE_TOLS[dtype]
@@ -1315,7 +1316,7 @@ def test_triton_flash_euclidean_and_minkowski_dtypes(score_kind, dtype, causal):
     if exists(raw_c):
         assert_grads_close((raw_c.grad,), (raw_c_ref.grad,), tol * 4., rtol = 2e-2 if dtype != torch.float32 else 1e-3)
 
-@param('l2_distance', (True, False))
+@param('score_kind', ('euclidean', 'antipodal_euclidean', 'minkowski'))
 @param('shape_cfg', (
     (4, 1, 64, 64, 64, 64),    # MQA
     (4, 2, 40, 73, 7, 15),     # cross-attn + tiny non-pow2 dims
@@ -1325,10 +1326,12 @@ def test_triton_flash_euclidean_and_minkowski_dtypes(score_kind, dtype, causal):
     (4, 2, 0, 16, 64, 64),     # empty q
     (4, 2, 16, 0, 64, 64),     # empty k
 ))
-def test_triton_flash_euclidean_and_minkowski_shapes(l2_distance, shape_cfg):
+def test_triton_flash_euclidean_and_minkowski_shapes(score_kind, shape_cfg):
     torch.manual_seed(41)
     dev = triton_device()
     heads, kv_heads, q_len, k_len, dim_qk, dim_v = shape_cfg
+    l2_distance = score_kind == 'euclidean'
+    l2_distance_antipodal = score_kind == 'antipodal_euclidean'
 
     q = torch.randn(2, heads, q_len, dim_qk, device = dev, requires_grad = True)
     k = torch.randn(2, kv_heads, k_len, dim_qk, device = dev, requires_grad = True)
@@ -1337,7 +1340,7 @@ def test_triton_flash_euclidean_and_minkowski_shapes(l2_distance, shape_cfg):
     grad_out = torch.randn(2, heads, q_len, dim_v, device = dev)
 
     raw_c = raw_c_ref = curv = curv_ref = None
-    if not l2_distance:
+    if score_kind == 'minkowski':
         raw_c = torch.linspace(-1.5, 1.0, heads, device = dev, requires_grad = True)
         raw_c_ref = raw_c.detach().clone().requires_grad_(True)
         curv = torch.nn.functional.softplus(raw_c)
@@ -1348,6 +1351,7 @@ def test_triton_flash_euclidean_and_minkowski_shapes(l2_distance, shape_cfg):
         causal = (q_len == k_len and q_len > 0),
         gqa_mod_layout = True,
         l2_distance = l2_distance,
+        l2_distance_antipodal = l2_distance_antipodal,
         minkowski_curvature = curv,
     )
     out.backward(grad_out)
@@ -1360,7 +1364,7 @@ def test_triton_flash_euclidean_and_minkowski_shapes(l2_distance, shape_cfg):
             assert torch.isfinite(raw_c.grad).all() and (raw_c.grad == 0).all()
         return
 
-    ref, _ = Attend(causal = (q_len == k_len), l2_distance = l2_distance, flash = False)(q_ref, k_ref, v_ref, minkowski_curvature = curv_ref)
+    ref, _ = Attend(causal = (q_len == k_len), l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(q_ref, k_ref, v_ref, minkowski_curvature = curv_ref)
     ref.backward(grad_out)
 
     assert_grads_close(
@@ -1396,9 +1400,9 @@ def test_triton_flash_minkowski_zero_curvature_matches_euclidean():
     assert_grads_close((out_m, q2.grad, k2.grad, v2.grad), (out_e, q.grad, k.grad, v.grad), 1e-5)
     assert_grads_close((c_zero.grad,), (c_zero_ref.grad,), 2e-4, rtol = 1e-3)
 
-@param('l2_distance', (True, False))
+@param('score_kind', ('euclidean', 'antipodal_euclidean', 'minkowski'))
 @param('feature_cfg', ('mask_sink_clamp_bias', 'window_4d_mask', 'dropout_fd', 'talking_heads', 'talking_heads_dropout_fd', 'rotary_xpos', 'pope_rel_proj'))
-def test_triton_flash_euclidean_and_minkowski_features(l2_distance, feature_cfg):
+def test_triton_flash_euclidean_and_minkowski_features(score_kind, feature_cfg):
     from x_transformers.x_transformers import RotaryEmbedding, PolarEmbedding, RelativeProjPositionalBias, apply_rotary_to_qk, apply_polar_to_qk
 
     torch.manual_seed(43)
@@ -1408,8 +1412,10 @@ def test_triton_flash_euclidean_and_minkowski_features(l2_distance, feature_cfg)
     q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
     grad_out = torch.randn_like(q)
 
+    l2_distance = score_kind == 'euclidean'
+    l2_distance_antipodal = score_kind == 'antipodal_euclidean'
     raw_c = raw_c_ref = curv = curv_ref = None
-    if not l2_distance:
+    if score_kind == 'minkowski':
         raw_c = torch.tensor([-1.2, 0.0, 0.7, 1.8], device = dev, requires_grad = True)
         raw_c_ref = raw_c.detach().clone().requires_grad_(True)
         curv = torch.nn.functional.softplus(raw_c)
@@ -1433,11 +1439,12 @@ def test_triton_flash_euclidean_and_minkowski_features(l2_distance, feature_cfg)
             sink_logits = sink,
             gqa_mod_layout = True,
             l2_distance = l2_distance,
+            l2_distance_antipodal = l2_distance_antipodal,
             minkowski_curvature = curv,
         )
         out.backward(grad_out)
 
-        ref, _ = Attend(causal = True, softclamp_logits = True, logit_softclamp_value = 15., l2_distance = l2_distance, flash = False)(
+        ref, _ = Attend(causal = True, softclamp_logits = True, logit_softclamp_value = 15., l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(
             q_ref, k_ref, v_ref, mask = mask, attn_bias = bias_ref, sink_logits = sink_ref, minkowski_curvature = curv_ref
         )
         ref.backward(grad_out)
@@ -1461,11 +1468,12 @@ def test_triton_flash_euclidean_and_minkowski_features(l2_distance, feature_cfg)
             attn_mask = m4,
             gqa_mod_layout = True,
             l2_distance = l2_distance,
+            l2_distance_antipodal = l2_distance_antipodal,
             minkowski_curvature = curv,
         )
         out.backward(grad_out)
 
-        ref, _ = Attend(causal = False, l2_distance = l2_distance, flash = False)(
+        ref, _ = Attend(causal = False, l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(
             q_ref, k_ref, v_ref, mask = m4 & rearrange(win_mask, 'i j -> 1 1 i j'), minkowski_curvature = curv_ref
         )
         ref.backward(grad_out)
@@ -1488,6 +1496,7 @@ def test_triton_flash_euclidean_and_minkowski_features(l2_distance, feature_cfg)
                 dropout_p = 0.25,
                 gqa_mod_layout = True,
                 l2_distance = l2_distance,
+                l2_distance_antipodal = l2_distance_antipodal,
                 minkowski_curvature = c_val,
                 **th_kwargs
             )
@@ -1508,6 +1517,7 @@ def test_triton_flash_euclidean_and_minkowski_features(l2_distance, feature_cfg)
             post_talking_heads = True,
             pre_scale_post_talking_heads = True,
             l2_distance = l2_distance,
+            l2_distance_antipodal = l2_distance_antipodal,
         )
         flash_attend = Attend(flash_fn = triton_flash_attention, **kw).to(dev)
         eager_attend = Attend(flash = False, **kw).to(dev)
@@ -1540,12 +1550,13 @@ def test_triton_flash_euclidean_and_minkowski_features(l2_distance, feature_cfg)
             pos_emb_prefix_kv = 4,
             gqa_mod_layout = True,
             l2_distance = l2_distance,
+            l2_distance_antipodal = l2_distance_antipodal,
             minkowski_curvature = curv,
         )
         out.backward(grad_out)
 
         qr, kr = apply_rotary_to_qk(q_ref, k_ref, rotary_emb, prefix_kv = 4)
-        ref, _ = Attend(causal = True, l2_distance = l2_distance, flash = False)(qr, kr, v_ref, minkowski_curvature = curv_ref)
+        ref, _ = Attend(causal = True, l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(qr, kr, v_ref, minkowski_curvature = curv_ref)
         ref.backward(grad_out)
 
         assert_grads_close((out, q.grad, k.grad, v.grad), (ref, q_ref.grad, k_ref.grad, v_ref.grad), 3e-4, rtol = 1e-3)
@@ -1575,13 +1586,15 @@ def test_triton_flash_euclidean_and_minkowski_features(l2_distance, feature_cfg)
             rel_proj_pos_bias = (rel_w, rel_proj.distance_bank),
             gqa_mod_layout = True,
             l2_distance = l2_distance,
+            l2_distance_antipodal = l2_distance_antipodal,
             minkowski_curvature = curv,
         )
         out.backward(grad_out)
 
         qp, kp = apply_polar_to_qk(q_ref, k_ref, pope_ref(pos))
         rel_bias = rel_proj_ref(x_in, seq_len_k = n)
-        ref, _ = Attend(causal = True, scale = d ** -0.5, l2_distance = l2_distance, flash = False)(qp, kp, v_ref, attn_bias = rel_bias, minkowski_curvature = curv_ref)
+        pope_scale = (2. ** -0.5) if l2_distance_antipodal else (d ** -0.5)
+        ref, _ = Attend(causal = True, scale = pope_scale, l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(qp, kp, v_ref, attn_bias = rel_bias, minkowski_curvature = curv_ref)
         ref.backward(grad_out)
 
         assert_grads_close(
@@ -1593,7 +1606,7 @@ def test_triton_flash_euclidean_and_minkowski_features(l2_distance, feature_cfg)
     if exists(raw_c):
         assert_grads_close((raw_c.grad,), (raw_c_ref.grad,), 5e-4, rtol = 2e-3)
 
-@param('mode', ('l2_rotary', 'l2_pope', 'minkowski_rotary', 'minkowski_pope_rel_proj'))
+@param('mode', ('l2_rotary', 'l2_pope', 'antipodal_rotary', 'antipodal_pope', 'minkowski_rotary', 'minkowski_pope_rel_proj'))
 def test_triton_flash_e2e_euclidean_and_hyperbolic(mode, monkeypatch):
     if is_triton_interpret():
         pytest.skip('E2E suite runs on real GPU')
@@ -1603,6 +1616,8 @@ def test_triton_flash_e2e_euclidean_and_hyperbolic(mode, monkeypatch):
     torch.manual_seed(44)
     dev = triton_device()
     is_l2 = mode.startswith('l2_')
+    is_antipodal = mode.startswith('antipodal_')
+    is_hyp = not (is_l2 or is_antipodal)
     use_pope = 'pope' in mode
     use_rel_proj = 'rel_proj' in mode
 
@@ -1617,9 +1632,10 @@ def test_triton_flash_e2e_euclidean_and_hyperbolic(mode, monkeypatch):
         attn_use_rel_proj_pos_bias = use_rel_proj,
         attn_rel_proj_max_dist = 48,
         attn_l2_distance = is_l2,
-        attn_hyperbolic = not is_l2,
+        attn_l2_distance_antipodal = is_antipodal,
+        attn_hyperbolic = is_hyp,
         attn_hyperbolic_curvature = 0.8,
-        attn_hyperbolic_learned_curvature = not is_l2,
+        attn_hyperbolic_learned_curvature = is_hyp,
         verbose = False
     )
 
@@ -1681,3 +1697,68 @@ def test_triton_flash_e2e_euclidean_and_hyperbolic(mode, monkeypatch):
             step_logits, cache = flash_model(tokens[:, :t + 1], cache = cache, return_intermediates = True)
             steps.append(step_logits[:, -1:])
         assert (full_eager - torch.cat(steps, dim = 1)).abs().max().item() < 5e-4
+
+@param('drop_first', (False, True))
+def test_triton_flash_causal_self_kv_mask(drop_first, monkeypatch):
+    if is_triton_interpret():
+        pytest.skip('E2E suite runs on real GPU')
+
+    import x_transformers.attend as attend_mod
+
+    torch.manual_seed(0)
+    dev = triton_device()
+
+    q = torch.randn(2, 4, 65, 64, device = dev, requires_grad = True)
+    k = torch.randn(2, 2, 65, 64, device = dev, requires_grad = True)
+    v = torch.randn(2, 2, 65, 64, device = dev, requires_grad = True)
+
+    kv_mask = torch.rand(2, 65, device = dev) > 0.3
+    kv_mask[0, :5] = not drop_first
+    kv_mask[1, 0] = True
+
+    out = triton_flash_attention(q, k, v, causal = True, key_mask = kv_mask, gqa_mod_layout = True)
+    grad_out = torch.randn_like(out)
+    out.backward(grad_out)
+
+    q_ref, k_ref, v_ref = [t.detach().clone().requires_grad_(True) for t in (q, k, v)]
+    pos = torch.arange(65, device = dev)
+    eff_mask = rearrange(kv_mask, 'b j -> b 1 1 j') & (pos[None, :] <= pos[:, None])
+    sim = torch.einsum('bhid,bhjd->bhij', q_ref, k_ref.repeat(1, 2, 1, 1)) * (64 ** -0.5)
+    attn = sim.masked_fill(~eff_mask, -1e9).softmax(dim = -1).masked_fill(~eff_mask.any(dim = -1, keepdim = True), 0.)
+    ref = torch.einsum('bhij,bhjd->bhid', attn, v_ref.repeat(1, 2, 1, 1))
+    ref.backward(grad_out)
+
+    assert not any(t.isnan().any() for t in (out, q.grad, k.grad, v.grad))
+    assert_grads_close((out, q.grad, k.grad, v.grad), (ref, q_ref.grad, k_ref.grad, v_ref.grad), 1e-3, rtol = 1e-3)
+
+    if drop_first:
+        return
+
+    flash_model = TransformerWrapper(num_tokens = 64, max_seq_len = 64, attn_layers = Decoder(dim = 64, depth = 2, heads = 4, attn_flash = True)).to(dev)
+    eager_model = TransformerWrapper(num_tokens = 64, max_seq_len = 64, attn_layers = Decoder(dim = 64, depth = 2, heads = 4, attn_flash = False)).to(dev)
+    eager_model.load_state_dict(flash_model.state_dict())
+
+    tokens = torch.randint(0, 64, (2, 48), device = dev)
+    self_kv_mask = torch.rand(2, 48, device = dev) > 0.25
+    self_kv_mask[:, 0] = True
+    g = torch.randn(2, 48, 64, device = dev)
+
+    calls = 0
+    orig_fn = attend_mod.triton_flash_attention
+    def spy(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_fn(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(attend_mod, 'triton_flash_attention', spy)
+        flash_out = flash_model(tokens, self_attn_kv_mask = self_kv_mask)
+        flash_out.backward(g)
+
+    assert calls == 2
+    eager_out = eager_model(tokens, self_attn_kv_mask = self_kv_mask)
+    eager_out.backward(g)
+
+    assert (flash_out - eager_out).abs().max().item() < 5e-4
+    for (_, p_f), (_, p_e) in zip(flash_model.named_parameters(), eager_model.named_parameters()):
+        assert torch.allclose(p_f.grad, p_e.grad, atol = 1e-3, rtol = 2e-3)

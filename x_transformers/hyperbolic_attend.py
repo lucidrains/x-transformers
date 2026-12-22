@@ -4,63 +4,20 @@ import math
 from typing import Callable, Literal
 
 import torch
-from torch import nn, cat
+from torch import nn
 from torch.nn import Module, Parameter
 import torch.nn.functional as F
 
-import einx
 from einops import rearrange, repeat, einsum
 
 from x_transformers.attend import Attend, exists, default, create_causal_mask
-
-# helpers
-
-def safe_norm(t, dim = -1, keepdim = False, eps = 1e-6):
-    return (t.square().sum(dim = dim, keepdim = keepdim) + eps ** 2).sqrt()
-
-def inv_softplus(x: float) -> float:
-    assert x > 0., f'initial curvature must be positive for softplus, got {x}'
-    return x + math.log(-math.expm1(-x)) if x < 20. else float(x)
-
-# hyperbolic geometry primitives
-# https://arxiv.org/abs/2610.20009, https://arxiv.org/abs/1805.09786
-
-def expmap_0(u, c, max_norm = 15., eps = 1e-6):
-    dtype, sqrt_c = u.dtype, math.sqrt(c)
-    u = u.float()
-
-    norm = safe_norm(u, keepdim = True, eps = eps)
-    z = (sqrt_c * norm).clamp(max = max_norm)
-
-    time = z.cosh() / sqrt_c
-    space = (u / norm) * (z.sinh() / sqrt_c)
-    return cat((time, space), dim = -1).to(dtype)
-
-def qk_hyperboloid(q, k, inv_c):
-    q0, k0 = ((t.float().square().sum(dim = -1, keepdim = True) + inv_c).sqrt().to(t.dtype) for t in (q, k))
-    return cat((-q0, q), dim = -1), cat((k0, k), dim = -1)
-
-def hyperboloid_geodesic_dist(q, k, c, eps = 1e-6):
-    dtype, sqrt_c = q.dtype, math.sqrt(c)
-    q, k = q.float(), k.float()
-
-    q_norm = safe_norm(q, eps = eps)
-    k_norm = safe_norm(k, eps = eps)
-
-    q_unit = q / rearrange(q_norm, '... -> ... 1')
-    k_unit = k / rearrange(k_norm, '... -> ... 1')
-
-    q_rad = 0.5 * (sqrt_c * q_norm).asinh()
-    k_rad = 0.5 * (sqrt_c * k_norm).asinh()
-
-    radial = einx.subtract('b h i, b h j -> b h i j', q_rad, k_rad).sinh()
-    cos = einsum(q_unit, k_unit, 'b h i d, b h j d -> b h i j')
-    one_minus_cos = (1. - cos).clamp(min = 0.)
-
-    norm_prod = einx.multiply('b h i, b h j -> b h i j', q_norm, k_norm)
-    chord = (radial.square() + 0.5 * c * norm_prod * one_minus_cos + eps ** 2).sqrt()
-
-    return ((2. / sqrt_c) * chord.asinh()).to(dtype)
+from x_transformers.spaces import (
+    safe_norm,
+    inv_softplus,
+    expmap_0,
+    qk_hyperboloid,
+    hyperboloid_geodesic_dist
+)
 
 # main class
 

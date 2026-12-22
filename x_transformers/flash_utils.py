@@ -25,6 +25,16 @@ LOG2E = 1.4426950408889634
 SCORE_MODE_DOT = 0
 SCORE_MODE_EUCLIDEAN = 1
 SCORE_MODE_MINKOWSKI = 2
+SCORE_MODE_ANTIPODAL_EUCLIDEAN = 3
+
+DIST_MODE_EUCLIDEAN_SQ = 0
+DIST_MODE_EUCLIDEAN = 1
+DIST_MODE_MINKOWSKI_SIM = 2
+DIST_MODE_MINKOWSKI_SQ = 3
+DIST_MODE_MINKOWSKI_GEOD = 4
+DIST_MODE_ANTIPODAL_EUCLIDEAN = 5
+
+ANTIPODAL_EPS = 1e-6
 
 POS_EMB_KEYS = (
     'rotary_pos_emb',
@@ -299,9 +309,14 @@ def prepare_score_mode(
     heads: int,
     device: torch.device,
     *,
+    l2_distance_antipodal: bool = False,
     finalize: Callable[[Tensor], Tensor] | None = None
 ) -> PreparedScoreMode:
-    assert not (l2_distance and exists(minkowski_curvature)), 'l2_distance and minkowski_curvature are mutually exclusive'
+    has_l2 = l2_distance or l2_distance_antipodal
+    assert not (has_l2 and exists(minkowski_curvature)), 'l2_distance and minkowski_curvature are mutually exclusive'
+
+    if l2_distance_antipodal:
+        return PreparedScoreMode(score_mode = SCORE_MODE_ANTIPODAL_EUCLIDEAN)
 
     if l2_distance:
         return PreparedScoreMode(score_mode = SCORE_MODE_EUCLIDEAN)
@@ -628,6 +643,7 @@ def check_flash_shapes(
     allow_bias: bool = False,
     allow_rel_proj_talking: bool = True,
     l2_distance: bool = False,
+    l2_distance_antipodal: bool = False,
     minkowski_curvature: float | Tensor | None = None,
     rotary_pos_emb = None,
     context_rotary_pos_emb = None,
@@ -635,7 +651,7 @@ def check_flash_shapes(
     rel_proj_pos_bias = None,
     pos_emb_prefix_kv: int = 0
 ) -> tuple[int, int, int, int, int] | None:
-    if l2_distance and exists(minkowski_curvature):
+    if (l2_distance or l2_distance_antipodal) and exists(minkowski_curvature):
         return None
 
     if not is_shape(q, 'b h n d'):
