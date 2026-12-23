@@ -2139,6 +2139,7 @@ class Attention(Module):
         l2_distance = False,
         l2_distance_antipodal = False,
         hyperbolic = False,                         # https://arxiv.org/abs/2610.20009 (Minkowski / Lorentz hyperboloid)
+        hyperbolic_geodesic = False,                # geodesic distance -d_H(q, k; c) on H^d_c
         hyperbolic_antipodal = False,               # antipodal geodesic d_H(q, k^-) - d_H(q, k) on H^d_c
         hyperbolic_curvature = None,
         hyperbolic_learned_curvature = False,
@@ -2438,7 +2439,7 @@ class Attention(Module):
         self.is_lucid = False
         self.to_lucid_beta = None
 
-        use_hyperbolic = hyperbolic or hyperbolic_antipodal or hyperbolic_learned_curvature
+        use_hyperbolic = hyperbolic or hyperbolic_geodesic or hyperbolic_antipodal or hyperbolic_learned_curvature
 
         if exists(custom_attend):
             self.attend = deepcopy(custom_attend)
@@ -2448,10 +2449,11 @@ class Attention(Module):
             self.attend = HyperbolicAttend(
                 heads = heads,
                 dim_head = dim_head,
+                geodesic = hyperbolic_geodesic,
                 antipodal = hyperbolic_antipodal,
                 curvature = hyperbolic_curvature,
                 learned_curvature = hyperbolic_learned_curvature,
-                scale = qk_norm_scale if qk_norm else (None if hyperbolic_antipodal else self.scale),
+                scale = qk_norm_scale if qk_norm else (None if (hyperbolic_geodesic or hyperbolic_antipodal) else self.scale),
                 qk_norm = qk_norm,
                 causal = causal,
                 dropout = dropout,

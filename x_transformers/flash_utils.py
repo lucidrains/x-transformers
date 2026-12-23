@@ -27,6 +27,7 @@ SCORE_MODE_EUCLIDEAN = 1
 SCORE_MODE_MINKOWSKI = 2
 SCORE_MODE_ANTIPODAL_EUCLIDEAN = 3
 SCORE_MODE_ANTIPODAL_MINKOWSKI = 4
+SCORE_MODE_MINKOWSKI_GEOD = 5
 
 DIST_MODE_EUCLIDEAN_SQ = 0
 DIST_MODE_EUCLIDEAN = 1
@@ -306,7 +307,22 @@ def is_valid_minkowski_curvature(curvature: float | Tensor | None, heads: int, d
     return isinstance(curvature, (int, float)) and not isinstance(curvature, bool) and float(curvature) >= 0.
 
 def is_minkowski_score_mode(score_mode: int) -> bool:
-    return score_mode in (SCORE_MODE_MINKOWSKI, SCORE_MODE_ANTIPODAL_MINKOWSKI)
+    return score_mode in (SCORE_MODE_MINKOWSKI, SCORE_MODE_ANTIPODAL_MINKOWSKI, SCORE_MODE_MINKOWSKI_GEOD)
+
+def default_score_scale(
+    dim: int,
+    *,
+    l2_distance_antipodal: bool = False,
+    minkowski_geodesic: bool = False,
+    minkowski_antipodal: bool = False
+) -> float:
+    if l2_distance_antipodal or minkowski_antipodal:
+        return 2. ** -0.5
+
+    if minkowski_geodesic:
+        return 2. ** 0.5
+
+    return dim ** -0.5
 
 def prepare_score_mode(
     l2_distance: bool,
@@ -315,12 +331,13 @@ def prepare_score_mode(
     device: torch.device,
     *,
     l2_distance_antipodal: bool = False,
+    minkowski_geodesic: bool = False,
     minkowski_antipodal: bool = False,
     finalize: Callable[[Tensor], Tensor] | None = None
 ) -> PreparedScoreMode:
     has_l2 = l2_distance or l2_distance_antipodal
     assert not (has_l2 and exists(minkowski_curvature)), 'l2_distance and minkowski_curvature are mutually exclusive'
-    assert not (minkowski_antipodal and not exists(minkowski_curvature)), 'minkowski_antipodal requires minkowski_curvature'
+    assert not ((minkowski_geodesic or minkowski_antipodal) and not exists(minkowski_curvature)), 'minkowski_geodesic and minkowski_antipodal require minkowski_curvature'
 
     if l2_distance_antipodal:
         return PreparedScoreMode(score_mode = SCORE_MODE_ANTIPODAL_EUCLIDEAN)
@@ -331,7 +348,12 @@ def prepare_score_mode(
     if not exists(minkowski_curvature):
         return PreparedScoreMode(score_mode = SCORE_MODE_DOT)
 
-    score_mode = SCORE_MODE_ANTIPODAL_MINKOWSKI if minkowski_antipodal else SCORE_MODE_MINKOWSKI
+    if minkowski_antipodal:
+        score_mode = SCORE_MODE_ANTIPODAL_MINKOWSKI
+    elif minkowski_geodesic:
+        score_mode = SCORE_MODE_MINKOWSKI_GEOD
+    else:
+        score_mode = SCORE_MODE_MINKOWSKI
 
     if torch.is_tensor(minkowski_curvature):
         assert minkowski_curvature.device == device and minkowski_curvature.is_floating_point(), (
@@ -654,6 +676,7 @@ def check_flash_shapes(
     l2_distance: bool = False,
     l2_distance_antipodal: bool = False,
     minkowski_curvature: float | Tensor | None = None,
+    minkowski_geodesic: bool = False,
     minkowski_antipodal: bool = False,
     rotary_pos_emb = None,
     context_rotary_pos_emb = None,
@@ -663,7 +686,7 @@ def check_flash_shapes(
 ) -> tuple[int, int, int, int, int] | None:
     if (l2_distance or l2_distance_antipodal) and exists(minkowski_curvature):
         return None
-    if minkowski_antipodal and not exists(minkowski_curvature):
+    if (minkowski_geodesic or minkowski_antipodal) and not exists(minkowski_curvature):
         return None
 
     if not is_shape(q, 'b h n d'):

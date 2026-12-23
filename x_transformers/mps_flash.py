@@ -17,6 +17,7 @@ from x_transformers.flash_utils import (
     SCORE_MODE_DOT,
     DIST_MODE_ANTIPODAL_EUCLIDEAN,
     DIST_MODE_ANTIPODAL_MINKOWSKI,
+    default_score_scale,
     is_minkowski_score_mode,
     apply_pos_emb_fallback,
     ceil_div,
@@ -187,6 +188,7 @@ def can_use_mps_flash(
     l2_distance: bool = False,
     l2_distance_antipodal: bool = False,
     minkowski_curvature: float | Tensor | None = None,
+    minkowski_geodesic: bool = False,
     minkowski_antipodal: bool = False,
     rotary_pos_emb = None,
     context_rotary_pos_emb = None,
@@ -211,6 +213,7 @@ def can_use_mps_flash(
         l2_distance = l2_distance,
         l2_distance_antipodal = l2_distance_antipodal,
         minkowski_curvature = minkowski_curvature,
+        minkowski_geodesic = minkowski_geodesic,
         minkowski_antipodal = minkowski_antipodal,
         rotary_pos_emb = rotary_pos_emb,
         context_rotary_pos_emb = context_rotary_pos_emb,
@@ -350,7 +353,7 @@ constant constexpr bool Q_POS_BATCHED  = {msl_bool(spec.q_pos_batched)};
 constant constexpr bool K_POS_BATCHED  = {msl_bool(spec.k_pos_batched)};
 constant constexpr uint REL_R          = {spec.rel_r};
 constant constexpr uint SCORE_MODE     = {spec.score_mode};
-constant constexpr bool HAS_MINKOWSKI  = (SCORE_MODE == 2u) || (SCORE_MODE == 4u);
+constant constexpr bool HAS_MINKOWSKI  = (SCORE_MODE == 2u) || (SCORE_MODE == 4u) || (SCORE_MODE == 5u);
 constant constexpr bool CURV_IS_TENSOR = {msl_bool(spec.curv_is_tensor)};
 constant constexpr bool CURV_PER_HEAD  = {msl_bool(spec.curv_per_head)};
 #define USE_POPE {int(spec.has_pope)}
@@ -983,15 +986,17 @@ inline float eval_raw_score(float dot, float a_sq, float u_a, float b_sq, float 
         float d_minus = sqrt(max(sum_sq - two_dot, 0.0f) + ANTIPODAL_EPS);
         return d_plus - d_minus;
     }}
-    if (SCORE_MODE == 4u) {{
+    if (SCORE_MODE == 4u || SCORE_MODE == 5u) {{
         float num = fma(curv * a_sq, b_sq, a_sq + b_sq);
         float den = fma(u_a, u_b, 1.0f);
         float two_hyp = 2.0f * (num / den);
         float two_dot = 2.0f * dot;
-        float d_plus  = sqrt(max(two_hyp + two_dot, 0.0f) + ANTIPODAL_EPS);
         float d_minus = sqrt(max(two_hyp - two_dot, 0.0f) + ANTIPODAL_EPS);
         float half_sc = 0.5f * sqrt(curv);
-        return d_plus * flash_asinh_over_x(half_sc * d_plus) - d_minus * flash_asinh_over_x(half_sc * d_minus);
+        float g_minus = d_minus * flash_asinh_over_x(half_sc * d_minus);
+        if (SCORE_MODE == 5u) return -g_minus;
+        float d_plus = sqrt(max(two_hyp + two_dot, 0.0f) + ANTIPODAL_EPS);
+        return d_plus * flash_asinh_over_x(half_sc * d_plus) - g_minus;
     }}
     return dot;
 }}
@@ -1013,24 +1018,32 @@ inline float minkowski_dc_factor(float a_sq, float u_a, float b_sq, float u_b) {
     return (diff * diff) / (2.0f * prod * p1 * p1);
 }}
 
-inline float3 antipodal_minkowski_bwd_weights(
-    float dot, float a_sq, float u_a, float b_sq, float u_b, float curv, bool need_dc
+inline float3 geod_minkowski_bwd_weights(
+    float dot, float a_sq, float u_a, float b_sq, float u_b, float curv, bool is_antipodal, bool need_dc
 ) {{
     float num = fma(curv * a_sq, b_sq, a_sq + b_sq);
     float den = fma(u_a, u_b, 1.0f);
     float two_hyp = 2.0f * (num / den);
     float two_dot = 2.0f * dot;
-    float sp = two_hyp + two_dot;
     float sm = two_hyp - two_dot;
-    float dp = sqrt(max(sp, 0.0f) + ANTIPODAL_EPS);
     float dm = sqrt(max(sm, 0.0f) + ANTIPODAL_EPS);
     float half_sc = 0.5f * sqrt(curv);
-    float zp = half_sc * dp;
     float zm = half_sc * dm;
-    float inv_rp = rsqrt(1.0f + zp * zp);
     float inv_rm = rsqrt(1.0f + zm * zm);
-    float gp = (sp > 0.0f) ? (inv_rp / dp) : 0.0f;
     float gm = (sm > 0.0f) ? (inv_rm / dm) : 0.0f;
+
+    if (!is_antipodal) {{
+        float dc = need_dc ? fma(gm, minkowski_dc_factor(a_sq, u_a, b_sq, u_b),
+                                 -flash_geod_dd_dc(dm, zm, curv, inv_rm))
+                           : 0.0f;
+        return float3(gm, gm * u_b, dc);
+    }}
+
+    float sp = two_hyp + two_dot;
+    float dp = sqrt(max(sp, 0.0f) + ANTIPODAL_EPS);
+    float zp = half_sc * dp;
+    float inv_rp = rsqrt(1.0f + zp * zp);
+    float gp = (sp > 0.0f) ? (inv_rp / dp) : 0.0f;
     float g_self = gm - gp;
     float dc = need_dc ? fma(g_self, minkowski_dc_factor(a_sq, u_a, b_sq, u_b),
                              flash_geod_dd_dc(dp, zp, curv, inv_rp) - flash_geod_dd_dc(dm, zm, curv, inv_rm))
@@ -1045,8 +1058,8 @@ inline float3 eval_score_bwd_weights(
         float2 aw = antipodal_bwd_weights(dot, a_sq, b_sq);
         return float3(aw.x, aw.y, 0.0f);
     }}
-    if (SCORE_MODE == 4u)
-        return antipodal_minkowski_bwd_weights(dot, a_sq, u_a, b_sq, u_b, curv, need_dc);
+    if (SCORE_MODE == 4u || SCORE_MODE == 5u)
+        return geod_minkowski_bwd_weights(dot, a_sq, u_a, b_sq, u_b, curv, SCORE_MODE == 4u, need_dc);
     return float3(1.0f, 0.0f, 0.0f);
 }}
 
@@ -1583,9 +1596,9 @@ kernel void flash_bwd_dq(
                     row_coef_local = fma(ds, u_k, row_coef_local);
                     if (do_dcurv)
                         dcurv_local = fma(ds, minkowski_dc_factor(a_sq, u_q, b_sq, u_k), dcurv_local);
-                }} else if (SCORE_MODE == 3u || SCORE_MODE == 4u) {{
+                }} else if (SCORE_MODE >= 3u) {{
                     row_coef_local = fma(ds, aw.y, row_coef_local);
-                    if (SCORE_MODE == 4u && do_dcurv)
+                    if (HAS_MINKOWSKI && do_dcurv)
                         dcurv_local = fma(ds, aw.z, dcurv_local);
                 }}
             }}
@@ -1772,7 +1785,7 @@ kernel void flash_bwd_dkv(
                     p_row[t * 8u + e] = T(ds * aw.x);
                     if (SCORE_MODE == 1u) col_coef_g += ds;
                     else if (SCORE_MODE == 2u) col_coef_g = fma(ds, smem_u_q[c], col_coef_g);
-                    else if (SCORE_MODE == 3u || SCORE_MODE == 4u) col_coef_g = fma(ds, aw.y, col_coef_g);
+                    else if (SCORE_MODE >= 3u) col_coef_g = fma(ds, aw.y, col_coef_g);
                 }}
             }}
 
@@ -2053,7 +2066,7 @@ kernel void flash_bwd_dk(
                     p_row[t * 8u + e] = T(ds * aw.x);
                     if (SCORE_MODE == 1u) col_coef_g += ds;
                     else if (SCORE_MODE == 2u) col_coef_g = fma(ds, smem_u_q[c], col_coef_g);
-                    else if (SCORE_MODE == 3u || SCORE_MODE == 4u) col_coef_g = fma(ds, aw.y, col_coef_g);
+                    else if (SCORE_MODE >= 3u) col_coef_g = fma(ds, aw.y, col_coef_g);
                 }}
             }}
 
@@ -2490,7 +2503,7 @@ inline void talking_accum_head_mma(
         uint r = e / TH_BK;
         uint c = e - r * TH_BK;
         float w = weight_head[e];
-        if (!IS_V && (SCORE_MODE == 3u || SCORE_MODE == 4u)) {{
+        if (!IS_V && SCORE_MODE >= 3u) {{
             uint gr = row_base + r;
             uint gi = inner_start + c;
             if (gr < max_rows && gi < inner_max && w != 0.0f) {{
@@ -3068,7 +3081,7 @@ kernel void talking_bwd_dq(
                         device const T* k_r = K + k_idx * D_QK;
                         float dot = 0.0f;
                         for (uint d = 0; d < D_QK; ++d) dot = fma(float(q_r[d]), float(k_r[d]), dot);
-                        dc_f = antipodal_minkowski_bwd_weights(dot, a_sq, u_a, b_sq, u_b, curv, true).z;
+                        dc_f = eval_score_bwd_weights(dot, a_sq, u_a, b_sq, u_b, curv, true).z;
                     }}
                     dcurv_acc[h] = fma(w, dc_f, dcurv_acc[h]);
                 }}
@@ -3383,6 +3396,7 @@ def mps_flash_attention(
     l2_distance: bool = False,
     l2_distance_antipodal: bool = False,
     minkowski_curvature: float | Tensor | None = None,
+    minkowski_geodesic: bool = False,
     minkowski_antipodal: bool = False,
     rotary_pos_emb: Tensor | tuple[Tensor, Tensor | float | None] | None = None,
     context_rotary_pos_emb: Tensor | tuple[Tensor, Tensor | float | None] | None = None,
@@ -3403,6 +3417,7 @@ def mps_flash_attention(
     score = prepare_score_mode(
         l2_distance, minkowski_curvature, heads, q.device,
         l2_distance_antipodal = l2_distance_antipodal,
+        minkowski_geodesic = minkowski_geodesic,
         minkowski_antipodal = minkowski_antipodal,
         finalize = ensure_aligned
     )
@@ -3418,8 +3433,12 @@ def mps_flash_attention(
             polar_bias, rel_w, rel_bank, curv_in
         )
 
-    default_scale = (2. ** -0.5) if (l2_distance_antipodal or minkowski_antipodal) else (dim_qk ** -0.5)
-    attn_scale = float(default(scale, default_scale))
+    attn_scale = float(default(scale, default_score_scale(
+        dim_qk,
+        l2_distance_antipodal = l2_distance_antipodal,
+        minkowski_geodesic = minkowski_geodesic,
+        minkowski_antipodal = minkowski_antipodal
+    )))
     softclamp = float(default(softclamp_value, 0.))
     mask_u8, is_full_mask, mask_strides, row_alive = normalize_flash_mask(
         key_mask, attn_mask, batch, heads, q_len, k_len, q.device, causal = causal, window_size = window

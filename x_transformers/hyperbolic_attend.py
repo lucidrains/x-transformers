@@ -17,6 +17,7 @@ class HyperbolicAttend(Module):
         self,
         heads = None,
         dim_head = None,
+        geodesic = False,
         antipodal = False,
         curvature = None,
         learned_curvature = False,
@@ -35,9 +36,11 @@ class HyperbolicAttend(Module):
         add_zero_kv = False,
     ):
         super().__init__()
-        curvature = default(curvature, 0.25 if antipodal else 1.)
+        is_geodesic = geodesic or antipodal
+        curvature = default(curvature, 0.25 if is_geodesic else 1.)
         assert curvature >= 0.
 
+        self.geodesic = geodesic and not antipodal
         self.antipodal = antipodal
         self.curvature = curvature
         self.learned_curvature = learned_curvature
@@ -49,9 +52,10 @@ class HyperbolicAttend(Module):
             self.raw_curvature = Parameter(torch.full((heads,), inv_softplus(float(curvature))))
 
         attend_scale = scale
-        if antipodal and not exists(attend_scale) and exists(dim_head) and not qk_norm:
-            # exact unit-variance logit scale for d_H(q, k^-; c) - d_H(q, k; c) at ||q||^2 ~ ||k||^2 ~ dim_head
-            attend_scale = math.sqrt((1. + 0.5 * float(curvature) * dim_head) / 2.)
+        if is_geodesic and not exists(attend_scale) and exists(dim_head) and not qk_norm:
+            # exact unit-variance logit scale at ||q||^2 ~ ||k||^2 ~ dim_head
+            base = 1. + 0.5 * float(curvature) * dim_head
+            attend_scale = math.sqrt(base / 2.) if antipodal else math.sqrt(2. * base)
 
         self.attend = Attend(
             heads = heads,
@@ -86,6 +90,7 @@ class HyperbolicAttend(Module):
             mask = mask,
             attn_bias = attn_bias,
             minkowski_curvature = self.get_curvature(),
+            minkowski_geodesic = self.geodesic,
             minkowski_antipodal = self.antipodal,
             **pos_emb_kwargs
         )
@@ -104,6 +109,7 @@ class HyperbolicAttend(Module):
             attn_bias = attn_bias,
             causal = causal,
             minkowski_curvature = self.get_curvature(),
+            minkowski_geodesic = self.geodesic,
             minkowski_antipodal = self.antipodal,
             **kwargs
         )

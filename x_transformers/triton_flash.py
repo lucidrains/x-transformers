@@ -21,6 +21,7 @@ from x_transformers.flash_utils import (
     DIST_MODE_MINKOWSKI_GEOD,
     DIST_MODE_ANTIPODAL_EUCLIDEAN,
     DIST_MODE_ANTIPODAL_MINKOWSKI,
+    default_score_scale,
     is_minkowski_score_mode,
     apply_pos_emb_fallback,
     ceil_div,
@@ -191,6 +192,7 @@ def can_use_triton_flash(
     l2_distance: bool = False,
     l2_distance_antipodal: bool = False,
     minkowski_curvature: float | Tensor | None = None,
+    minkowski_geodesic: bool = False,
     minkowski_antipodal: bool = False,
     rotary_pos_emb = None,
     context_rotary_pos_emb = None,
@@ -216,6 +218,7 @@ def can_use_triton_flash(
         l2_distance = l2_distance,
         l2_distance_antipodal = l2_distance_antipodal,
         minkowski_curvature = minkowski_curvature,
+        minkowski_geodesic = minkowski_geodesic,
         minkowski_antipodal = minkowski_antipodal,
         rotary_pos_emb = rotary_pos_emb,
         context_rotary_pos_emb = context_rotary_pos_emb,
@@ -438,7 +441,7 @@ if HAS_TRITON:
         Curv_ptr, head_q, curv_scalar,
         SCORE_MODE: tl.constexpr, CURV_IS_TENSOR: tl.constexpr, CURV_PER_HEAD: tl.constexpr,
     ):
-        if SCORE_MODE == 2 or SCORE_MODE == 4:
+        if SCORE_MODE == 2 or SCORE_MODE >= 4:
             if CURV_IS_TENSOR:
                 return tl.load(Curv_ptr + (head_q if CURV_PER_HEAD else 0))
             return curv_scalar
@@ -458,15 +461,18 @@ if HAS_TRITON:
             d_plus = tl.sqrt(tl.maximum(sum_sq + two_dot, 0.0) + 1e-6)
             d_minus = tl.sqrt(tl.maximum(sum_sq - two_dot, 0.0) + 1e-6)
             return d_plus - d_minus
-        if SCORE_MODE == 4:
+        if SCORE_MODE >= 4:
             num = a_sq[:, None] + b_sq[None, :] + (curv * a_sq[:, None]) * b_sq[None, :]
             den = 1.0 + u_a[:, None] * u_b[None, :]
             two_hyp = 2.0 * (num / den)
             two_dot = 2.0 * dot
-            d_plus = tl.sqrt(tl.maximum(two_hyp + two_dot, 0.0) + 1e-6)
             d_minus = tl.sqrt(tl.maximum(two_hyp - two_dot, 0.0) + 1e-6)
             half_sc = 0.5 * tl.sqrt(curv)
-            return d_plus * _triton_asinh_over_x(half_sc * d_plus) - d_minus * _triton_asinh_over_x(half_sc * d_minus)
+            g_minus = d_minus * _triton_asinh_over_x(half_sc * d_minus)
+            if SCORE_MODE == 5:
+                return -g_minus
+            d_plus = tl.sqrt(tl.maximum(two_hyp + two_dot, 0.0) + 1e-6)
+            return d_plus * _triton_asinh_over_x(half_sc * d_plus) - g_minus
         return dot
 
     @triton.jit
@@ -487,28 +493,37 @@ if HAS_TRITON:
         return (diff * diff) / (2.0 * prod * p1 * p1)
 
     @triton.jit
-    def _antipodal_minkowski_bwd_weights(dot, a_sq, u_a, b_sq, u_b, curv, DO_DCURV: tl.constexpr):
+    def _minkowski_geod_bwd_weights(dot, a_sq, u_a, b_sq, u_b, curv, IS_ANTIPODAL: tl.constexpr, DO_DCURV: tl.constexpr):
         num = a_sq[:, None] + b_sq[None, :] + (curv * a_sq[:, None]) * b_sq[None, :]
         den = 1.0 + u_a[:, None] * u_b[None, :]
         two_hyp = 2.0 * (num / den)
         two_dot = 2.0 * dot
-        sp = two_hyp + two_dot
         sm = two_hyp - two_dot
-        dp = tl.sqrt(tl.maximum(sp, 0.0) + 1e-6)
         dm = tl.sqrt(tl.maximum(sm, 0.0) + 1e-6)
         half_sc = 0.5 * tl.sqrt(curv)
-        zp = half_sc * dp
         zm = half_sc * dm
-        inv_rp = 1.0 / tl.sqrt(1.0 + zp * zp)
         inv_rm = 1.0 / tl.sqrt(1.0 + zm * zm)
-        gp = tl.where(sp > 0.0, inv_rp / dp, 0.0)
         gm = tl.where(sm > 0.0, inv_rm / dm, 0.0)
-        aw_dot = gp + gm
-        aw_self = gm - gp
-        if DO_DCURV:
-            aw_dc = aw_self * _minkowski_dc_factor(a_sq, u_a, b_sq, u_b) + _triton_geod_dd_dc(dp, zp, curv, inv_rp) - _triton_geod_dd_dc(dm, zm, curv, inv_rm)
+
+        if IS_ANTIPODAL:
+            sp = two_hyp + two_dot
+            dp = tl.sqrt(tl.maximum(sp, 0.0) + 1e-6)
+            zp = half_sc * dp
+            inv_rp = 1.0 / tl.sqrt(1.0 + zp * zp)
+            gp = tl.where(sp > 0.0, inv_rp / dp, 0.0)
+            aw_dot = gp + gm
+            aw_self = gm - gp
+            if DO_DCURV:
+                aw_dc = aw_self * _minkowski_dc_factor(a_sq, u_a, b_sq, u_b) + _triton_geod_dd_dc(dp, zp, curv, inv_rp) - _triton_geod_dd_dc(dm, zm, curv, inv_rm)
+            else:
+                aw_dc = 0.0
         else:
-            aw_dc = 0.0
+            aw_dot = gm
+            aw_self = gm
+            if DO_DCURV:
+                aw_dc = gm * _minkowski_dc_factor(a_sq, u_a, b_sq, u_b) - _triton_geod_dd_dc(dm, zm, curv, inv_rm)
+            else:
+                aw_dc = 0.0
         return aw_dot, aw_self, aw_dc
 
     @triton.jit
@@ -668,7 +683,7 @@ if HAS_TRITON:
                 q_sq = tl.sum(q_f32 * q_f32, axis = 1)
 
         curv = _get_curv(Curv_ptr, head_q, curv_scalar, SCORE_MODE, CURV_IS_TENSOR, CURV_PER_HEAD)
-        u_q = tl.sqrt(1.0 + curv * q_sq) if (SCORE_MODE == 2 or SCORE_MODE == 4) else 1.0
+        u_q = tl.sqrt(1.0 + curv * q_sq) if (SCORE_MODE == 2 or SCORE_MODE >= 4) else 1.0
 
         acc = tl.zeros([BLOCK_M, D_V_PAD], dtype = tl.float32)
 
@@ -715,7 +730,7 @@ if HAS_TRITON:
                     k_sq = tl.sum(k_f32 * k_f32, axis = 1)
                 qk = tl.dot(q, tl.trans(k), input_precision = 'ieee')
 
-            u_k = tl.sqrt(1.0 + curv * k_sq) if (SCORE_MODE == 2 or SCORE_MODE == 4) else 1.0
+            u_k = tl.sqrt(1.0 + curv * k_sq) if (SCORE_MODE == 2 or SCORE_MODE >= 4) else 1.0
             qk = _eval_raw_score(qk, q_sq, u_q, k_sq, u_k, curv, SCORE_MODE)
 
             rel_overlap = _rel_proj_overlaps(q_start, k_start, causal_offset, prefix_kv, rel_max_dist, BLOCK_M, BLOCK_N, HAS_REL_PROJ)
@@ -842,7 +857,7 @@ if HAS_TRITON:
                 q_sq = tl.sum(q_f32 * q_f32, axis = 1)
 
         curv = _get_curv(Curv_ptr, head_q, curv_scalar, SCORE_MODE, CURV_IS_TENSOR, CURV_PER_HEAD)
-        u_q = tl.sqrt(1.0 + curv * q_sq) if (SCORE_MODE == 2 or SCORE_MODE == 4) else 1.0
+        u_q = tl.sqrt(1.0 + curv * q_sq) if (SCORE_MODE == 2 or SCORE_MODE >= 4) else 1.0
         row_coef = tl.zeros([BLOCK_M], dtype = tl.float32) if SCORE_MODE != 0 else 0.0
         dcurv_acc = tl.zeros((), dtype = tl.float32)
 
@@ -878,7 +893,7 @@ if HAS_TRITON:
                     k_sq = tl.sum(k_f32 * k_f32, axis = 1)
                 qk = tl.dot(q, tl.trans(k), input_precision = 'ieee')
 
-            u_k = tl.sqrt(1.0 + curv * k_sq) if (SCORE_MODE == 2 or SCORE_MODE == 4) else 1.0
+            u_k = tl.sqrt(1.0 + curv * k_sq) if (SCORE_MODE == 2 or SCORE_MODE >= 4) else 1.0
             dot_qk = qk
             qk = _eval_raw_score(dot_qk, q_sq, u_q, k_sq, u_k, curv, SCORE_MODE)
 
@@ -914,8 +929,8 @@ if HAS_TRITON:
                 aw_dot, aw_self = _antipodal_bwd_weights(dot_qk, q_sq, k_sq)
                 ds_dot = ds * aw_dot
                 row_coef = row_coef + tl.sum(ds * aw_self, axis = 1)
-            elif SCORE_MODE == 4:
-                aw_dot, aw_self, aw_dc = _antipodal_minkowski_bwd_weights(dot_qk, q_sq, u_q, k_sq, u_k, curv, DO_DCURV)
+            elif SCORE_MODE >= 4:
+                aw_dot, aw_self, aw_dc = _minkowski_geod_bwd_weights(dot_qk, q_sq, u_q, k_sq, u_k, curv, SCORE_MODE == 4, DO_DCURV)
                 ds_dot = ds * aw_dot
                 row_coef = row_coef + tl.sum(ds * aw_self * u_k[None, :], axis = 1)
                 if DO_DCURV:
@@ -953,7 +968,7 @@ if HAS_TRITON:
             tl.store(dCurv_partials_ptr + cta_id * H_q + head_q, dcurv_acc * scale)
 
         post_scale = (2.0 * scale) if SCORE_MODE == 1 else scale
-        if SCORE_MODE == 2 or SCORE_MODE == 4:
+        if SCORE_MODE == 2 or SCORE_MODE >= 4:
             row_coef = row_coef / u_q
 
         if HAS_POPE:
@@ -1060,7 +1075,7 @@ if HAS_TRITON:
             head_seed = rng_seed + (batch_idx * H_q + head_q) * RNG_HEAD_STRIDE
 
             curv = _get_curv(Curv_ptr, head_q, curv_scalar, SCORE_MODE, CURV_IS_TENSOR, CURV_PER_HEAD)
-            u_k = tl.sqrt(1.0 + curv * k_sq) if (SCORE_MODE == 2 or SCORE_MODE == 4) else 1.0
+            u_k = tl.sqrt(1.0 + curv * k_sq) if (SCORE_MODE == 2 or SCORE_MODE >= 4) else 1.0
             col_coef_g = tl.zeros([BLOCK_N], dtype = tl.float32) if (SCORE_MODE != 0 and DO_DK) else 0.0
 
             for q_start in range(q_lo, q_hi, BLOCK_M):
@@ -1093,7 +1108,7 @@ if HAS_TRITON:
                         q_sq = tl.sum(q_f32 * q_f32, axis = 1)
                     s_t = tl.dot(k, tl.trans(q), input_precision = 'ieee')
 
-                u_q = tl.sqrt(1.0 + curv * q_sq) if (SCORE_MODE == 2 or SCORE_MODE == 4) else 1.0
+                u_q = tl.sqrt(1.0 + curv * q_sq) if (SCORE_MODE == 2 or SCORE_MODE >= 4) else 1.0
                 dot_t = s_t
                 s_t = _eval_raw_score(dot_t, k_sq, u_k, q_sq, u_q, curv, SCORE_MODE)
 
@@ -1135,8 +1150,8 @@ if HAS_TRITON:
                         aw_dot, aw_self = _antipodal_bwd_weights(dot_t, k_sq, q_sq)
                         ds_t_dot = ds_t * aw_dot
                         col_coef_g = col_coef_g + tl.sum(ds_t * aw_self, axis = 1)
-                    elif SCORE_MODE == 4:
-                        aw_dot, aw_self, _ = _antipodal_minkowski_bwd_weights(dot_t, k_sq, u_k, q_sq, u_q, curv, False)
+                    elif SCORE_MODE >= 4:
+                        aw_dot, aw_self, _ = _minkowski_geod_bwd_weights(dot_t, k_sq, u_k, q_sq, u_q, curv, SCORE_MODE == 4, False)
                         ds_t_dot = ds_t * aw_dot
                         col_coef_g = col_coef_g + tl.sum(ds_t * aw_self * u_q[None, :], axis = 1)
                     elif SCORE_MODE == 1:
@@ -1153,7 +1168,7 @@ if HAS_TRITON:
             if DO_DK:
                 if SCORE_MODE == 1 or SCORE_MODE == 3:
                     col_coef_total = col_coef_total + col_coef_g
-                elif SCORE_MODE == 2 or SCORE_MODE == 4:
+                elif SCORE_MODE == 2 or SCORE_MODE >= 4:
                     col_coef_total = col_coef_total + col_coef_g / u_k
 
         if DO_DV:
@@ -1232,8 +1247,8 @@ if HAS_TRITON:
 
                 dot = tl.dot(a_tile, tl.trans(b_tile), input_precision = 'ieee')
                 curv = _get_curv(Curv_ptr, head_q, curv_scalar, SCORE_MODE, CURV_IS_TENSOR, CURV_PER_HEAD)
-                u_a = tl.sqrt(1.0 + curv * a_sq) if (SCORE_MODE == 2 or SCORE_MODE == 4) else 1.0
-                u_b = tl.sqrt(1.0 + curv * b_sq) if (SCORE_MODE == 2 or SCORE_MODE == 4) else 1.0
+                u_a = tl.sqrt(1.0 + curv * a_sq) if (SCORE_MODE == 2 or SCORE_MODE >= 4) else 1.0
+                u_b = tl.sqrt(1.0 + curv * b_sq) if (SCORE_MODE == 2 or SCORE_MODE >= 4) else 1.0
                 raw = _eval_raw_score(dot, a_sq, u_a, b_sq, u_b, curv, SCORE_MODE)
                 tile = raw * scale
                 tl.store(Out_cta_ptr + head_q * (BO * BI) + offs_bo[:, None] * BI + offs_bi[None, :], tile)
@@ -1269,12 +1284,12 @@ if HAS_TRITON:
                     q_f32 = q_tile.to(tl.float32)
                     q_sq = tl.sum(q_f32 * q_f32, axis = 1)
                     curv = _get_curv(Curv_ptr, head_q, curv_scalar, SCORE_MODE, CURV_IS_TENSOR, CURV_PER_HEAD)
-                    u_q = tl.sqrt(1.0 + curv * q_sq) if (SCORE_MODE == 2 or SCORE_MODE == 4) else 1.0
-                    u_k = tl.sqrt(1.0 + curv * k_sq) if (SCORE_MODE == 2 or SCORE_MODE == 4) else 1.0
+                    u_q = tl.sqrt(1.0 + curv * q_sq) if (SCORE_MODE == 2 or SCORE_MODE >= 4) else 1.0
+                    u_k = tl.sqrt(1.0 + curv * k_sq) if (SCORE_MODE == 2 or SCORE_MODE >= 4) else 1.0
 
-                if SCORE_MODE == 4 and (DO_OUT or DO_DCURV):
+                if (SCORE_MODE >= 4) and (DO_OUT or DO_DCURV):
                     dot_qk = tl.dot(q_tile, tl.trans(kv_tile), input_precision = 'ieee')
-                    aw_dot4, aw_self4, aw_dc4 = _antipodal_minkowski_bwd_weights(dot_qk, q_sq, u_q, k_sq, u_k, curv, DO_DCURV)
+                    aw_dot4, aw_self4, aw_dc4 = _minkowski_geod_bwd_weights(dot_qk, q_sq, u_q, k_sq, u_k, curv, SCORE_MODE == 4, DO_DCURV)
 
                 if DO_OUT:
                     o_cur = _load_tile(Out_f32_ptr, q_base, offs_m, m_valid, offs_d, D)
@@ -1283,7 +1298,7 @@ if HAS_TRITON:
                         dot_qk = tl.dot(q_tile, tl.trans(kv_tile), input_precision = 'ieee')
                         aw_dot, aw_self = _antipodal_bwd_weights(dot_qk, q_sq, k_sq)
                         w_dot = w_h * aw_dot
-                    elif SCORE_MODE == 4:
+                    elif SCORE_MODE >= 4:
                         w_dot = w_h * aw_dot4
                     dot_wk = tl.dot(w_dot.to(kv_tile.dtype), kv_tile, input_precision = 'ieee')
                     if SCORE_MODE == 1:
@@ -1295,7 +1310,7 @@ if HAS_TRITON:
                     elif SCORE_MODE == 3:
                         row_coef = tl.sum(w_h * aw_self, axis = 1)
                         o_next = o_cur + dot_wk - row_coef[:, None] * q_f32
-                    elif SCORE_MODE == 4:
+                    elif SCORE_MODE >= 4:
                         row_coef = tl.sum(w_h * aw_self4 * u_k[None, :], axis = 1) / u_q
                         o_next = o_cur + dot_wk - row_coef[:, None] * q_f32
                     else:
@@ -1303,7 +1318,7 @@ if HAS_TRITON:
                     _store_tile(Out_f32_ptr, q_base, offs_m, m_valid, offs_d, o_next, D)
 
                 if DO_DCURV:
-                    dc_factor = aw_dc4 if SCORE_MODE == 4 else _minkowski_dc_factor(q_sq, u_q, k_sq, u_k)
+                    dc_factor = aw_dc4 if (SCORE_MODE >= 4) else _minkowski_dc_factor(q_sq, u_q, k_sq, u_k)
                     dc_tile = tl.sum(tl.sum(w_h * dc_factor, axis = 1), axis = 0)
                     dc_ptr = dCurv_partials_ptr + cta_id * H_Q + head_q
                     tl.store(dc_ptr, tl.load(dc_ptr) + dc_tile)
@@ -1355,14 +1370,14 @@ if HAS_TRITON:
                         dot_kq = tl.dot(k_tile, tl.trans(q_tile), input_precision = 'ieee')
                         aw_dot, aw_self = _antipodal_bwd_weights(dot_kq, k_sq, q_sq)
                         ds_dot = ds_h * aw_dot
-                    elif SCORE_MODE == 4:
+                    elif SCORE_MODE >= 4:
                         q_f32 = q_tile.to(tl.float32)
                         q_sq = tl.sum(q_f32 * q_f32, axis = 1)
                         curv = _get_curv(Curv_ptr, head_q, curv_scalar, SCORE_MODE, CURV_IS_TENSOR, CURV_PER_HEAD)
                         u_k = tl.sqrt(1.0 + curv * k_sq)
                         u_q = tl.sqrt(1.0 + curv * q_sq)
                         dot_kq = tl.dot(k_tile, tl.trans(q_tile), input_precision = 'ieee')
-                        aw_dot, aw_self, _ = _antipodal_minkowski_bwd_weights(dot_kq, k_sq, u_k, q_sq, u_q, curv, False)
+                        aw_dot, aw_self, _ = _minkowski_geod_bwd_weights(dot_kq, k_sq, u_k, q_sq, u_q, curv, SCORE_MODE == 4, False)
                         ds_dot = ds_h * aw_dot
                     dot_dsq = tl.dot(ds_dot.to(q_tile.dtype), q_tile, input_precision = 'ieee')
                     if SCORE_MODE == 1:
@@ -1379,7 +1394,7 @@ if HAS_TRITON:
                     elif SCORE_MODE == 3:
                         col_coef = tl.sum(ds_h * aw_self, axis = 1)
                         dk_cur = dk_cur + dot_dsq - col_coef[:, None] * k_f32
-                    elif SCORE_MODE == 4:
+                    elif SCORE_MODE >= 4:
                         col_coef = tl.sum(ds_h * aw_self * u_q[None, :], axis = 1) / u_k
                         dk_cur = dk_cur + dot_dsq - col_coef[:, None] * k_f32
                     else:
@@ -2893,6 +2908,7 @@ def triton_flash_attention(
     l2_distance: bool = False,
     l2_distance_antipodal: bool = False,
     minkowski_curvature: float | Tensor | None = None,
+    minkowski_geodesic: bool = False,
     minkowski_antipodal: bool = False,
     rotary_pos_emb: Tensor | tuple[Tensor, Tensor | float | None] | None = None,
     context_rotary_pos_emb: Tensor | tuple[Tensor, Tensor | float | None] | None = None,
@@ -2913,6 +2929,7 @@ def triton_flash_attention(
     score = prepare_score_mode(
         l2_distance, minkowski_curvature, heads, q.device,
         l2_distance_antipodal = l2_distance_antipodal,
+        minkowski_geodesic = minkowski_geodesic,
         minkowski_antipodal = minkowski_antipodal
     )
     curv_in = minkowski_curvature if torch.is_tensor(minkowski_curvature) else None
@@ -2927,8 +2944,12 @@ def triton_flash_attention(
             pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads
         )
 
-    default_scale = (2. ** -0.5) if (l2_distance_antipodal or minkowski_antipodal) else (dim_qk ** -0.5)
-    attn_scale = float(default(scale, default_scale))
+    attn_scale = float(default(scale, default_score_scale(
+        dim_qk,
+        l2_distance_antipodal = l2_distance_antipodal,
+        minkowski_geodesic = minkowski_geodesic,
+        minkowski_antipodal = minkowski_antipodal
+    )))
     softclamp = float(default(softclamp_value, 0.))
     window = int(default(window_size, 0))
     assert window >= 0, f'window_size must be non-negative, got {window}'

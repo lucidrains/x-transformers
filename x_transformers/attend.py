@@ -18,7 +18,7 @@ from einops import rearrange, repeat, pack, unpack
 from torch_einops_utils import and_masks, maybe, pad_left_at_dim, pad_right_at_dim
 from torch_einops_utils.shape import shape, size, is_shape
 
-from x_transformers.flash_utils import POS_EMB_KEYS
+from x_transformers.flash_utils import POS_EMB_KEYS, default_score_scale
 from x_transformers.mps_flash import (
     assert_mps_flash_available,
     can_use_mps_flash,
@@ -34,11 +34,10 @@ from x_transformers.triton_flash import (
     triton_lucid_attention
 )
 from x_transformers.spaces import (
-    qk_dot_and_norms,
     qk_l2_dist_squared,
     qk_antipodal_euclidean_sim,
-    minkowski_hyp_term,
     qk_minkowski_sim,
+    qk_minkowski_geodesic_sim,
     qk_antipodal_minkowski_sim,
     augment_l2_distance_qk
 )
@@ -332,6 +331,7 @@ def call_flash_fn(
     l2_distance = False,
     l2_distance_antipodal = False,
     minkowski_curvature = None,
+    minkowski_geodesic = False,
     minkowski_antipodal = False,
     **pos_emb_kwargs
 ):
@@ -341,8 +341,12 @@ def call_flash_fn(
         k, v = expand_kv(k, v, heads)
 
     orig_dim = size(q, 'b h n [d]')
-    default_scale = (2. ** -0.5) if (l2_distance_antipodal or minkowski_antipodal) else (orig_dim ** -0.5)
-    attn_scale = default(scale, default_scale)
+    attn_scale = default(scale, default_score_scale(
+        orig_dim,
+        l2_distance_antipodal = l2_distance_antipodal,
+        minkowski_geodesic = minkowski_geodesic,
+        minkowski_antipodal = minkowski_antipodal
+    ))
     kwargs = dict()
 
     if l2_distance_antipodal:
@@ -385,6 +389,7 @@ def call_flash_fn(
         (post_talking_heads,           'post_talking_heads',           ('post_talking_heads',)),
         (pre_scale_post_talking_heads, 'pre_scale_post_talking_heads', ('pre_scale_post_talking_heads',)),
         (minkowski_curvature,          'minkowski_curvature',          ('minkowski_curvature',)),
+        (True if minkowski_geodesic else None,  'minkowski_geodesic',  ('minkowski_geodesic',)),
         (True if minkowski_antipodal else None, 'minkowski_antipodal', ('minkowski_antipodal',)),
         *((pos_emb_kwargs.get(k), k, (k,)) for k in POS_EMB_KEYS[:-1]),
         (prefix_kv if prefix_kv > 0 else None, 'pos_emb_prefix_kv', ('pos_emb_prefix_kv',))
@@ -607,6 +612,7 @@ class Attend(Module):
         mask = None,
         attn_bias = None,
         minkowski_curvature = None,
+        minkowski_geodesic = False,
         minkowski_antipodal = False,
         pos_emb_kwargs = None,
         prefer_mps = True,
@@ -624,6 +630,7 @@ class Attend(Module):
             l2_distance = self.l2_distance,
             l2_distance_antipodal = self.l2_distance_antipodal,
             minkowski_curvature = minkowski_curvature,
+            minkowski_geodesic = minkowski_geodesic,
             minkowski_antipodal = minkowski_antipodal,
             **(pos_emb_kwargs or {})
         )
@@ -643,6 +650,7 @@ class Attend(Module):
         mask = None,
         attn_bias = None,
         minkowski_curvature = None,
+        minkowski_geodesic = False,
         minkowski_antipodal = False,
         **pos_emb_kwargs
     ) -> bool:
@@ -658,6 +666,7 @@ class Attend(Module):
                 mask = mask,
                 attn_bias = attn_bias,
                 minkowski_curvature = minkowski_curvature,
+                minkowski_geodesic = minkowski_geodesic,
                 minkowski_antipodal = minkowski_antipodal,
                 pos_emb_kwargs = pos_emb_kwargs
             ))
@@ -667,6 +676,7 @@ class Attend(Module):
             training = self.training, talking_heads = self.has_talking_heads,
             l2_distance = self.l2_distance, l2_distance_antipodal = self.l2_distance_antipodal,
             minkowski_curvature = minkowski_curvature,
+            minkowski_geodesic = minkowski_geodesic,
             minkowski_antipodal = minkowski_antipodal,
             **pos_emb_kwargs
         )
@@ -690,6 +700,8 @@ class Attend(Module):
             needed.append('l2_distance_antipodal')
         if exists(minkowski_curvature):
             needed.append('minkowski_curvature')
+        if minkowski_geodesic:
+            needed.append('minkowski_geodesic')
         if minkowski_antipodal:
             needed.append('minkowski_antipodal')
         return all(exists(pick_param(self.flash_fn_params, self.flash_fn_has_var_kw, name)) for name in needed)
@@ -703,6 +715,7 @@ class Attend(Module):
         flash_pack_seq_kwargs = None,
         causal = None,
         minkowski_curvature = None,
+        minkowski_geodesic = False,
         minkowski_antipodal = False,
         **pos_emb_kwargs
     ):
@@ -740,6 +753,7 @@ class Attend(Module):
                 l2_distance = self.l2_distance,
                 l2_distance_antipodal = self.l2_distance_antipodal,
                 minkowski_curvature = minkowski_curvature,
+                minkowski_geodesic = minkowski_geodesic,
                 minkowski_antipodal = minkowski_antipodal,
                 **pos_emb_kwargs
             )
@@ -761,6 +775,7 @@ class Attend(Module):
             mask = mask,
             attn_bias = attn_bias,
             minkowski_curvature = minkowski_curvature,
+            minkowski_geodesic = minkowski_geodesic,
             minkowski_antipodal = minkowski_antipodal,
             pos_emb_kwargs = pos_emb_kwargs,
             prefer_mps = needs_grad or exists(mask) or q_len > 1 or has_fused_only or self.l2_distance,
@@ -781,6 +796,7 @@ class Attend(Module):
                 l2_distance = self.l2_distance,
                 l2_distance_antipodal = self.l2_distance_antipodal,
                 minkowski_curvature = minkowski_curvature,
+                minkowski_geodesic = minkowski_geodesic,
                 minkowski_antipodal = minkowski_antipodal,
                 **pos_emb_kwargs
             )
@@ -915,6 +931,7 @@ class Attend(Module):
         rel_proj_pos_bias = None,
         pos_emb_prefix_kv = 0,
         minkowski_curvature = None,
+        minkowski_geodesic = False,
         minkowski_antipodal = False,
     ):
         """
@@ -926,11 +943,16 @@ class Attend(Module):
         """
 
         assert not ((self.l2_distance or self.l2_distance_antipodal) and exists(minkowski_curvature)), 'l2_distance and minkowski_curvature are mutually exclusive'
-        assert not (minkowski_antipodal and not exists(minkowski_curvature)), 'minkowski_antipodal requires minkowski_curvature'
+        assert not ((minkowski_geodesic or minkowski_antipodal) and not exists(minkowski_curvature)), 'minkowski_geodesic and minkowski_antipodal require minkowski_curvature'
 
         n, heads, kv_heads, device = q.shape[-2], q.shape[1], k.shape[1], q.device
 
-        scale = default(self.scale, (2. ** -0.5) if (self.l2_distance_antipodal or minkowski_antipodal) else (q.shape[-1] ** -0.5))
+        scale = default(self.scale, default_score_scale(
+            q.shape[-1],
+            l2_distance_antipodal = self.l2_distance_antipodal,
+            minkowski_geodesic = minkowski_geodesic,
+            minkowski_antipodal = minkowski_antipodal
+        ))
 
         causal = default(causal, self.causal)
 
@@ -970,6 +992,7 @@ class Attend(Module):
             mask = mask,
             attn_bias = attn_bias,
             minkowski_curvature = minkowski_curvature,
+            minkowski_geodesic = minkowski_geodesic,
             minkowski_antipodal = minkowski_antipodal,
             pos_emb_kwargs = pos_emb_kwargs,
             allow_triton = has_fused_only or self.l2_distance or exists(mask)
@@ -1027,6 +1050,7 @@ class Attend(Module):
                 flash_pack_seq_kwargs = flash_pack_seq_kwargs,
                 causal = causal,
                 minkowski_curvature = minkowski_curvature,
+                minkowski_geodesic = minkowski_geodesic,
                 minkowski_antipodal = minkowski_antipodal,
                 **pos_emb_kwargs
             )
@@ -1036,8 +1060,12 @@ class Attend(Module):
         kv_einsum_eq = 'b j d' if k.ndim == 3 else 'b h j d'
 
         if exists(minkowski_curvature):
-            sim_fn = qk_antipodal_minkowski_sim if minkowski_antipodal else qk_minkowski_sim
-            sim = sim_fn(q, k, minkowski_curvature)
+            if minkowski_antipodal:
+                sim = qk_antipodal_minkowski_sim(q, k, minkowski_curvature)
+            elif minkowski_geodesic:
+                sim = qk_minkowski_geodesic_sim(q, k, minkowski_curvature)
+            else:
+                sim = qk_minkowski_sim(q, k, minkowski_curvature)
         elif self.l2_distance_antipodal:
             sim = qk_antipodal_euclidean_sim(q, k)
         elif self.l2_distance:
