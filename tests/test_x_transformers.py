@@ -255,6 +255,24 @@ def test_multiple_input_embeds():
 
     assert embed.shape == (2, 1024, 128)
 
+@param('multi_input', (False, True))
+def test_attn_z_loss_weight(multi_input):
+    attn_layers = Decoder(dim = 16, depth = 2, heads = 2)
+    seq = torch.randint(0, 256, (1, 8))
+
+    if multi_input:
+        model = MultiInputTransformerWrapper(num_tokens = dict(text = 256), max_seq_len = 8, attn_layers = attn_layers, attn_z_loss_weight = 0.)
+        seq = dict(text = seq)
+    else:
+        model = TransformerWrapper(num_tokens = 256, max_seq_len = 8, attn_layers = attn_layers, attn_z_loss_weight = 0.)
+
+    def z_loss(**kwargs):
+        _, intermediates = model(seq, return_attn_z_loss = True, **kwargs)
+        return intermediates.attn_z_loss
+
+    assert z_loss() == 0.
+    assert z_loss(attn_z_loss_weight = 1.) > 0.
+
 def test_average_pool_embed():
     model = TransformerWrapper(
         num_tokens = 20000,

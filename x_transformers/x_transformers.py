@@ -4845,6 +4845,7 @@ class TransformerWrapper(Module):
         self.max_seq_len = max_seq_len
         self.max_mem_len = max_mem_len
         self.shift_mem_down = shift_mem_down
+        self.attn_z_loss_weight = attn_z_loss_weight
 
         self.l2norm_embed = l2norm_embed
 
@@ -5090,7 +5091,7 @@ class TransformerWrapper(Module):
         transform_token_embeds = None,
         transform_block_inputs: dict[int, Callable] | Callable | None = None,
         return_attn_z_loss = False,
-        attn_z_loss_weight = 1e-4,
+        attn_z_loss_weight = None,
         seq_start_pos = None,
         cache: LayerIntermediates | None = None,
         input_not_include_cache = None,
@@ -5530,7 +5531,7 @@ class TransformerWrapper(Module):
 
         if return_attn_z_loss:
             pre_softmax_attns = [t.pre_softmax_attn for t in  intermediates.attn_intermediates]
-            intermediates.attn_z_loss = calc_z_loss(pre_softmax_attns, weight = attn_z_loss_weight)
+            intermediates.attn_z_loss = calc_z_loss(pre_softmax_attns, weight = default(attn_z_loss_weight, self.attn_z_loss_weight))
             return_intermediates = True
 
         if return_mems:
