@@ -44,4 +44,21 @@ from x_transformers.neo_mlp import (
     NeoMLP
 )
 
+from x_transformers.causal_seq_cond import (
+    DSConvConditioner,
+    EMAConditioner,
+    GroupedFiLM
+)
+
 from x_transformers.entropy_based_tokenizer import EntropyBasedTokenizer
+
+from x_transformers.attend import (
+    Attend,
+    Intermediates
+)
+
+from x_transformers.hyperbolic_attend import (
+    HyperbolicAttend
+)
+
+from x_transformers.flung import Flung

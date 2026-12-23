@@ -1,15 +1,15 @@
 from __future__ import annotations
 
-from functools import partial
+from functools import partial, lru_cache, wraps
 from typing import Tuple, Callable
 
 import torch
 from torch.nn import Module, Parameter
 from torch import cat, nn, einsum, Tensor
 import torch.nn.functional as F
+from torch.nn.attention.flex_attention import flex_attention, BlockMask
 
 from collections import namedtuple
-from functools import wraps
 from packaging import version
 from dataclasses import dataclass
 
@@ -89,6 +89,10 @@ def once(fn):
     return inner
 
 print_once = once(print)
+
+@lru_cache(maxsize = 1)
+def get_compiled_flex_attention():
+    return torch.compile(flex_attention)
 
 # gumbel softmax attention related
 
@@ -522,7 +526,9 @@ class Attend(Module):
 
         # handle key padding mask
 
-        if exists(mask) and mask.ndim == 2:
+        is_block_mask = isinstance(mask, BlockMask)
+
+        if exists(mask) and not is_block_mask and mask.ndim == 2:
             mask = rearrange(mask, 'b j -> b 1 1 j')
 
         # handle kv cached decoding
@@ -536,6 +542,22 @@ class Attend(Module):
             k, v = tuple(rearrange(t, 'b 1 n d -> b n d') for t in (k, v))
         elif kv_heads < heads:
             k, v = tuple(repeat(t, 'b kvh n d -> b (r kvh) n d', r = heads // kv_heads) for t in (k, v))
+
+        # handle flex attention BlockMask
+
+        if is_block_mask:
+            assert not causal, 'causal masking should be encoded inside the BlockMask'
+            assert not exists(attn_bias) and not exists(prev_attn) and not self.add_zero_kv
+            assert not exists(attn_delta) and num_unrotated_kv == 0
+
+            if k.ndim == 3:
+                k, v = tuple(repeat(t, 'b ... -> b h ...', h = heads) for t in (k, v))
+
+            flex_attn_fn = flex_attention
+            if q.device.type in ('cuda', 'xpu') and not torch.compiler.is_compiling():
+                flex_attn_fn = get_compiled_flex_attention()
+
+            return flex_attn_fn(q, k, v, block_mask = mask, scale = scale), Intermediates()
 
         # handle zero kv, as means for allowing network to attend to nothing
 

@@ -105,8 +105,8 @@ import torch
 from x_transformers import ViTransformerWrapper, Encoder
 
 model = ViTransformerWrapper(
-    image_size = 256,
-    patch_size = 32,
+    image_size = (256, 384), # (height, width), or a single integer for square images
+    patch_size = 32,         # or (patch_height, patch_width)
     num_classes = 1000,
     attn_layers = Encoder(
         dim = 512,
@@ -115,7 +115,7 @@ model = ViTransformerWrapper(
     )
 )
 
-img = torch.randn(1, 3, 256, 256)
+img = torch.randn(1, 3, 256, 384)
 model(img) # (1, 1000)
 ```
 
@@ -2919,6 +2919,77 @@ ids_out, num_out, is_number_mask = model.generate(start_ids, start_nums, 17)
     booktitle = {International Conference on Learning Representations (ICLR)},
     year      = {2024},
     url       = {https://openreview.net/forum?id=uJVHygNeSZ}
+}
+```
+
+```bibtex
+@misc{duggal2026latentlatticelanguagemodels,
+    title         = {Latent Lattice Language Models},
+    author        = {Shivam Duggal and Zongze Wu and William T. Freeman and Antonio Torralba and Richard Zhang and Eli Shechtman},
+    year          = {2026},
+    eprint        = {2611.21608},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.CL},
+    url           = {https://arxiv.org/abs/2611.21608}
+}
+```
+
+```bibtex
+@misc{luo2026multiheadattentionresiduals,
+    title         = {Multi-Head Attention Residuals},
+    author        = {Cheng Luo and Zefan Cai and Junjie Hu},
+    year          = {2026},
+    eprint        = {2607.27230},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.AI},
+    url           = {https://arxiv.org/abs/2607.27230}
+}
+```
+
+```bibtex
+@misc{wa2026gatedxsa,
+    title   = {hunting for headroom on modded-nanoGPT (WR \#82)},
+    author  = {Alex Wa and Andrew Xu and Ben Xu},
+    month   = {May},
+    year    = {2026},
+    url     = {https://djdumpling.github.io/2026/05/27/modded-nanoGPT-WR.html}
+}
+```
+
+```bibtex
+@misc{abdessaied2026flung,
+    title         = {Towards Training Your Language Flow Model from Scratch},
+    author        = {Adnen q and Ravichandra Addanki and Axel Sauer and Dustin Podell and Robin Rombach},
+    year          = {2026},
+    eprint        = {2612.06003},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.CL},
+    url           = {https://arxiv.org/abs/2612.06003}
+}
+```
+
+```bibtex
+@misc{klein2026outperforming1000euclideanlayers,
+    title         = {Outperforming 1000 Euclidean Layers With Hyperbolic Goal-Conditioned RL},
+    author        = {Timo Klein and Thomas Lang and Andrii Shkabrii and Lukas Miklautz and Claudia Plant and Yllka Velaj and Sebastian Tschiatschek},
+    year          = {2026},
+    eprint        = {2610.20009},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.LG},
+    url           = {https://arxiv.org/abs/2610.20009}
+}
+```
+
+```bibtex
+@inproceedings{gulcehre2019hyperbolic,
+    title         = {Hyperbolic Attention Networks},
+    author        = {Caglar Gulcehre and Misha Denil and Mateusz Malinowski and Ali Razavi and Razvan Pascanu and Karl Moritz Hermann and Peter Battaglia and Victor Bapst and David Raposo and Adam Santoro and Nando de Freitas},
+    booktitle     = {International Conference on Learning Representations (ICLR)},
+    year          = {2019},
+    eprint        = {1805.09786},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.LG},
+    url           = {https://arxiv.org/abs/1805.09786}
 }
 ```
 
