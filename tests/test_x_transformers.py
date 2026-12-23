@@ -342,6 +342,30 @@ def test_unet_skip(depth):
 
     model(x, mask = mask)
 
+@param('depth, block_kwargs', (
+    (2, dict(cross_attend = True)),
+    (4, dict(cross_attend = True)),
+    (5, dict(cross_attend = True)),
+    (2, dict(macaron = True)),
+    (4, dict(macaron = True)),
+    (5, dict(macaron = True)),
+    (None, dict(custom_layers = ('a', 'f'))),
+    (None, dict(custom_layers = ('a', 'f', 'a', 'f'))),
+    (3, dict(custom_layers = ('a', 'f', 'a', 'f'))),
+    (3, dict(sandwich_coef = 2)),
+    (1, dict(par_ratio = 2))
+))
+def test_unet_skip_block_sizes(depth, block_kwargs):
+    attn_layers = AttentionLayers(dim = 16, depth = depth, heads = 2, unet_skips = True, **block_kwargs)
+
+    x = torch.randn(1, 8, 16)
+    context = x if attn_layers.cross_attend else None
+
+    assert attn_layers(x, context = context).shape == x.shape
+
+    for ind, skip_combine in enumerate(attn_layers.skip_combines):
+        assert skip_combine is None or skip_combine.prev_layer_ind < ind
+
 def test_recycling():
     model = TransformerWrapper(
         num_tokens = 20000,

@@ -3818,7 +3818,7 @@ class AttentionLayers(Module):
         # whether unet or not
 
         self.unet_skips = unet_skips
-        num_skips = self.depth // len_default_block
+        num_skips = num_blocks // 2
 
         assert not (unet_skips and num_skips == 0), 'must have depth of at least 2 for unet skip connections'
 
@@ -3964,7 +3964,7 @@ class AttentionLayers(Module):
             # handle unet skip connection
 
             skip_combine = None
-            is_latter_half = block_begin and block_ind >= (self.depth / 2)
+            is_latter_half = block_begin and block_ind >= (num_blocks / 2)
 
             if self.unet_skips and is_latter_half:
                 skip_combine = ConcatCombine(dim, skip_indices.pop())
