@@ -10,7 +10,7 @@ from einops import rearrange
 from torch_einops_utils import cast_tensor
 from torch_einops_utils.shape import shape, size, exists, default, divisible_by
 
-from x_transformers.flash_utils import (
+from x_transformers.attend.flash_utils import (
     LOG2E,
     PreparedPosEmb,
     PreparedScoreMode,

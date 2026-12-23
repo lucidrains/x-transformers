@@ -7,8 +7,8 @@ from einops import rearrange
 
 from x_transformers import Attend, Decoder, TransformerWrapper
 from x_transformers.attend import exists
-from x_transformers.lucid_attend import lucid_precondition_torch
-from x_transformers.triton_flash import (
+from x_transformers.attend.lucid import lucid_precondition_torch
+from x_transformers.attend.triton_flash import (
     HAS_TRITON,
     is_triton_flash_available,
     is_triton_interpret,
@@ -1225,7 +1225,7 @@ def test_triton_sm80_bf16_ptx_compilation():
     code = (
         "from triton.backends.compiler import GPUTarget\n"
         "from triton.compiler import ASTSource, compile as triton_compile\n"
-        "import x_transformers.triton_flash as tf\n"
+        "import x_transformers.attend.triton_flash as tf\n"
         "sig = {\n"
         "    'Q_ptr': '*bf16', 'K_ptr': '*bf16', 'V_ptr': '*bf16', 'O_ptr': '*bf16', 'L_ptr': '*fp32',\n"
         "    'Mask_ptr': '*u8', 'Bias_ptr': '*fp32', 'Sink_ptr': '*fp32',\n"
@@ -1635,7 +1635,7 @@ def test_triton_flash_euclidean_and_minkowski_features(score_kind, feature_cfg):
 
         qp, kp = apply_polar_to_qk(q_ref, k_ref, pope_ref(pos))
         rel_bias = rel_proj_ref(x_in, seq_len_k = n)
-        from x_transformers.flash_utils import default_score_scale
+        from x_transformers.attend.flash_utils import default_score_scale
         pope_scale = default_score_scale(d, l2_distance_antipodal = l2_distance_antipodal, minkowski_geodesic = minkowski_geodesic, minkowski_antipodal = minkowski_antipodal)
         ref, _ = Attend(causal = True, scale = pope_scale, l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(qp, kp, v_ref, attn_bias = rel_bias, minkowski_curvature = curv_ref, minkowski_geodesic = minkowski_geodesic, minkowski_antipodal = minkowski_antipodal)
         ref.backward(grad_out)
@@ -1750,7 +1750,7 @@ def test_triton_flash_causal_self_kv_mask(drop_first, monkeypatch):
     if is_triton_interpret():
         pytest.skip('E2E suite runs on real GPU')
 
-    import x_transformers.attend as attend_mod
+    import x_transformers.attend.attend as attend_mod
 
     torch.manual_seed(0)
     dev = triton_device()

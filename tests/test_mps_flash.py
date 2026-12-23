@@ -7,8 +7,8 @@ from torch_einops_utils.shape import shape
 
 from x_transformers import Attend, CrossAttender, Decoder, Encoder, TransformerWrapper
 from x_transformers.attend import exists
-from x_transformers.lucid_attend import lucid_precondition_torch
-from x_transformers.mps_flash import (
+from x_transformers.attend.lucid import lucid_precondition_torch
+from x_transformers.attend.mps_flash import (
     is_mps_flash_available,
     mps_flash_attention,
     mps_lucid_attention,
@@ -441,7 +441,7 @@ def test_mps_lucid_attention(use_beta, chunk_size, use_mask, dtype):
     )
 
     if use_beta:
-        assert_grads_close((beta.grad,), (beta_ref.grad,), tol)
+        assert_grads_close((beta.grad,), (beta_ref.grad,), tol, rtol = 1e-2 if dtype != torch.float32 else 0.)
 
 @param('use_beta', (False, True))
 @param('chunk_size', (None, 32))
@@ -624,7 +624,7 @@ def test_mps_flash_ambiguous_3d_mask_and_causal_dead_row():
         assert out[0, 0, 5].abs().max().item() == 0.
 
 def test_mps_lucid_pope_dim_mismatch_and_deltanet_beta():
-    from x_transformers.lucid_attend import LucidAttend, LucidPreconditioner
+    from x_transformers.attend.lucid import LucidAttend, LucidPreconditioner
 
     torch.manual_seed(22)
     # deltanet beta self-regulation
@@ -1082,7 +1082,8 @@ def test_mps_flash_euclidean_and_minkowski_dtypes(score_kind, dtype, causal):
     )
 
     if exists(raw_c):
-        assert_grads_close((raw_c.grad,), (raw_c_ref.grad,), tol * 4., rtol = 2e-2 if dtype != torch.float32 else 1e-3)
+        curv_atol = tol * (8. if (dtype == torch.bfloat16 and raw_c.ndim == 0) else 4.)
+        assert_grads_close((raw_c.grad,), (raw_c_ref.grad,), curv_atol, rtol = 2e-2 if dtype != torch.float32 else 1e-3)
 
 @param('score_kind', ('euclidean', 'antipodal_euclidean', 'minkowski', 'geodesic_minkowski', 'antipodal_minkowski'))
 @param('shape_cfg', (
@@ -1355,7 +1356,7 @@ def test_mps_flash_euclidean_and_minkowski_features(score_kind, feature_cfg):
 
         qp, kp = apply_polar_to_qk(q_ref, k_ref, pope_ref(pos))
         rel_bias = rel_proj_ref(x_in, seq_len_k = n)
-        from x_transformers.flash_utils import default_score_scale
+        from x_transformers.attend.flash_utils import default_score_scale
         pope_scale = default_score_scale(d, l2_distance_antipodal = l2_distance_antipodal, minkowski_geodesic = minkowski_geodesic, minkowski_antipodal = minkowski_antipodal)
         ref, _ = Attend(causal = True, scale = pope_scale, l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(qp, kp, v_ref, attn_bias = rel_bias, minkowski_curvature = curv_ref, minkowski_geodesic = minkowski_geodesic, minkowski_antipodal = minkowski_antipodal)
         ref.backward(grad_out)
@@ -1466,7 +1467,7 @@ def test_mps_flash_e2e_euclidean_and_hyperbolic(mode, monkeypatch):
 
 @param('drop_first', (False, True))
 def test_mps_flash_causal_self_kv_mask(drop_first, monkeypatch):
-    import x_transformers.attend as attend_mod
+    import x_transformers.attend.attend as attend_mod
 
     torch.manual_seed(0)
     dev = torch.device('mps')

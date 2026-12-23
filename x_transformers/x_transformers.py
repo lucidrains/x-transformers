@@ -24,6 +24,10 @@ from loguru import logger
 from x_transformers.attend import (
     Attend,
     Intermediates,
+    HyperbolicAttend,
+    LearnedDistanceAttend,
+    LucidAttend,
+    LucidPreconditioner,
     pack_one,
     unpack_one,
     log_prob_from_hard_attend,
@@ -31,8 +35,6 @@ from x_transformers.attend import (
     is_mps_flash_available,
     is_triton_flash_available
 )
-from x_transformers.hyperbolic_attend import HyperbolicAttend
-from x_transformers.lucid_attend import LucidAttend, LucidPreconditioner
 from x_transformers.causal_seq_cond import apply_scale_offset, SeqCondRouter
 from x_transformers.spaces import (
     TokenEmbedding,
@@ -2161,6 +2163,17 @@ class Attention(Module):
         hyperbolic_antipodal = False,               # antipodal geodesic d_H(q, k^-) - d_H(q, k) on H^d_c
         hyperbolic_curvature = None,
         hyperbolic_learned_curvature = False,
+        learned_distance = False,                   # learned MLP(q - k) subtraction attention (Zhao, Jia & Koltun, CVPR 2020 - https://arxiv.org/abs/2004.13621)
+        learned_distance_expansion = 2.,
+        learned_distance_depth = 2,
+        learned_distance_hidden_dim = None,
+        learned_distance_hidden_dims = None,
+        learned_distance_activation = 'silu',
+        learned_distance_bias = True,
+        learned_distance_final_bias = False,
+        learned_distance_per_head = True,
+        learned_distance_negate = False,
+        learned_distance_mlp: Module | None = None,
         lucid = False,                              # https://arxiv.org/abs/2602.10410
         lucid_beta = False,                         # DeltaNet-style per-token per-kv-head beta in (0, 2)
         lucid_chunk_size: int | None = None,        # optional block-diagonal chunk size for O(N C d) preconditioning
@@ -2458,11 +2471,14 @@ class Attention(Module):
         self.to_lucid_beta = None
 
         use_hyperbolic = hyperbolic or hyperbolic_geodesic or hyperbolic_antipodal or hyperbolic_learned_curvature
+        use_learned_distance = learned_distance or exists(learned_distance_mlp)
+        self.use_learned_distance = use_learned_distance
 
         if exists(custom_attend):
             self.attend = deepcopy(custom_attend)
         elif use_hyperbolic:
             assert not (l2_distance or l2_distance_antipodal)
+            assert not use_learned_distance, 'cannot combine hyperbolic and learned_distance attention'
             assert not use_value_precond, 'cannot combine value preconditioning and hyperbolic attention'
             self.attend = HyperbolicAttend(
                 heads = heads,
@@ -2484,6 +2500,50 @@ class Attention(Module):
                 logit_softclamp_value = logit_softclamp_value,
                 head_learned_sink = head_learned_sink and not head_learned_sink_input_dependent,
                 add_zero_kv = add_zero_kv,
+            )
+        elif use_learned_distance:
+            assert not (l2_distance or l2_distance_antipodal), 'cannot combine l2_distance and learned_distance attention'
+            assert not use_value_precond, 'cannot combine value preconditioning and learned_distance attention'
+            assert not any((data_dependent_alibi, data_dependent_alibi_per_row, use_cope, qkvo_rope)), 'learned_distance attention is only compatible with relative projection positional bias (`use_rel_proj_pos_bias = True`)'
+            self.attend = LearnedDistanceAttend(
+                heads = heads,
+                dim_head = dim_head,
+                expansion = learned_distance_expansion,
+                depth = learned_distance_depth,
+                hidden_dim = learned_distance_hidden_dim,
+                hidden_dims = learned_distance_hidden_dims,
+                activation = learned_distance_activation,
+                bias = learned_distance_bias,
+                final_bias = learned_distance_final_bias,
+                per_head = learned_distance_per_head,
+                negate = learned_distance_negate,
+                mlp = deepcopy(learned_distance_mlp) if exists(learned_distance_mlp) else None,
+                scale = qk_norm_scale if qk_norm else 1.,
+                qk_norm = qk_norm,
+                causal = causal,
+                dropout = dropout,
+                flash = flash,
+                flash_fn = flash_fn,
+                pre_talking_heads = pre_talking_heads,
+                post_talking_heads = post_talking_heads,
+                pre_scale_post_talking_heads = pre_scale_post_talking_heads,
+                softclamp_logits = softclamp_logits,
+                logit_softclamp_value = logit_softclamp_value,
+                head_learned_sink = head_learned_sink and not head_learned_sink_input_dependent,
+                add_zero_kv = add_zero_kv,
+                sigmoid = sigmoid,
+                hard = hard,
+                sparse_topk = sparse_topk,
+                sparse_topk_straight_through = sparse_topk_straight_through,
+                gumbel_softmax = gumbel_softmax,
+                gumbel_softmax_temp = gumbel_softmax_temp,
+                gumbel_softmax_hard = gumbel_softmax_hard,
+                selective = selective,
+                cog_signed = cog_signed,
+                custom_attn_fn = custom_attn_fn,
+                onnxable = onnxable,
+                inverted_attention = inverted_attention,
+                sdp_kwargs = attend_sdp_kwargs,
             )
         elif use_value_precond:
             self.is_lucid = True
@@ -2777,6 +2837,7 @@ class Attention(Module):
         partial_rotate_heads = rotate_num_heads < h
 
         assert not (self.qkvo_rope and not has_context and not exists(rotary_pos_emb)), 'qkvo_rope requires rotary_pos_emb'
+        assert not (self.use_learned_distance and any(map(exists, (rotary_pos_emb, context_rotary_pos_emb, polar_pos_emb, rel_pos)))), 'learned_distance attention is only compatible with relative projection positional bias (`use_rel_proj_pos_bias = True`)'
 
         # an interesting possibility with hyper connections
         # having queries, keys, values be routed from different layers
@@ -3495,6 +3556,13 @@ class AttentionLayers(Module):
 
         use_rel_proj_pos_bias = attn_kwargs.get('use_rel_proj_pos_bias', False)
         self.disable_abs_pos_emb = default(disable_abs_pos_emb, (rel_pos_bias or rotary_pos_emb or polar_pos_emb or use_rel_proj_pos_bias))
+
+        has_learned_distance = any(
+            any(cast_tuple(kw.get(key, False)))
+            for kw in (attn_kwargs, cross_attn_kwargs)
+            for key in ('learned_distance', 'learned_distance_mlp')
+        )
+        assert not (has_learned_distance and any((rotary_pos_emb, polar_pos_emb, rel_pos_bias, dynamic_pos_bias, alibi_pos_bias, data_dependent_alibi))), 'learned_distance attention is only compatible with relative projection positional bias (`attn_use_rel_proj_pos_bias = True`)'
 
         rotary_emb_dim = default(rotary_emb_dim, dim_head // 2)
 

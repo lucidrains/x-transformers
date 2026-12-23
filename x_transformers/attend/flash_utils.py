@@ -39,6 +39,19 @@ DIST_MODE_ANTIPODAL_MINKOWSKI = 6
 
 ANTIPODAL_EPS = 1e-6
 
+MLP_ACT_SILU = 0
+MLP_ACT_GELU = 1
+MLP_ACT_GELU_TANH = 2
+MLP_ACT_RELU = 3
+MLP_ACT_RELU_SQUARED = 4
+MLP_ACT_TANH = 5
+MLP_ACT_SIGMOID = 6
+MLP_ACT_SOFTPLUS = 7
+MLP_ACT_LEAKY_RELU = 8
+MLP_ACT_MISH = 9
+MLP_ACT_ABS = 10
+MLP_ACT_SQUARE = 11
+
 POS_EMB_KEYS = (
     'rotary_pos_emb',
     'context_rotary_pos_emb',
@@ -78,6 +91,100 @@ class PreparedScoreMode:
     @property
     def curv_is_tensor(self) -> bool:
         return exists(self.curv_f32)
+
+@dataclass(frozen = True)
+class FusableMLPSpec:
+    w1: Tensor
+    b1: Tensor | None
+    rest_weights: tuple[Tensor, ...]
+    rest_biases: tuple[Tensor | None, ...]
+    hidden_dims: tuple[int, ...]
+    act_ids: tuple[int, ...]
+    per_head: bool
+    negate: bool = False
+
+    @property
+    def depth(self) -> int:
+        return len(self.hidden_dims) + 1
+
+    @property
+    def dim_in(self) -> int:
+        return self.w1.shape[-1]
+
+def project_qk_layer1(
+    q: Tensor,
+    k: Tensor,
+    spec: FusableMLPSpec,
+    gqa_mod_layout: bool = True
+) -> tuple[Tensor, Tensor]:
+    if is_shape(k, 'b n d'):
+        k = rearrange(k, 'b n d -> b 1 n d')
+
+    batch, heads, _, dim = shape(q, 'b h n d')
+    _, kv_heads, _, _ = shape(k, 'b hkv nk d', b = batch, d = dim)
+    assert dim == spec.dim_in, f'learned distance MLP expects dim {spec.dim_in}, got {dim}'
+
+    w1 = spec.w1.to(dtype = q.dtype)
+    b1 = spec.b1.to(dtype = q.dtype) if exists(spec.b1) else None
+
+    if not spec.per_head:
+        w1_2d = w1[0] if w1.ndim == 3 else w1
+        b1_1d = (b1[0] if b1.ndim == 2 else b1) if exists(b1) else None
+        q_proj = F.linear(q, w1_2d, b1_1d)
+        k_proj = F.linear(k, w1_2d, None)
+        return q_proj, k_proj
+
+    assert w1.shape[0] == heads, f'per-head MLP expects {w1.shape[0]} heads, got {heads}'
+    q_proj = einsum(q, w1, 'b h i d, h m d -> b h i m')
+    if exists(b1):
+        q_proj = q_proj + rearrange(b1, 'h m -> 1 h 1 m')
+
+    if kv_heads < heads:
+        groups = heads // kv_heads
+        pattern = 'b hkv j d -> b (g hkv) j d' if gqa_mod_layout else 'b hkv j d -> b (hkv g) j d'
+        k_exp = repeat(k, pattern, g = groups)
+    else:
+        k_exp = k
+
+    k_proj = einsum(k_exp, w1, 'b h j d, h m d -> b h j m')
+    return q_proj, k_proj
+
+def pack_mlp_rest(
+    spec: FusableMLPSpec,
+    device: torch.device
+) -> tuple[Tensor, Tensor, tuple[tuple[int, int, int, int, int], ...]]:
+    h_mlp = spec.w1.shape[0] if spec.per_head else 1
+    w_chunks, b_chunks, layout = [], [], []
+    w_off = b_off = 0
+    num_rest = len(spec.rest_weights)
+
+    for idx, (w, b) in enumerate(zip(spec.rest_weights, spec.rest_biases)):
+        in_dim = spec.hidden_dims[idx]
+        out_dim = spec.hidden_dims[idx + 1] if idx < num_rest - 1 else 1
+        act_id = spec.act_ids[idx + 1] if idx < num_rest - 1 else -1
+
+        w_f32 = rearrange(w.float(), 'o i -> 1 o i') if (not spec.per_head and w.ndim == 2) else w.float()
+        w_chunks.append(w_f32.mT.reshape(h_mlp, in_dim * out_dim))
+
+        if exists(b):
+            b_f32 = rearrange(b.float(), 'o -> 1 o') if (not spec.per_head and b.ndim == 1) else b.float()
+            b_chunks.append(b_f32.reshape(h_mlp, out_dim))
+        else:
+            b_chunks.append(torch.zeros((h_mlp, out_dim), device = device, dtype = torch.float32))
+
+        layout.append((in_dim, out_dim, w_off, b_off, act_id))
+        w_off += in_dim * out_dim
+        b_off += out_dim
+
+    return torch.cat(w_chunks, dim = -1), torch.cat(b_chunks, dim = -1), tuple(layout)
+
+def build_mlp_meta_tensor(
+    act0: int,
+    rest_layout: tuple[tuple[int, int, int, int, int], ...],
+    device: torch.device
+) -> Tensor:
+    rows = [(0, rest_layout[0][0], 0, 0, act0), *rest_layout]
+    return torch.tensor(rows, dtype = torch.int32, device = device).contiguous()
 
 @dataclass(frozen = True)
 class LucidDecodePlan:

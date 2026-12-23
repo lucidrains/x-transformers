@@ -3005,4 +3005,17 @@ ids_out, num_out, is_number_mask = model.generate(start_ids, start_nums, 17)
 }
 ```
 
+```bibtex
+@inproceedings{zhao2020exploring,
+    title         = {Exploring Self-attention for Image Recognition},
+    author        = {Hengshuang Zhao and Jiaya Jia and Vladlen Koltun},
+    booktitle     = {IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)},
+    year          = {2020},
+    eprint        = {2004.13621},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.CV},
+    url           = {https://arxiv.org/abs/2004.13621}
+}
+```
+
 *solve intelligence... then use that to solve everything else.* - Demis Hassabis

@@ -7,7 +7,7 @@ import torch
 from torch.nn import Module, Parameter
 import torch.nn.functional as F
 
-from x_transformers.attend import Attend, exists, default
+from x_transformers.attend.attend import Attend, exists, default
 from x_transformers.spaces import inv_softplus
 
 # main class

@@ -531,7 +531,7 @@ def test_hyperbolic_learned_curvature(hyperbolic_mode):
 def test_hyperbolic_zero_curvature_is_euclidean():
     from x_transformers import HyperbolicAttend
     from x_transformers.attend import Attend
-    from x_transformers.flash_utils import ANTIPODAL_EPS
+    from x_transformers.attend.flash_utils import ANTIPODAL_EPS
     from x_transformers.spaces import (
         euclidean_dist,
         qk_l2_dist_squared,
@@ -4940,7 +4940,7 @@ def test_custom_value_preconditioner():
     assert_all_grads_finite(p.alpha for p in preconds)
 
 def test_custom_flash_fn(monkeypatch):
-    import x_transformers.mps_flash as mps_flash_mod
+    import x_transformers.attend.mps_flash as mps_flash_mod
     from x_transformers import Attend, tri_dao_flash_attn, mps_flash_attention
 
     calls = []

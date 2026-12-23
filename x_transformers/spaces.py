@@ -17,7 +17,7 @@ from einops import rearrange, repeat, reduce, einsum
 from torch_einops_utils import pad_right_at_dim, pack_with_inverse, tree_map_tensor_to_device
 from torch_einops_utils.shape import exists, default, is_shape, size
 
-from x_transformers.flash_utils import (
+from x_transformers.attend.flash_utils import (
     ANTIPODAL_EPS,
     DIST_MODE_EUCLIDEAN_SQ,
     DIST_MODE_EUCLIDEAN,
@@ -27,12 +27,12 @@ from x_transformers.flash_utils import (
     DIST_MODE_ANTIPODAL_EUCLIDEAN,
     DIST_MODE_ANTIPODAL_MINKOWSKI
 )
-from x_transformers.mps_flash import (
+from x_transformers.attend.mps_flash import (
     is_mps_flash_available,
     mps_distance_fwd,
     mps_distance_bwd
 )
-from x_transformers.triton_flash import (
+from x_transformers.attend.triton_flash import (
     is_triton_flash_available,
     is_valid_triton_device,
     triton_distance_fwd,

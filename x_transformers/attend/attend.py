@@ -18,20 +18,34 @@ from einops import rearrange, repeat, pack, unpack
 from torch_einops_utils import and_masks, maybe, pad_left_at_dim, pad_right_at_dim
 from torch_einops_utils.shape import shape, size, is_shape
 
-from x_transformers.flash_utils import POS_EMB_KEYS, default_score_scale
-from x_transformers.mps_flash import (
+from x_transformers.attend.flash_utils import POS_EMB_KEYS, default_score_scale
+from x_transformers.attend.mps_flash import (
     assert_mps_flash_available,
     can_use_mps_flash,
     is_mps_flash_available,
     mps_flash_attention,
     mps_lucid_attention
 )
-from x_transformers.triton_flash import (
+from x_transformers.attend.triton_flash import (
     assert_triton_flash_available,
     can_use_triton_flash,
     is_triton_flash_available,
     triton_flash_attention,
     triton_lucid_attention
+)
+from x_transformers.attend.mps_learned_distance import (
+    assert_mps_learned_distance_available,
+    can_use_mps_learned_distance,
+    mps_learned_distance_flash_attention
+)
+from x_transformers.attend.triton_learned_distance import (
+    assert_triton_learned_distance_available,
+    can_use_triton_learned_distance,
+    triton_learned_distance_flash_attention
+)
+from x_transformers.attend.learned_distance_mlp import (
+    extract_fusable_mlp,
+    learned_distance_pairwise
 )
 from x_transformers.spaces import (
     qk_l2_dist_squared,
@@ -239,8 +253,16 @@ def assert_flash_fn_available(fn):
         assert_mps_flash_available()
         return
 
+    if fn is mps_learned_distance_flash_attention:
+        assert_mps_learned_distance_available()
+        return
+
     if fn in (triton_flash_attention, triton_lucid_attention):
         assert_triton_flash_available()
+        return
+
+    if fn is triton_learned_distance_flash_attention:
+        assert_triton_learned_distance_available()
         return
 
     module_names = tuple((getattr(obj, '__module__', '') or '') for obj in (fn, type(fn)))
@@ -313,6 +335,9 @@ def tri_dao_flash_attn(fn: Callable | None = None, require_cuda: bool | None = N
 def has_pos_emb(pos_emb_kwargs: dict) -> bool:
     return any(exists(pos_emb_kwargs.get(k)) for k in ('rotary_pos_emb', 'polar_pos_emb', 'rel_proj_pos_bias'))
 
+def has_qk_pos_emb(pos_emb_kwargs: dict) -> bool:
+    return any(exists(pos_emb_kwargs.get(k)) for k in ('rotary_pos_emb', 'context_rotary_pos_emb', 'polar_pos_emb'))
+
 def call_flash_fn(
     fn, params, has_var_kw,
     q, k, v,
@@ -333,6 +358,7 @@ def call_flash_fn(
     minkowski_curvature = None,
     minkowski_geodesic = False,
     minkowski_antipodal = False,
+    learned_distance_mlp = None,
     **pos_emb_kwargs
 ):
     supports_gqa_mod = 'gqa_mod_layout' in params
@@ -341,12 +367,13 @@ def call_flash_fn(
         k, v = expand_kv(k, v, heads)
 
     orig_dim = size(q, 'b h n [d]')
-    attn_scale = default(scale, default_score_scale(
+    default_scale = 1.0 if exists(learned_distance_mlp) else default_score_scale(
         orig_dim,
         l2_distance_antipodal = l2_distance_antipodal,
         minkowski_geodesic = minkowski_geodesic,
         minkowski_antipodal = minkowski_antipodal
-    ))
+    )
+    attn_scale = default(scale, default_scale)
     kwargs = dict()
 
     if l2_distance_antipodal:
@@ -391,6 +418,7 @@ def call_flash_fn(
         (minkowski_curvature,          'minkowski_curvature',          ('minkowski_curvature',)),
         (True if minkowski_geodesic else None,  'minkowski_geodesic',  ('minkowski_geodesic',)),
         (True if minkowski_antipodal else None, 'minkowski_antipodal', ('minkowski_antipodal',)),
+        (learned_distance_mlp,         'learned_distance_mlp',         ('mlp', 'learned_distance_mlp')),
         *((pos_emb_kwargs.get(k), k, (k,)) for k in POS_EMB_KEYS[:-1]),
         (prefix_kv if prefix_kv > 0 else None, 'pos_emb_prefix_kv', ('pos_emb_prefix_kv',))
     )
@@ -605,6 +633,17 @@ class Attend(Module):
 
         return pre_w, post_w, pre_scale_post_w
 
+    def mlp_flash_check_kwargs(self, mask, attn_bias, pos_emb_kwargs: dict) -> dict:
+        return dict(
+            mask = mask,
+            attn_bias = attn_bias,
+            dropout = self.dropout,
+            training = self.training,
+            talking_heads = self.has_talking_heads,
+            rel_proj_pos_bias = pos_emb_kwargs.get('rel_proj_pos_bias'),
+            pos_emb_prefix_kv = pos_emb_kwargs.get('pos_emb_prefix_kv', 0),
+        )
+
     def auto_flash_backend(
         self,
         q, k, v,
@@ -614,11 +653,28 @@ class Attend(Module):
         minkowski_curvature = None,
         minkowski_geodesic = False,
         minkowski_antipodal = False,
+        learned_distance_mlp = None,
         pos_emb_kwargs = None,
         prefer_mps = True,
         allow_triton = True
     ) -> str | None:
         if exists(self.flash_fn) or self.flash_pack_seq:
+            return None
+
+        if exists(learned_distance_mlp):
+            pe = pos_emb_kwargs or {}
+            if has_qk_pos_emb(pe):
+                return None
+
+            spec = extract_fusable_mlp(learned_distance_mlp)
+            mlp_check = self.mlp_flash_check_kwargs(mask, attn_bias, pe)
+
+            if prefer_mps and can_use_mps_learned_distance(q, k, v, spec, **mlp_check):
+                return 'mps'
+
+            if allow_triton and can_use_triton_learned_distance(q, k, v, spec, **mlp_check):
+                return 'triton'
+
             return None
 
         check_kwargs = dict(
@@ -652,9 +708,13 @@ class Attend(Module):
         minkowski_curvature = None,
         minkowski_geodesic = False,
         minkowski_antipodal = False,
+        learned_distance_mlp = None,
         **pos_emb_kwargs
     ) -> bool:
         if not self.flash or self.flash_pack_seq or isinstance(mask, BlockMask):
+            return False
+
+        if exists(learned_distance_mlp) and has_qk_pos_emb(pos_emb_kwargs):
             return False
 
         if self.add_zero_kv and exists(pos_emb_kwargs.get('polar_pos_emb')):
@@ -668,8 +728,17 @@ class Attend(Module):
                 minkowski_curvature = minkowski_curvature,
                 minkowski_geodesic = minkowski_geodesic,
                 minkowski_antipodal = minkowski_antipodal,
+                learned_distance_mlp = learned_distance_mlp,
                 pos_emb_kwargs = pos_emb_kwargs
             ))
+
+        if exists(learned_distance_mlp):
+            spec = extract_fusable_mlp(learned_distance_mlp)
+            mlp_check = self.mlp_flash_check_kwargs(mask, attn_bias, pos_emb_kwargs)
+            if self.flash_fn is mps_learned_distance_flash_attention:
+                return can_use_mps_learned_distance(q, k, v, spec, **mlp_check)
+            if self.flash_fn is triton_learned_distance_flash_attention:
+                return can_use_triton_learned_distance(q, k, v, spec, **mlp_check)
 
         check_kwargs = dict(
             mask = mask, attn_bias = attn_bias, dropout = self.dropout,
@@ -717,6 +786,7 @@ class Attend(Module):
         minkowski_curvature = None,
         minkowski_geodesic = False,
         minkowski_antipodal = False,
+        learned_distance_mlp = None,
         **pos_emb_kwargs
     ):
         batch, heads, q_len, _, k_len, device = *q.shape, k.shape[-2], q.device
@@ -755,6 +825,7 @@ class Attend(Module):
                 minkowski_curvature = minkowski_curvature,
                 minkowski_geodesic = minkowski_geodesic,
                 minkowski_antipodal = minkowski_antipodal,
+                learned_distance_mlp = learned_distance_mlp,
                 **pos_emb_kwargs
             )
 
@@ -768,6 +839,7 @@ class Attend(Module):
             or has_pos_emb(pos_emb_kwargs)
             or exists(minkowski_curvature)
             or self.l2_distance_antipodal
+            or exists(learned_distance_mlp)
         )
 
         backend = self.auto_flash_backend(
@@ -777,12 +849,33 @@ class Attend(Module):
             minkowski_curvature = minkowski_curvature,
             minkowski_geodesic = minkowski_geodesic,
             minkowski_antipodal = minkowski_antipodal,
+            learned_distance_mlp = learned_distance_mlp,
             pos_emb_kwargs = pos_emb_kwargs,
-            prefer_mps = needs_grad or exists(mask) or q_len > 1 or has_fused_only or self.l2_distance,
+            prefer_mps = needs_grad or exists(mask) or q_len > 1 or has_fused_only or self.l2_distance or q.shape[-1] != v.shape[-1],
             allow_triton = has_fused_only or self.l2_distance or exists(mask)
         )
 
         if exists(backend):
+            if exists(learned_distance_mlp):
+                mlp_kwargs = dict(
+                    causal = causal,
+                    scale = default(self.scale, 1.0),
+                    key_mask = mask,
+                    attn_bias = attn_bias,
+                    softclamp_value = softclamp,
+                    sink_logits = resolved_sink,
+                    rel_proj_pos_bias = pos_emb_kwargs.get('rel_proj_pos_bias'),
+                    pos_emb_prefix_kv = pos_emb_kwargs.get('pos_emb_prefix_kv', 0),
+                    gqa_mod_layout = True,
+                )
+                if backend == 'mps':
+                    return mps_learned_distance_flash_attention(q, k, v, learned_distance_mlp, **mlp_kwargs), Intermediates()
+
+                return triton_learned_distance_flash_attention(
+                    q, k, v, learned_distance_mlp,
+                    dropout_p = self.dropout if self.training else 0.,
+                    **mlp_kwargs
+                ), Intermediates()
             fused_kwargs = dict(
                 causal = causal,
                 scale = self.scale,
@@ -933,6 +1026,7 @@ class Attend(Module):
         minkowski_curvature = None,
         minkowski_geodesic = False,
         minkowski_antipodal = False,
+        learned_distance_mlp = None,
     ):
         """
         einstein notation
@@ -944,10 +1038,12 @@ class Attend(Module):
 
         assert not ((self.l2_distance or self.l2_distance_antipodal) and exists(minkowski_curvature)), 'l2_distance and minkowski_curvature are mutually exclusive'
         assert not ((minkowski_geodesic or minkowski_antipodal) and not exists(minkowski_curvature)), 'minkowski_geodesic and minkowski_antipodal require minkowski_curvature'
+        assert not (exists(learned_distance_mlp) and (self.l2_distance or self.l2_distance_antipodal or exists(minkowski_curvature))), 'learned_distance_mlp is mutually exclusive with l2_distance and minkowski_curvature'
+        assert not (exists(learned_distance_mlp) and any(map(exists, (rotary_pos_emb, context_rotary_pos_emb, polar_pos_emb)))), 'learned_distance_mlp is only compatible with rel_proj_pos_bias, not rotary or polar positional embeddings'
 
         n, heads, kv_heads, device = q.shape[-2], q.shape[1], k.shape[1], q.device
 
-        scale = default(self.scale, default_score_scale(
+        scale = default(self.scale, 1.0 if exists(learned_distance_mlp) else default_score_scale(
             q.shape[-1],
             l2_distance_antipodal = self.l2_distance_antipodal,
             minkowski_geodesic = minkowski_geodesic,
@@ -984,6 +1080,7 @@ class Attend(Module):
             or has_fused_pos_emb
             or exists(minkowski_curvature)
             or self.l2_distance_antipodal
+            or exists(learned_distance_mlp)
         )
         use_flash = self.flash and not exists(attn_delta) and num_unrotated_kv == 0
 
@@ -994,6 +1091,7 @@ class Attend(Module):
             minkowski_curvature = minkowski_curvature,
             minkowski_geodesic = minkowski_geodesic,
             minkowski_antipodal = minkowski_antipodal,
+            learned_distance_mlp = learned_distance_mlp,
             pos_emb_kwargs = pos_emb_kwargs,
             allow_triton = has_fused_only or self.l2_distance or exists(mask)
         )
@@ -1019,7 +1117,7 @@ class Attend(Module):
         if is_block_mask:
             assert not causal, 'causal masking should be encoded inside the BlockMask'
             assert not exists(attn_bias) and not exists(prev_attn) and not self.add_zero_kv and not has_fused_pos_emb
-            assert not exists(attn_delta) and num_unrotated_kv == 0 and not exists(minkowski_curvature) and not self.l2_distance and not self.l2_distance_antipodal
+            assert not exists(attn_delta) and num_unrotated_kv == 0 and not exists(minkowski_curvature) and not self.l2_distance and not self.l2_distance_antipodal and not exists(learned_distance_mlp)
 
             if k.ndim == 3:
                 k, v = tuple(repeat(t, 'b ... -> b h ...', h = heads) for t in (k, v))
@@ -1052,6 +1150,7 @@ class Attend(Module):
                 minkowski_curvature = minkowski_curvature,
                 minkowski_geodesic = minkowski_geodesic,
                 minkowski_antipodal = minkowski_antipodal,
+                learned_distance_mlp = learned_distance_mlp,
                 **pos_emb_kwargs
             )
 
@@ -1059,7 +1158,9 @@ class Attend(Module):
 
         kv_einsum_eq = 'b j d' if k.ndim == 3 else 'b h j d'
 
-        if exists(minkowski_curvature):
+        if exists(learned_distance_mlp):
+            sim = learned_distance_pairwise(q, k, learned_distance_mlp)
+        elif exists(minkowski_curvature):
             if minkowski_antipodal:
                 sim = qk_antipodal_minkowski_sim(q, k, minkowski_curvature)
             elif minkowski_geodesic:
