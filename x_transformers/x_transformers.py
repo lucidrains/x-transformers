@@ -373,6 +373,17 @@ def calc_entropy(
     prob = t.softmax(dim = -1) if not is_prob else t
     return -(prob * log(prob)).sum(dim = -1)
 
+# residual attention helpers
+
+def residual_attn_logits(intermediates):
+    attn_logits = intermediates.pre_softmax_attn
+
+    if not exists(attn_logits):
+        return None
+
+    # keep only the key columns, dropping a learned attention sink
+    return attn_logits[..., -intermediates.qk_similarities.shape[-1]:]
+
 # auxiliary loss helpers
 
 def calc_z_loss(
@@ -4497,9 +4508,9 @@ class AttentionLayers(Module):
                 intermediates.append(inter)
 
             if layer_type == 'a' and self.residual_attn:
-                prev_attn = inter.pre_softmax_attn
+                prev_attn = residual_attn_logits(inter)
             elif layer_type == 'c' and self.cross_residual_attn:
-                prev_cross_attn = inter.pre_softmax_attn
+                prev_cross_attn = residual_attn_logits(inter)
 
             if exists(post_main_norm):
                 x_slice = post_main_norm(x_slice)
