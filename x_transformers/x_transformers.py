@@ -36,6 +36,7 @@ from x_transformers.lucid_attend import LucidAttend, LucidPreconditioner
 from x_transformers.causal_seq_cond import apply_scale_offset, SeqCondRouter
 from x_transformers.spaces import (
     TokenEmbedding,
+    TiedLinear,
     MetricLinear,
     EuclideanLinear,
     MinkowskiLinear,
@@ -124,6 +125,23 @@ LinearNoBias = partial(nn.Linear, bias = False)
 
 def exists(val):
     return val is not None
+
+def first_param_dtype(module: Module):
+    param = next(module.parameters(), None)
+    return param.dtype if exists(param) else None
+
+def call_logits_head(head, x, **kwargs):
+    needs_fp64 = (
+        isinstance(head, Module) and
+        not isinstance(head, MetricLinear) and
+        first_param_dtype(head) == torch.float64
+    )
+
+    if needs_fp64:
+        with autocast(x.device.type, enabled = False):
+            return head(x.double(), **kwargs).to(x.dtype)
+
+    return head(x, **kwargs)
 
 def disable_autocast(fn):
     @wraps(fn)
@@ -3370,6 +3388,7 @@ class AttentionLayers(Module):
         macaron = False,
         pre_norm = True,
         pre_norm_has_final_norm = True,
+        final_norm: Module | Callable[[int], Module] | None = None,
         pre_and_post_norm = False,
         attn_aggregated_residuals = False, # https://www.youtube.com/watch?v=iw1VF8HOCrk
         attn_aggregated_residual_heads = 1, # https://arxiv.org/abs/2607.27230
@@ -3813,7 +3832,12 @@ class AttentionLayers(Module):
 
         keep_final_norm = (pre_norm and pre_norm_has_final_norm) or gated_multi_residual
 
-        self.final_norm = norm_fn() if keep_final_norm else Identity()
+        if exists(final_norm):
+            self.final_norm = final_norm if isinstance(final_norm, Module) else final_norm(dim)
+        else:
+            self.final_norm = norm_fn() if keep_final_norm else Identity()
+
+        self.final_norm_need_condition = norm_need_condition and isinstance(self.final_norm, (AdaptiveLayerNorm, AdaptiveRMSNorm))
 
         # whether unet or not
 
@@ -4521,7 +4545,7 @@ class AttentionLayers(Module):
 
         final_norm = self.final_norm
 
-        if self.need_condition:
+        if self.final_norm_need_condition:
             final_norm = maybe(partial)(final_norm, **norm_kwargs)
 
         # take care of multistreams if needed, use sum for now
@@ -5132,6 +5156,13 @@ class TransformerWrapper(Module):
 
         token_embeds = self.token_emb(x, **token_emb_kwargs)
 
+        # match trunk dtype for float64 embeddings
+
+        if token_embeds.dtype == torch.float64:
+            trunk_dtype = first_param_dtype(self.attn_layers)
+            if exists(trunk_dtype) and trunk_dtype != torch.float64:
+                token_embeds = token_embeds.to(trunk_dtype)
+
         if exists(transform_token_embeds):
             token_embeds = transform_token_embeds(token_embeds)
         elif exists(transform_block_inputs):
@@ -5353,7 +5384,7 @@ class TransformerWrapper(Module):
                 # predict the logit for this recurrent step
 
                 if should_pred_logits:
-                    layer_pred_logits = self.to_logits(attended)
+                    layer_pred_logits = call_logits_head(self.to_logits, attended)
                     all_pred_logits.append(layer_pred_logits)
 
                 x = attended
@@ -5466,9 +5497,9 @@ class TransformerWrapper(Module):
 
         if not return_embeddings:
             if self.has_multiple_heads:
-                logits = tuple(fn(x, **to_logits_kwargs) for fn in self.to_logits)
+                logits = tuple(call_logits_head(fn, x, **to_logits_kwargs) for fn in self.to_logits)
             else:
-                logits = self.to_logits(x, **to_logits_kwargs)
+                logits = call_logits_head(self.to_logits, x, **to_logits_kwargs)
 
         # maybe sig softmax
 
@@ -5605,7 +5636,7 @@ class XTransformer(Module):
             self.decoder.token_emb = self.encoder.token_emb
 
             if self.decoder.tie_embedding:
-                if isinstance(self.decoder.to_logits, MetricLinear):
+                if isinstance(self.decoder.to_logits, (MetricLinear, TiedLinear)):
                     self.decoder.to_logits.tie_to(self.decoder.token_emb)
                 else:
                     self.decoder.to_logits = self.decoder.token_emb.to_tied_logits(dim, self.decoder.num_tokens, scale = self.decoder.tie_embedding_scale)
