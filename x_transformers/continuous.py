@@ -212,7 +212,7 @@ class ContinuousTransformerWrapper(Module):
 
         # attention layers
 
-        x, intermediates = self.attn_layers(x, mask = mask, mems = mems, mem_masks = mem_masks, cache = cache, input_not_include_cache = input_not_include_cache, seq_pos_offset = seq_pos_offset, return_hiddens = True, **kwargs)
+        x, intermediates = self.attn_layers(x, mask = mask, mems = mems, mem_masks = mem_masks, cache = cache, input_not_include_cache = input_not_include_cache, seq_pos_offset = seq_pos_offset, seq_start_pos = seq_start_pos, return_hiddens = True, **kwargs)
 
         # splice out memory tokens
 
@@ -274,6 +274,8 @@ class ContinuousAutoregressiveWrapper(Module):
         self.loss_fn = loss_fn
         self.equal_loss_weight_batch = equal_loss_weight_batch
 
+        self.register_buffer('zero', torch.tensor(0.), persistent = False)
+
     @torch.no_grad()
     def generate(
         self,
@@ -332,22 +334,26 @@ class ContinuousAutoregressiveWrapper(Module):
         self,
         x,
         rollout_steps = 2,
+        lens = None,
+        mask = None,
         **kwargs
     ):
         assert rollout_steps > 1
         assert 'prepend_embeds' not in kwargs
-
-        steps = rollout_steps
-        batch, seq_len, device = *x.shape[:2], x.device
-        lens = kwargs.pop('lens', None)
-        mask = kwargs.pop('mask', None)
-
         assert not (exists(lens) and exists(mask)), 'either `mask` or `lens` passed in, but not both'
-        seq_arange = arange(seq_len, device = device)
 
+        batch, seq_len, device = *x.shape[:2], x.device
+        steps = rollout_steps
+
+        if seq_len <= steps:
+            return self.zero
+
+        seq_arange = arange(seq_len, device = device)
         if exists(lens):
+            lens = lens.to(device)
             mask = einx.less('j, i -> i j', seq_arange, lens)
         elif exists(mask):
+            mask = mask.to(device)
             lens = (mask.long() * (seq_arange + 1)).amax(dim = -1)
         else:
             lens = torch.full((batch,), seq_len, device = device)
@@ -355,9 +361,6 @@ class ContinuousAutoregressiveWrapper(Module):
 
         # The last prefix query must be valid: masking attention keys does not
         # remove its residual input. Keep a full horizon and a valid label.
-        if seq_len <= steps:
-            raise ValueError('rollout requires at least one sequence with a nonempty prefix before its targets')
-
         prefix_positions = arange(seq_len - steps, device = device) + 1
         has_valid_targets = torch.zeros_like(mask[:, :-steps])
 
@@ -370,7 +373,7 @@ class ContinuousAutoregressiveWrapper(Module):
         valid_sample = valid_tokens_for_rollout > 0
 
         if not valid_sample.any():
-            raise ValueError('rollout requires at least one sequence with a nonempty prefix before its targets')
+            return self.zero
 
         x = x[valid_sample]
         mask = mask[valid_sample]
@@ -412,7 +415,7 @@ class ContinuousAutoregressiveWrapper(Module):
             inp_mask = F.pad(inp_mask, (0, 1), value = True)
             preds.append(last_pred)
 
-        preds = cat(preds, dim = 1)
+        preds = cat(preds, dim = -2)
         loss = self.loss_fn(preds, targets)
 
         if not target_mask.all():
@@ -441,7 +444,7 @@ class ContinuousAutoregressiveWrapper(Module):
         lens = kwargs.pop('lens', None)
 
         if exists(lens):
-            assert 'mask' not in kwargs, 'either `mask` or `lens` passed in, but not both'
+            assert not exists(kwargs.get('mask')), 'either `mask` or `lens` passed in, but not both'
             seq_len, device = inp.shape[1], inp.device
             seq_arange = torch.arange(seq_len, device = device)
             mask = einx.less('j, i -> i j', seq_arange, lens)

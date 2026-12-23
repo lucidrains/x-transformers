@@ -104,7 +104,7 @@ def test_minimum_valid_sequence_always_has_one_prefix_token(loss_type, steps):
 
 @pytest.mark.parametrize("steps", [2, 3])
 @pytest.mark.parametrize("length_mode", ["none", "lens", "mask"])
-def test_rollout_without_any_valid_prefix_reports_clear_error(steps, length_mode):
+def test_rollout_without_any_valid_prefix_returns_zero(steps, length_mode):
     wrapper = make_model("mse", True)
     inputs = torch.randn(2, steps, 2)
     lens = torch.full((2,), steps)
@@ -115,8 +115,8 @@ def test_rollout_without_any_valid_prefix_reports_clear_error(steps, length_mode
         if length_mode == "mask"
         else {}
     )
-    with pytest.raises(ValueError, match="nonempty prefix"):
-        wrapper(inputs, rollout_steps=steps, **kwargs)
+    loss = wrapper(inputs, rollout_steps=steps, **kwargs)
+    torch.testing.assert_close(loss, wrapper.zero)
 
 
 def independent_general_mask_loss(wrapper, inputs, mask, steps, loss_type):
