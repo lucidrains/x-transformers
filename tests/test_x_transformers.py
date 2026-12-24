@@ -747,6 +747,40 @@ def test_value_residual_with_gqa():
 
     assert torch.allclose(seq_logits, logits[:, 7:], atol = 1e-5)
 
+def test_value_residual_with_xl_mems():
+
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 1024,
+        max_mem_len = 1024,
+        attn_layers = Decoder(
+            dim = 128,
+            depth = 4,
+            heads = 4,
+            rotary_pos_emb = True,
+            add_value_residual = True
+        )
+    )
+
+    model.eval()
+
+    x = torch.randint(0, 256, (2, 12))
+
+    logits = model(x)
+
+    # xl recurrence with full memory matches the full forward
+
+    mems = None
+    all_seg_logits = []
+
+    for seg in x.split(4, dim = -1):
+        seg_logits, mems = model(seg, mems = mems, return_mems = True)
+        all_seg_logits.append(seg_logits)
+
+    seg_logits = torch.cat(all_seg_logits, dim = 1)
+
+    assert torch.allclose(seg_logits, logits, atol = 1e-5)
+
 @param('has_num_mem_kv', (False, True))
 def test_forgetting_transformer(
     has_num_mem_kv: bool
