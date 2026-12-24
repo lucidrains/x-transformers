@@ -1813,6 +1813,42 @@ def test_beam_search_batched_cross_attention(cache_kv, per_layer):
         assert torch.equal(beams[:, index], expected_beams[:, 0])
         torch.testing.assert_close(scores[:, index], expected_scores[:, 0])
 
+def test_scaled_sinu_pos_emb_seq_start_pos():
+    from x_transformers import AutoregressiveWrapper
+
+    torch.manual_seed(0)
+
+    model = TransformerWrapper(
+        num_tokens = 20,
+        max_seq_len = 16,
+        scaled_sinu_pos_emb = True,
+        attn_layers = Decoder(
+            dim = 16,
+            depth = 1,
+            heads = 2
+        )
+    )
+
+    model.eval()
+
+    x = torch.randint(1, 20, (1, 4))
+    padded = F.pad(x, (2, 0), value = 0)
+
+    logits = model(x)
+    padded_logits = model(padded, seq_start_pos = torch.tensor([2]))
+
+    assert torch.allclose(padded_logits[:, 2:], logits, atol = 1e-5)
+
+    wrapper = AutoregressiveWrapper(model)
+
+    generated = wrapper.generate(
+        torch.cat((padded, F.pad(x, (0, 2), value = 0))),
+        3,
+        prompt_lens = torch.tensor([6, 4])
+    )
+
+    assert generated.shape == (2, 3)
+
 @param('cache_kv', (False, True))
 def test_beam_search_variable_prompt_lens(cache_kv):
     from x_transformers import TransformerWrapper, Decoder, AutoregressiveWrapper
