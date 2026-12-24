@@ -4730,7 +4730,7 @@ class AttentionPool(Module):
             assert not add_residual, 'residual already in effect when doing a full cross attention based transformer for pooling'
             attn_kwargs = {f'attn_{k}': v for k, v in attn_kwargs.items()}
 
-            self.pooler = CrossAttender(dim = dim, cross_attn_dim_context = dim_context, depth = depth, heads = heads, attn_dim_head = dim_head, )
+            self.pooler = CrossAttender(dim = dim, cross_attn_dim_context = dim_context, depth = depth, heads = heads, attn_dim_head = dim_head, **attn_kwargs)
         else:
             self.pooler = Attention(dim = dim, dim_context = dim_context, heads = heads, dim_head = dim_head, **attn_kwargs)
 
