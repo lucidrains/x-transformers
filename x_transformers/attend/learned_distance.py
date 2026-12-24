@@ -6,6 +6,10 @@ from torch.nn import Module
 
 from x_transformers.attend.attend import Attend, exists, default
 from x_transformers.attend.learned_distance_mlp import LearnedDistanceMLP, extract_fusable_mlp
+from x_transformers.attend.mps_flash import mps_flash_attention
+from x_transformers.attend.mps_learned_distance import mps_learned_distance_flash_attention
+from x_transformers.attend.triton_flash import triton_flash_attention
+from x_transformers.attend.triton_learned_distance import triton_learned_distance_flash_attention
 
 # learned subtraction attention - Zhao, Jia & Koltun (CVPR 2020)
 # https://arxiv.org/abs/2004.13621
@@ -58,6 +62,11 @@ class LearnedDistanceAttend(Module):
 
         if 'sdp_kwargs' in attend_kwargs and not exists(attend_kwargs['sdp_kwargs']):
             attend_kwargs.pop('sdp_kwargs')
+
+        flash_fn = {
+            mps_flash_attention: mps_learned_distance_flash_attention,
+            triton_flash_attention: triton_learned_distance_flash_attention
+        }.get(flash_fn, flash_fn)
 
         self.attend = Attend(
             heads = heads,

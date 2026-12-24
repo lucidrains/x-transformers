@@ -256,7 +256,9 @@ def expand_kv(k, v, heads):
     return k, v
 
 def assert_flash_fn_available(fn):
-    if fn in (mps_flash_attention, mps_lucid_attention):
+    assert fn not in (mps_lucid_attention, triton_lucid_attention), 'do not pass mps_lucid_attention / triton_lucid_attention as flash_fn; use lucid = True with flash = True (or flash_fn = mps_flash_attention / triton_flash_attention)'
+
+    if fn is mps_flash_attention:
         assert_mps_flash_available()
         return
 
@@ -264,7 +266,7 @@ def assert_flash_fn_available(fn):
         assert_mps_learned_distance_available()
         return
 
-    if fn in (triton_flash_attention, triton_lucid_attention):
+    if fn is triton_flash_attention:
         assert_triton_flash_available()
         return
 
@@ -541,7 +543,7 @@ class Attend(Module):
 
         # talking heads
 
-        auto_fused_flash = not exists(self.flash_fn) and (is_mps_flash_available() or is_triton_flash_available())
+        auto_fused_flash = not exists(self.flash_fn) and not flash_pack_seq
         supports_flash_opt = lambda *names: auto_fused_flash or exists(pick_param(self.flash_fn_params, self.flash_fn_has_var_kw, *names))
 
         self.has_talking_heads = pre_talking_heads or post_talking_heads or pre_scale_post_talking_heads
