@@ -17,6 +17,28 @@ from x_transformers.x_transformers import (
     default_device
 )
 
+from x_transformers.spaces import (
+    euclidean_dist,
+    antipodal_euclidean_sim,
+    minkowski_dist,
+    minkowski_sim,
+    antipodal_minkowski_sim,
+    get_distance_backend,
+    set_distance_backend,
+    use_distance_backend,
+    TokenEmbedding,
+    HypersphericalEmbedding,
+    EuclideanEmbedding,
+    MinkowskiEmbedding,
+    MetricLinear,
+    HypersphericalLinear,
+    EuclideanLinear,
+    MinkowskiLinear,
+    EmbeddingSpace,
+    SPACES,
+    register_space
+)
+
 from x_transformers.autoregressive_wrapper import AutoregressiveWrapper
 from x_transformers.nonautoregressive_wrapper import NonAutoregressiveWrapper
 from x_transformers.belief_state_wrapper import BeliefStateWrapper
@@ -44,4 +66,40 @@ from x_transformers.neo_mlp import (
     NeoMLP
 )
 
+from x_transformers.causal_seq_cond import (
+    DSConvConditioner,
+    EMAConditioner,
+    GroupedFiLM
+)
+
 from x_transformers.entropy_based_tokenizer import EntropyBasedTokenizer
+
+from x_transformers.attend import (
+    Attend,
+    Intermediates,
+    tri_dao_flash_attn,
+    HyperbolicAttend,
+    LearnedDistanceMLP,
+    learned_distance_pairwise,
+    LearnedDistanceAttend,
+    LucidAttend,
+    LucidPreconditioner,
+    lucid_kernel,
+    lucid_precondition
+)
+
+from x_transformers.attend.mps_flash import (
+    is_mps_flash_available,
+    mps_flash_attention,
+    mps_lucid_attention
+)
+
+from x_transformers.attend.triton_flash import (
+    is_triton_flash_available,
+    triton_flash_attention,
+    triton_lucid_attention,
+    triton_lucid_precondition,
+    triton_lucid_decode
+)
+
+from x_transformers.flung import Flung

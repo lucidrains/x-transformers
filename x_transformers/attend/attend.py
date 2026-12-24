@@ -1,0 +1,1306 @@
+from __future__ import annotations
+
+from functools import partial, lru_cache, wraps
+import inspect
+from typing import Tuple, Callable
+
+import torch
+from torch.nn import Module, Parameter
+from torch import cat, nn, einsum, Tensor
+import torch.nn.functional as F
+from torch.nn.attention.flex_attention import flex_attention, BlockMask
+
+from collections import namedtuple
+from packaging import version
+from dataclasses import dataclass
+
+from einops import rearrange, repeat, pack, unpack
+from torch_einops_utils import and_masks, maybe, pad_left_at_dim, pad_right_at_dim
+from torch_einops_utils.shape import shape, size, is_shape
+
+from x_transformers.attend.flash_utils import POS_EMB_KEYS, default_score_scale
+from x_transformers.attend.mps_flash import (
+    assert_mps_flash_available,
+    can_use_mps_flash,
+    is_mps_flash_available,
+    mps_flash_attention,
+    mps_lucid_attention
+)
+from x_transformers.attend.triton_flash import (
+    assert_triton_flash_available,
+    can_use_triton_flash,
+    is_triton_flash_available,
+    triton_flash_attention,
+    triton_lucid_attention
+)
+from x_transformers.attend.mps_learned_distance import (
+    assert_mps_learned_distance_available,
+    can_use_mps_learned_distance,
+    mps_learned_distance_flash_attention
+)
+from x_transformers.attend.triton_learned_distance import (
+    assert_triton_learned_distance_available,
+    can_use_triton_learned_distance,
+    triton_learned_distance_flash_attention
+)
+from x_transformers.attend.learned_distance_mlp import (
+    extract_fusable_mlp,
+    learned_distance_pairwise
+)
+from x_transformers.spaces import (
+    qk_l2_dist_squared,
+    qk_antipodal_euclidean_sim,
+    qk_minkowski_sim,
+    qk_minkowski_geodesic_sim,
+    qk_antipodal_minkowski_sim,
+    augment_l2_distance_qk
+)
+
+# constants
+
+@dataclass
+class Intermediates:
+    qk_similarities:    Tensor | None = None
+    pre_softmax_attn:   Tensor | None = None
+    post_softmax_attn:  Tensor | None = None
+    values:             Tensor | None = None
+    cached_kv:          tuple[Tensor, Tensor] | None = None
+    layer_type:         str | None = None
+    hybrid_hidden:      Tensor | None = None
+    log_probs:          Tensor | None = None
+    value_prefix_out:   Tensor | None = None
+
+    def to_tuple(self):
+        return (self.qk_similarities, self.pre_softmax_attn, self.post_softmax_attn)
+
+# helpers
+
+def exists(val):
+    return val is not None
+
+def default(val, d):
+    return val if exists(val) else d
+
+def default_device(device = None):
+    if exists(device):
+        return torch.device(device)
+
+    if hasattr(torch, 'xpu') and torch.xpu.is_available():
+        return torch.device('xpu')
+
+    if torch.cuda.is_available():
+        return torch.device('cuda')
+
+    if hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+        return torch.device('mps')
+
+    return torch.device('cpu')
+
+def at_most_one_of(*bools):
+    return sum([*map(int, bools)]) <= 1
+
+def compact(arr):
+    return [*filter(exists, arr)]
+
+def l1norm(t, dim = -1, eps = 1e-8):
+    return F.normalize(t, p = 1, dim = dim, eps = eps)
+
+def softclamp(t: Tensor, value: float):
+    return (t / value).tanh() * value
+
+if hasattr(torch.jit, 'script'): # removed in pytorch 2.16
+    softclamp = torch.jit.script(softclamp)
+
+def pack_one(t, pattern):
+    return pack([t], pattern)
+
+def unpack_one(t, ps, pattern):
+    return unpack(t, ps, pattern)[0]
+
+def once(fn):
+    called = False
+    @wraps(fn)
+    def inner(x):
+        nonlocal called
+        if called:
+            return
+        called = True
+        return fn(x)
+    return inner
+
+print_once = once(print)
+
+@lru_cache(maxsize = 1)
+def get_compiled_flex_attention():
+    return torch.compile(flex_attention)
+
+# gumbel softmax attention related
+
+def log_prob_from_hard_attend(intermeds: Intermediates):
+    log_probs = intermeds.pre_softmax_attn.log_softmax(dim = -1)
+
+    one_hot = intermeds.post_softmax_attn.argmax(dim = -1, keepdim = True)
+    log_prob = log_probs.gather(-1, one_hot)
+    return rearrange(log_prob, 'b h i 1 -> b h i')
+
+# selective attention
+# https://arxiv.org/abs/2410.02703 - section 3.3
+# it is a technique to allow each token to prevent itself from being attended to by future tokens
+# if sim_head_gate not supplied, will use the first head of the attention logits (sim in this framework)
+
+def selective_attn(
+    sim,
+    sim_head_gate = None,
+    no_mask_sos = True
+):
+    i, j, device = *sim.shape[-2:], sim.device
+    sim_head_gate = default(sim_head_gate, sim[:, 0])
+
+    gate = F.relu(sim_head_gate) # only positive
+
+    if no_mask_sos:
+        gate = gate.clone()
+        gate[..., -i] = 0.
+
+    eye = torch.eye(i, device = device)
+
+    if j > i:
+        eye = F.pad(eye, (j - i, 0), value = 1.)
+
+    gate = (1. - eye) * gate
+    gate = F.pad(gate, (0, 0, 1, -1), value = 0.) # only allow for masking the future
+    gate = gate.cumsum(dim = -2)
+
+    return sim - rearrange(gate, 'b i j -> b 1 i j')
+
+# one-hot straight through softmax
+
+def one_hot_straight_through(logits, temperature = 1., dim = -1):
+    one_hot_indices = logits.argmax(dim = dim, keepdim = True)
+    one_hot = torch.zeros_like(logits).scatter(dim, one_hot_indices, 1.)
+
+    soft_attn = (logits / temperature).softmax(dim = dim)
+    return one_hot + soft_attn - soft_attn.detach()
+
+# sparse topk attention - only keep topk attn logits for softmax
+# optional straight through with masked out logits by setting `attn_sparse_topk_straight_through = True`
+
+def sparse_topk_attn(
+    logits,
+    sparse_topk,
+    temperature = 1.,
+    straight_through = False,
+    dim = -1
+):
+    orig_logits = logits
+
+    mask_value = -torch.finfo(logits.dtype).max
+    top_values, _ = logits.topk(sparse_topk, dim = dim)
+
+    # build a mask dynamically across the specific dim
+    sparse_topk_mask = (logits >= top_values.select(dim, -1).unsqueeze(dim)) & (logits > mask_value)
+
+    logits = logits.masked_fill(~sparse_topk_mask, mask_value)
+    topk_attn = logits.softmax(dim = dim)
+
+    if not straight_through:
+        return topk_attn
+
+    soft_attn = (orig_logits / temperature).softmax(dim = dim)
+    return topk_attn.detach() + soft_attn - soft_attn.detach()
+
+# functions for creating causal mask
+# need a special one for onnx cpu (no support for .triu)
+
+def create_causal_mask(i, j, device):
+    return torch.ones((i, j), device = device, dtype = torch.bool).triu(j - i + 1)
+
+def onnx_create_causal_mask(i, j, device):
+    r = torch.arange(i, device = device)
+    causal_mask = rearrange(r, 'i -> i 1') < rearrange(r, 'j -> 1 j')
+    return pad_left_at_dim(causal_mask, j - i, value = False)
+
+# pluggable flash attention adapters (Tri Dao FA2 / FA3 / FA4, Triton, MPS, custom backends)
+
+def inspect_fn_params(fn):
+    target = fn.forward if isinstance(fn, Module) else fn
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return {}, True
+
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return params, has_var_kw
+
+def pick_param(params, has_var_kw, *names):
+    for name in names:
+        if name in params:
+            return name
+    return names[0] if has_var_kw else None
+
+def expand_kv(k, v, heads):
+    if is_shape(k, 'b n d'):
+        return tuple(repeat(t, 'b n d -> b h n d', h = heads) for t in (k, v))
+
+    kv_heads = size(k, 'b [h] n d')
+    if kv_heads < heads:
+        return tuple(repeat(t, 'b kvh n d -> b (r kvh) n d', r = heads // kv_heads) for t in (k, v))
+
+    return k, v
+
+def assert_flash_fn_available(fn):
+    if fn in (mps_flash_attention, mps_lucid_attention):
+        assert_mps_flash_available()
+        return
+
+    if fn is mps_learned_distance_flash_attention:
+        assert_mps_learned_distance_available()
+        return
+
+    if fn in (triton_flash_attention, triton_lucid_attention):
+        assert_triton_flash_available()
+        return
+
+    if fn is triton_learned_distance_flash_attention:
+        assert_triton_learned_distance_available()
+        return
+
+    module_names = tuple((getattr(obj, '__module__', '') or '') for obj in (fn, type(fn)))
+
+    if any(name.startswith(('flash_attn', 'flashinfer', 'sageattention')) for name in module_names):
+        assert torch.cuda.is_available(), 'CUDA is required for CUDA flash attention backends'
+
+    if any(name.startswith('triton') for name in module_names):
+        assert_triton_flash_available()
+
+def import_tri_dao_flash_attn():
+    for module_name in ('flash_attn.cute', 'flash_attn_interface', 'flash_attn'):
+        try:
+            return getattr(__import__(module_name, fromlist = ['flash_attn_func']), 'flash_attn_func')
+        except (ImportError, AttributeError):
+            continue
+
+    raise AssertionError('could not import flash_attn_func from flash_attn.cute (FA4), flash_attn_interface (FA3), or flash_attn (FA2)')
+
+def tri_dao_flash_attn(fn: Callable | None = None, require_cuda: bool | None = None):
+    """ adapts Tri Dao's flash_attn_func (FA2 / FA3 / FA4) from (b, n, h, d) to x-transformers' (b, h, n, d) """
+    require_cuda = default(require_cuda, not exists(fn) or (getattr(fn, '__module__', '') or '').startswith('flash_attn'))
+
+    if require_cuda:
+        assert torch.cuda.is_available(), 'CUDA is required for Tri Dao flash attention'
+
+    if not exists(fn):
+        fn = import_tri_dao_flash_attn()
+    params, has_var_kw = inspect_fn_params(fn)
+
+    def accepts(name):
+        return name in params or has_var_kw
+
+    def wrapped(
+        q, k, v,
+        *,
+        causal = False,
+        scale = None,
+        dropout_p = 0.,
+        softclamp_value = None,
+        window_size = None
+    ):
+        if require_cuda:
+            assert q.is_cuda and k.is_cuda and v.is_cuda, f'Tri Dao flash attention expects CUDA tensors, got {q.device}'
+
+        q, k, v = tuple(rearrange(t, 'b h n d -> b n h d') for t in (q, k, v))
+        kwargs = dict(causal = causal)
+
+        if exists(scale) and accepts('softmax_scale'):
+            kwargs['softmax_scale'] = scale
+
+        assert accepts('dropout_p') or dropout_p == 0., 'supplied Tri Dao flash_attn_func does not support dropout_p > 0'
+        if accepts('dropout_p'):
+            kwargs['dropout_p'] = dropout_p
+
+        if exists(softclamp_value) and softclamp_value > 0.:
+            assert accepts('softcap'), 'supplied Tri Dao flash_attn_func does not support softcap'
+            kwargs['softcap'] = softclamp_value
+
+        if exists(window_size):
+            assert accepts('window_size'), 'supplied Tri Dao flash_attn_func does not support window_size'
+            kwargs['window_size'] = (window_size - 1, 0) if isinstance(window_size, int) else window_size
+
+        out = fn(q, k, v, **kwargs)
+        out = out[0] if isinstance(out, tuple) else out
+        return rearrange(out, 'b n h d -> b h n d')
+
+    return wrapped
+
+def has_pos_emb(pos_emb_kwargs: dict) -> bool:
+    return any(exists(pos_emb_kwargs.get(k)) for k in ('rotary_pos_emb', 'polar_pos_emb', 'rel_proj_pos_bias'))
+
+def has_qk_pos_emb(pos_emb_kwargs: dict) -> bool:
+    return any(exists(pos_emb_kwargs.get(k)) for k in ('rotary_pos_emb', 'context_rotary_pos_emb', 'polar_pos_emb'))
+
+def call_flash_fn(
+    fn, params, has_var_kw,
+    q, k, v,
+    *,
+    heads,
+    causal = False,
+    scale = None,
+    dropout_p = 0.,
+    mask = None,
+    attn_bias = None,
+    softclamp_value = None,
+    sink_logits = None,
+    pre_talking_heads = None,
+    post_talking_heads = None,
+    pre_scale_post_talking_heads = None,
+    l2_distance = False,
+    l2_distance_antipodal = False,
+    minkowski_curvature = None,
+    minkowski_geodesic = False,
+    minkowski_antipodal = False,
+    learned_distance_mlp = None,
+    **pos_emb_kwargs
+):
+    supports_gqa_mod = 'gqa_mod_layout' in params
+
+    if not supports_gqa_mod:
+        k, v = expand_kv(k, v, heads)
+
+    orig_dim = size(q, 'b h n [d]')
+    default_scale = 1.0 if exists(learned_distance_mlp) else default_score_scale(
+        orig_dim,
+        l2_distance_antipodal = l2_distance_antipodal,
+        minkowski_geodesic = minkowski_geodesic,
+        minkowski_antipodal = minkowski_antipodal
+    )
+    attn_scale = default(scale, default_scale)
+    kwargs = dict()
+
+    if l2_distance_antipodal:
+        antipodal_key = pick_param(params, has_var_kw, 'l2_distance_antipodal')
+        assert exists(antipodal_key), 'custom flash_fn does not accept l2_distance_antipodal'
+        kwargs[antipodal_key] = True
+    elif l2_distance:
+        l2_key = pick_param(params, has_var_kw, 'l2_distance')
+        if exists(l2_key):
+            kwargs[l2_key] = True
+        else:
+            q, k = augment_l2_distance_qk(q, k)
+
+    causal_key = pick_param(params, has_var_kw, 'causal', 'is_causal')
+    assert exists(causal_key) or not causal, 'custom flash_fn does not accept causal or is_causal'
+    if exists(causal_key):
+        kwargs[causal_key] = causal
+
+    scale_key = pick_param(params, has_var_kw, 'scale', 'softmax_scale', 'sm_scale')
+    if exists(scale_key):
+        kwargs[scale_key] = attn_scale
+    elif exists(scale) or size(q, 'b h n [d]') != orig_dim:
+        q = q * (attn_scale / (size(q, 'b h n [d]') ** -0.5))
+
+    dropout_key = pick_param(params, has_var_kw, 'dropout_p', 'dropout')
+    assert exists(dropout_key) or dropout_p == 0., 'custom flash_fn does not accept dropout'
+    if exists(dropout_key):
+        kwargs[dropout_key] = dropout_p
+
+    if supports_gqa_mod:
+        kwargs['gqa_mod_layout'] = True
+
+    prefix_kv = pos_emb_kwargs.get('pos_emb_prefix_kv', 0)
+    optional_args = (
+        (mask,                         'mask',                         ('key_mask', 'mask', 'attn_mask')),
+        (attn_bias,                    'attn_bias',                    ('attn_bias',)),
+        (softclamp_value,              'softclamp',                    ('softclamp_value', 'softcap')),
+        (sink_logits,                  'sink_logits',                  ('sink_logits',)),
+        (pre_talking_heads,            'pre_talking_heads',            ('pre_talking_heads',)),
+        (post_talking_heads,           'post_talking_heads',           ('post_talking_heads',)),
+        (pre_scale_post_talking_heads, 'pre_scale_post_talking_heads', ('pre_scale_post_talking_heads',)),
+        (minkowski_curvature,          'minkowski_curvature',          ('minkowski_curvature',)),
+        (True if minkowski_geodesic else None,  'minkowski_geodesic',  ('minkowski_geodesic',)),
+        (True if minkowski_antipodal else None, 'minkowski_antipodal', ('minkowski_antipodal',)),
+        (learned_distance_mlp,         'learned_distance_mlp',         ('mlp', 'learned_distance_mlp')),
+        *((pos_emb_kwargs.get(k), k, (k,)) for k in POS_EMB_KEYS[:-1]),
+        (prefix_kv if prefix_kv > 0 else None, 'pos_emb_prefix_kv', ('pos_emb_prefix_kv',))
+    )
+
+    for value, label, names in optional_args:
+        if not exists(value):
+            continue
+
+        param_key = pick_param(params, has_var_kw, *names)
+        assert exists(param_key), f'custom flash_fn does not accept {label}'
+        kwargs[param_key] = value
+
+    out = fn(q, k, v, **kwargs)
+
+    if not isinstance(out, tuple):
+        return out, Intermediates()
+
+    intermediates = out[1] if len(out) > 1 and isinstance(out[1], Intermediates) else Intermediates()
+    return out[0], intermediates
+
+# main class
+
+class Attend(Module):
+    def __init__(
+        self,
+        *,
+        dropout = 0.,
+        causal = False,
+        heads = None,
+        pre_talking_heads = False,
+        post_talking_heads = False,
+        pre_scale_post_talking_heads = False,
+        sparse_topk = None,
+        sparse_topk_straight_through = False, # https://arxiv.org/abs/2505.22074
+        scale = None,
+        qk_norm = False,
+        l2_distance = False,
+        l2_distance_antipodal = False,
+        sigmoid = False,
+        gumbel_softmax = False,
+        gumbel_softmax_temp = 1.,
+        gumbel_softmax_hard = True,
+        cog_signed = False,
+        custom_attn_fn: Callable | None = None,
+        flash = False,
+        flash_fn: Callable | None = None,
+        softclamp_logits = False,
+        logit_softclamp_value = 50.,
+        add_zero_kv = False,
+        head_learned_sink = False,
+        selective = False,
+        hard = False,
+        cope = None,
+        onnxable = False,
+        inverted_attention = False,
+        sdp_kwargs: dict = dict(
+            enable_flash = True,
+            enable_math = True,
+            enable_mem_efficient = True
+        ),
+        flash_pack_seq = False,          # efficient flash attention packed sequence masking for variable length sequences.
+    ):
+        super().__init__()
+        self.scale = scale
+
+        flash = flash or exists(flash_fn)
+
+        if exists(flash_fn):
+            assert_flash_fn_available(flash_fn)
+
+        self.flash_fn = flash_fn
+        self.flash_fn_params, self.flash_fn_has_var_kw = inspect_fn_params(flash_fn) if exists(flash_fn) else ({}, False)
+
+        # causal related
+
+        self.causal = causal
+        self.create_causal_mask = onnx_create_causal_mask if onnxable else create_causal_mask
+
+        # attention type
+
+        is_sparse_topk_attn = exists(sparse_topk)
+
+        assert not (flash and sigmoid), 'sigmoid attention not available for flash'
+        assert not (flash and hard), 'hard attention not available for flash'
+        assert not (flash and is_sparse_topk_attn), 'topk attention not available for flash'
+        assert not (flash and inverted_attention), 'flash attention not compatible with inverted attention'
+
+        assert at_most_one_of(sigmoid, hard, l2_distance or l2_distance_antipodal, gumbel_softmax, is_sparse_topk_attn)
+
+        self.inverted_attention = inverted_attention
+        attn_dim = -2 if inverted_attention else -1
+
+        if exists(custom_attn_fn):
+            self.attn_fn = custom_attn_fn
+        elif sigmoid:
+            self.attn_fn = F.sigmoid
+        elif hard:
+            self.attn_fn = partial(one_hot_straight_through, dim = attn_dim)
+        elif is_sparse_topk_attn:
+            self.attn_fn = partial(sparse_topk_attn, sparse_topk = sparse_topk, straight_through = sparse_topk_straight_through, dim = attn_dim)
+        elif gumbel_softmax:
+            self.attn_fn = partial(F.gumbel_softmax, dim = attn_dim, tau = gumbel_softmax_temp, hard = gumbel_softmax_hard)
+        else:
+            softmax_fn = partial(F.softmax, dim = attn_dim)
+            self.attn_fn = partial(softmax_fn, dtype = torch.float32) if not qk_norm else softmax_fn
+
+        # dropouts
+
+        self.dropout = dropout
+        self.attn_dropout = nn.Dropout(dropout)
+
+        # talking heads
+
+        auto_fused_flash = not exists(self.flash_fn) and (is_mps_flash_available() or is_triton_flash_available())
+        supports_flash_opt = lambda *names: auto_fused_flash or exists(pick_param(self.flash_fn_params, self.flash_fn_has_var_kw, *names))
+
+        self.has_talking_heads = pre_talking_heads or post_talking_heads or pre_scale_post_talking_heads
+        assert not (flash and self.has_talking_heads and not supports_flash_opt('pre_talking_heads')), 'talking heads not supported for this flash attention backend'
+
+        self.pre_softmax_talking_heads = nn.Conv2d(heads, heads, 1, bias = False) if pre_talking_heads else None
+        self.post_softmax_talking_heads = nn.Conv2d(heads, heads, 1, bias = False) if post_talking_heads else None
+        self.pre_scale_post_talking_heads = nn.Conv2d(heads, heads, 1, bias = False) if pre_scale_post_talking_heads else None
+
+        for conv in compact((self.pre_softmax_talking_heads, self.post_softmax_talking_heads, self.pre_scale_post_talking_heads)):
+            nn.init.dirac_(conv.weight)
+
+        # selective attention
+
+        assert not (flash and selective), 'selective attention cannot work on flash attention'
+        assert not (selective and not causal), 'selective attention is designed for autoregressive'
+        self.selective = selective
+
+        # cog attention - negative weights for expressiveness
+        # https://openreview.net/forum?id=ezRrwwbxd0
+
+        assert not (flash and cog_signed), 'cog attention not available for flash'
+        self.cog_signed = cog_signed
+
+        # l2 distance attention
+
+        self.l2_distance_antipodal = l2_distance_antipodal
+        self.l2_distance = l2_distance and not l2_distance_antipodal
+
+        # add a key / value token composed of zeros
+        # in case this helps controlling outliers, proposed by https://www.evanmiller.org/attention-is-off-by-one.html
+
+        self.add_zero_kv = add_zero_kv
+
+        # learned sink concatted pre-softmax, working solution from gpt-oss
+
+        assert not (head_learned_sink and flash and not supports_flash_opt('sink_logits')), 'head_learned_sink not supported for this flash attention backend'
+
+        self.head_learned_sink = head_learned_sink
+        self.head_attn_sink = Parameter(torch.zeros(heads)) if head_learned_sink else None
+
+        # soft clamp attention logit value
+
+        if softclamp_logits:
+            assert not (flash and not supports_flash_opt('softclamp_value', 'softcap')), 'logit softclamp not supported for this flash attention backend'
+            assert logit_softclamp_value > 0.
+
+        self.softclamp_logits = softclamp_logits
+        self.logit_softclamp_value = logit_softclamp_value
+
+        # contextual positional encoding
+
+        self.cope = cope
+
+        # flash attention
+
+        self.flash = flash
+        self.flash_pack_seq = flash_pack_seq
+
+        torch_version = version.parse(torch.__version__)
+        assert not (flash and torch_version < version.parse('2.0.0')), 'in order to use flash attention, you must be using pytorch 2.0 or above'
+
+        if self.flash:
+            if self.flash_pack_seq:
+                assert torch.cuda.is_available(), 'CUDA is required for flash_pack_seq'
+                try:
+                    from flash_attn import flash_attn_varlen_func
+                    self.flash_attn_varlen_func = flash_attn_varlen_func
+                except ImportError:
+                    raise ImportError("block masking with Flash Attention requires the flash-attn package. Please install it with `pip install flash-attn`.")
+
+            # torch 2.3 uses new backend and context manager
+            if torch_version >= version.parse('2.3'):
+                from torch.nn.attention import SDPBackend
+
+                str_to_backend = dict(
+                    enable_flash = SDPBackend.FLASH_ATTENTION,
+                    enable_mem_efficient = SDPBackend.EFFICIENT_ATTENTION,
+                    enable_math = SDPBackend.MATH,
+                    enable_cudnn = SDPBackend.CUDNN_ATTENTION
+                )
+
+                sdpa_backends = [str_to_backend[enable_str] for enable_str, enable in sdp_kwargs.items() if enable]
+
+                self.sdp_context_manager = partial(torch.nn.attention.sdpa_kernel, sdpa_backends)
+            else:
+                self.sdp_context_manager = partial(torch.backends.cuda.sdp_kernel, **sdp_kwargs)
+
+    def get_talking_heads_weights(self):
+        conv_weight = maybe(lambda conv: rearrange(conv.weight, 'h1 h2 1 1 -> h1 h2'))
+
+        pre_w = conv_weight(self.pre_softmax_talking_heads)
+        post_w = conv_weight(self.post_softmax_talking_heads)
+        pre_scale_post_w = conv_weight(self.pre_scale_post_talking_heads)
+
+        if exists(pre_w):
+            pre_w = pre_w + torch.eye(size(pre_w, '[h] _'), device = pre_w.device, dtype = pre_w.dtype)
+
+        return pre_w, post_w, pre_scale_post_w
+
+    def mlp_flash_check_kwargs(self, mask, attn_bias, pos_emb_kwargs: dict) -> dict:
+        return dict(
+            mask = mask,
+            attn_bias = attn_bias,
+            dropout = self.dropout,
+            training = self.training,
+            talking_heads = self.has_talking_heads,
+            rel_proj_pos_bias = pos_emb_kwargs.get('rel_proj_pos_bias'),
+            pos_emb_prefix_kv = pos_emb_kwargs.get('pos_emb_prefix_kv', 0),
+        )
+
+    def auto_flash_backend(
+        self,
+        q, k, v,
+        *,
+        mask = None,
+        attn_bias = None,
+        minkowski_curvature = None,
+        minkowski_geodesic = False,
+        minkowski_antipodal = False,
+        learned_distance_mlp = None,
+        pos_emb_kwargs = None,
+        prefer_mps = True,
+        allow_triton = True
+    ) -> str | None:
+        if exists(self.flash_fn) or self.flash_pack_seq:
+            return None
+
+        if exists(learned_distance_mlp):
+            pe = pos_emb_kwargs or {}
+            if has_qk_pos_emb(pe):
+                return None
+
+            spec = extract_fusable_mlp(learned_distance_mlp)
+            mlp_check = self.mlp_flash_check_kwargs(mask, attn_bias, pe)
+
+            if prefer_mps and can_use_mps_learned_distance(q, k, v, spec, **mlp_check):
+                return 'mps'
+
+            if allow_triton and can_use_triton_learned_distance(q, k, v, spec, **mlp_check):
+                return 'triton'
+
+            return None
+
+        check_kwargs = dict(
+            mask = mask,
+            attn_bias = attn_bias,
+            dropout = self.dropout,
+            training = self.training,
+            talking_heads = self.has_talking_heads,
+            l2_distance = self.l2_distance,
+            l2_distance_antipodal = self.l2_distance_antipodal,
+            minkowski_curvature = minkowski_curvature,
+            minkowski_geodesic = minkowski_geodesic,
+            minkowski_antipodal = minkowski_antipodal,
+            **(pos_emb_kwargs or {})
+        )
+
+        if prefer_mps and can_use_mps_flash(q, k, v, **check_kwargs):
+            return 'mps'
+
+        if allow_triton and can_use_triton_flash(q, k, v, **check_kwargs):
+            return 'triton'
+
+        return None
+
+    def can_fuse_pos_emb(
+        self,
+        q, k, v,
+        *,
+        mask = None,
+        attn_bias = None,
+        minkowski_curvature = None,
+        minkowski_geodesic = False,
+        minkowski_antipodal = False,
+        learned_distance_mlp = None,
+        **pos_emb_kwargs
+    ) -> bool:
+        if not self.flash or self.flash_pack_seq or isinstance(mask, BlockMask):
+            return False
+
+        if exists(learned_distance_mlp) and has_qk_pos_emb(pos_emb_kwargs):
+            return False
+
+        if self.add_zero_kv and exists(pos_emb_kwargs.get('polar_pos_emb')):
+            return False
+
+        if not exists(self.flash_fn):
+            return exists(self.auto_flash_backend(
+                q, k, v,
+                mask = mask,
+                attn_bias = attn_bias,
+                minkowski_curvature = minkowski_curvature,
+                minkowski_geodesic = minkowski_geodesic,
+                minkowski_antipodal = minkowski_antipodal,
+                learned_distance_mlp = learned_distance_mlp,
+                pos_emb_kwargs = pos_emb_kwargs
+            ))
+
+        if exists(learned_distance_mlp):
+            spec = extract_fusable_mlp(learned_distance_mlp)
+            mlp_check = self.mlp_flash_check_kwargs(mask, attn_bias, pos_emb_kwargs)
+            if self.flash_fn is mps_learned_distance_flash_attention:
+                return can_use_mps_learned_distance(q, k, v, spec, **mlp_check)
+            if self.flash_fn is triton_learned_distance_flash_attention:
+                return can_use_triton_learned_distance(q, k, v, spec, **mlp_check)
+
+        check_kwargs = dict(
+            mask = mask, attn_bias = attn_bias, dropout = self.dropout,
+            training = self.training, talking_heads = self.has_talking_heads,
+            l2_distance = self.l2_distance, l2_distance_antipodal = self.l2_distance_antipodal,
+            minkowski_curvature = minkowski_curvature,
+            minkowski_geodesic = minkowski_geodesic,
+            minkowski_antipodal = minkowski_antipodal,
+            **pos_emb_kwargs
+        )
+
+        if self.flash_fn is mps_flash_attention:
+            return can_use_mps_flash(q, k, v, **check_kwargs)
+
+        if self.flash_fn is triton_flash_attention:
+            return can_use_triton_flash(q, k, v, **check_kwargs)
+
+        if self.flash_fn is F.scaled_dot_product_attention:
+            return False
+
+        needed = [
+            name for name, val in pos_emb_kwargs.items()
+            if exists(val) and (name != 'pos_emb_prefix_kv' or val > 0 or self.add_zero_kv)
+        ]
+        if self.l2_distance:
+            needed.append('l2_distance')
+        if self.l2_distance_antipodal:
+            needed.append('l2_distance_antipodal')
+        if exists(minkowski_curvature):
+            needed.append('minkowski_curvature')
+        if minkowski_geodesic:
+            needed.append('minkowski_geodesic')
+        if minkowski_antipodal:
+            needed.append('minkowski_antipodal')
+        return all(exists(pick_param(self.flash_fn_params, self.flash_fn_has_var_kw, name)) for name in needed)
+
+    def flash_attn(
+        self,
+        q, k, v,
+        mask = None,
+        attn_bias = None,
+        sink_logits = None,
+        flash_pack_seq_kwargs = None,
+        causal = None,
+        minkowski_curvature = None,
+        minkowski_geodesic = False,
+        minkowski_antipodal = False,
+        learned_distance_mlp = None,
+        **pos_emb_kwargs
+    ):
+        batch, heads, q_len, _, k_len, device = *q.shape, k.shape[-2], q.device
+
+        causal = default(causal, self.causal)
+
+        # in the case of kv caching with one token (q_len == 1), just turn off causal masking
+        # in speculative decoding, this may go up to 5-6, so right aligned causal mask will be needed there
+
+        if q_len == 1 and causal:
+            causal = False
+
+        pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads = self.get_talking_heads_weights()
+        resolved_sink = default(sink_logits, self.head_attn_sink)
+        softclamp = self.logit_softclamp_value if self.softclamp_logits else None
+
+        # custom pluggable flash attention backend
+
+        if exists(self.flash_fn) and self.flash_fn is not F.scaled_dot_product_attention:
+            return call_flash_fn(
+                self.flash_fn, self.flash_fn_params, self.flash_fn_has_var_kw,
+                q, k, v,
+                heads = heads,
+                causal = causal,
+                scale = self.scale,
+                dropout_p = self.dropout if self.training else 0.,
+                mask = mask,
+                attn_bias = attn_bias,
+                softclamp_value = softclamp,
+                sink_logits = resolved_sink,
+                pre_talking_heads = pre_talking_heads,
+                post_talking_heads = post_talking_heads,
+                pre_scale_post_talking_heads = pre_scale_post_talking_heads,
+                l2_distance = self.l2_distance,
+                l2_distance_antipodal = self.l2_distance_antipodal,
+                minkowski_curvature = minkowski_curvature,
+                minkowski_geodesic = minkowski_geodesic,
+                minkowski_antipodal = minkowski_antipodal,
+                learned_distance_mlp = learned_distance_mlp,
+                **pos_emb_kwargs
+            )
+
+        # auto-dispatched fused mps / triton flash
+
+        needs_grad = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
+        has_fused_only = (
+            self.has_talking_heads
+            or self.softclamp_logits
+            or exists(resolved_sink)
+            or has_pos_emb(pos_emb_kwargs)
+            or exists(minkowski_curvature)
+            or self.l2_distance_antipodal
+            or exists(learned_distance_mlp)
+        )
+
+        backend = self.auto_flash_backend(
+            q, k, v,
+            mask = mask,
+            attn_bias = attn_bias,
+            minkowski_curvature = minkowski_curvature,
+            minkowski_geodesic = minkowski_geodesic,
+            minkowski_antipodal = minkowski_antipodal,
+            learned_distance_mlp = learned_distance_mlp,
+            pos_emb_kwargs = pos_emb_kwargs,
+            prefer_mps = needs_grad or exists(mask) or q_len > 1 or has_fused_only or self.l2_distance or q.shape[-1] != v.shape[-1],
+            allow_triton = has_fused_only or self.l2_distance or exists(mask)
+        )
+
+        if exists(backend):
+            if exists(learned_distance_mlp):
+                mlp_kwargs = dict(
+                    causal = causal,
+                    scale = default(self.scale, 1.0),
+                    key_mask = mask,
+                    attn_bias = attn_bias,
+                    softclamp_value = softclamp,
+                    sink_logits = resolved_sink,
+                    rel_proj_pos_bias = pos_emb_kwargs.get('rel_proj_pos_bias'),
+                    pos_emb_prefix_kv = pos_emb_kwargs.get('pos_emb_prefix_kv', 0),
+                    gqa_mod_layout = True,
+                )
+                if backend == 'mps':
+                    return mps_learned_distance_flash_attention(q, k, v, learned_distance_mlp, **mlp_kwargs), Intermediates()
+
+                return triton_learned_distance_flash_attention(
+                    q, k, v, learned_distance_mlp,
+                    dropout_p = self.dropout if self.training else 0.,
+                    **mlp_kwargs
+                ), Intermediates()
+            fused_kwargs = dict(
+                causal = causal,
+                scale = self.scale,
+                key_mask = mask,
+                softclamp_value = softclamp,
+                sink_logits = resolved_sink,
+                gqa_mod_layout = True,
+                pre_talking_heads = pre_talking_heads,
+                post_talking_heads = post_talking_heads,
+                pre_scale_post_talking_heads = pre_scale_post_talking_heads,
+                l2_distance = self.l2_distance,
+                l2_distance_antipodal = self.l2_distance_antipodal,
+                minkowski_curvature = minkowski_curvature,
+                minkowski_geodesic = minkowski_geodesic,
+                minkowski_antipodal = minkowski_antipodal,
+                **pos_emb_kwargs
+            )
+
+            if backend == 'mps':
+                return mps_flash_attention(q, k, v, **fused_kwargs), Intermediates()
+
+            out = triton_flash_attention(
+                q, k, v,
+                dropout_p = self.dropout if self.training else 0.,
+                attn_bias = attn_bias,
+                **fused_kwargs
+            )
+            return out, Intermediates()
+
+        assert not has_fused_only, 'talking heads, softclamp, sink logits, antipodal l2, minkowski hyperbolic, and fused positional embeddings with flash = True require MPS/Triton flash attention or a compatible flash_fn'
+
+        k, v = expand_kv(k, v, heads)
+
+        if self.l2_distance:
+            orig_scale = default(self.scale, q.shape[-1] ** -0.5)
+            q, k = augment_l2_distance_qk(q, k)
+            q = q * (orig_scale / (q.shape[-1] ** -0.5))
+        elif exists(self.scale):
+            default_scale = q.shape[-1] ** -0.5
+            q = q * (self.scale / default_scale)
+
+        # expand key padding mask
+
+        if exists(mask):
+            assert mask.ndim == 4
+            mask = mask.expand(batch, heads, q_len, k_len)
+
+        # handle kv cache - this should be bypassable in updated flash attention 2
+
+        if k_len > q_len and causal:
+            causal_mask = self.create_causal_mask(q_len, k_len, device = device)
+            mask = and_masks((mask, ~causal_mask))
+            causal = False
+
+        # manually handle causal mask, if another mask was given
+
+        if exists(mask) and causal:
+            causal_mask = self.create_causal_mask(q_len, k_len, device = device)
+            mask = mask & ~causal_mask
+            causal = False
+
+        # protect against an entire row being masked out
+
+        row_is_entirely_masked = None
+
+        if exists(mask):
+            row_is_entirely_masked = ~mask.any(dim = -1)
+
+        # handle alibi positional bias
+        # convert from bool to float
+
+        if exists(attn_bias):
+            attn_bias = attn_bias.expand(batch, heads, -1, -1)
+
+            # if mask given, the mask would already contain the causal mask from above logic
+            # otherwise, if no mask given but still causal, mask out alibi positional bias to a large negative number
+
+            mask_value = -torch.finfo(q.dtype).max
+
+            if exists(mask):
+                attn_bias = attn_bias.masked_fill(~mask, mask_value // 2)
+            elif causal:
+                causal_mask = self.create_causal_mask(q_len, k_len, device = device)
+                attn_bias = attn_bias.masked_fill(causal_mask, mask_value // 2)
+                causal = False
+
+            # scaled_dot_product_attention handles attn_mask either as bool or additive bias
+            # make it an additive bias here
+
+            mask = attn_bias
+
+        # pytorch 2.0 flash attn: q, k, v, mask, dropout, causal, softmax_scale
+
+        if self.flash_pack_seq:
+            assert exists(flash_pack_seq_kwargs), 'flash_pack_seq_kwargs must be provided'
+            assert not exists(mask), 'mask cannot be passed for block masking'
+            assert q.shape[0] == k.shape[0] == v.shape[0] == 1, 'batch size must be 1 for sequence packing'
+            assert device.type == 'cuda', 'flash-attn packed sequence masking is only available on CUDA devices'
+
+            major, minor = torch.cuda.get_device_capability(device)
+            assert major >= 8, f"block masking with Flash Attention requires SM80+ (Ampere or newer) GPUs, but your GPU has SM{major}{minor}."
+
+            dropout_p = self.dropout if self.training else 0.
+
+            q, k, v = tuple(rearrange(t, '1 h n d -> n h d') for t in (q, k, v))
+
+            out = self.flash_attn_varlen_func(
+                q, k, v,
+                causal = causal,
+                dropout_p = dropout_p,
+                **flash_pack_seq_kwargs
+            )
+
+            out = rearrange(out, 'n h d -> 1 h n d')
+        else:
+            with self.sdp_context_manager():
+                out = F.scaled_dot_product_attention(
+                    q, k, v,
+                    attn_mask = mask,
+                    dropout_p = self.dropout if self.training else 0.,
+                    is_causal = causal
+                )
+
+        # for a row that is entirely masked out, should zero out the output of that row token
+
+        if exists(row_is_entirely_masked):
+            out = out.masked_fill(row_is_entirely_masked[..., None], 0.)
+
+        return out, Intermediates()
+
+    def forward(
+        self,
+        q, k, v,
+        mask = None,
+        attn_bias = None,
+        prev_attn = None,
+        attn_delta = None,
+        row_mask = None,
+        sink_logits = None,
+        flash_pack_seq_kwargs = None,
+        causal = None,
+        num_unrotated_kv = 0,
+        rotary_pos_emb = None,
+        context_rotary_pos_emb = None,
+        polar_pos_emb = None,
+        rel_proj_pos_bias = None,
+        pos_emb_prefix_kv = 0,
+        minkowski_curvature = None,
+        minkowski_geodesic = False,
+        minkowski_antipodal = False,
+        learned_distance_mlp = None,
+    ):
+        """
+        einstein notation
+        b - batch
+        h - heads
+        n, i, j - sequence length (base sequence length, source, target)
+        d - feature dimension
+        """
+
+        assert not ((self.l2_distance or self.l2_distance_antipodal) and exists(minkowski_curvature)), 'l2_distance and minkowski_curvature are mutually exclusive'
+        assert not ((minkowski_geodesic or minkowski_antipodal) and not exists(minkowski_curvature)), 'minkowski_geodesic and minkowski_antipodal require minkowski_curvature'
+        assert not (exists(learned_distance_mlp) and (self.l2_distance or self.l2_distance_antipodal or exists(minkowski_curvature))), 'learned_distance_mlp is mutually exclusive with l2_distance and minkowski_curvature'
+        assert not (exists(learned_distance_mlp) and any(map(exists, (rotary_pos_emb, context_rotary_pos_emb, polar_pos_emb)))), 'learned_distance_mlp is only compatible with rel_proj_pos_bias, not rotary or polar positional embeddings'
+
+        n, heads, kv_heads, device = q.shape[-2], q.shape[1], k.shape[1], q.device
+
+        scale = default(self.scale, 1.0 if exists(learned_distance_mlp) else default_score_scale(
+            q.shape[-1],
+            l2_distance_antipodal = self.l2_distance_antipodal,
+            minkowski_geodesic = minkowski_geodesic,
+            minkowski_antipodal = minkowski_antipodal
+        ))
+
+        causal = default(causal, self.causal)
+
+        # handle key padding mask
+
+        is_block_mask = isinstance(mask, BlockMask)
+
+        if exists(mask) and not is_block_mask and mask.ndim == 2:
+            mask = rearrange(mask, 'b j -> b 1 1 j')
+
+        # handle kv cached decoding
+
+        if n == 1 and causal:
+            causal = False
+
+        resolved_sink = default(sink_logits, self.head_attn_sink)
+        pos_emb_kwargs = dict(
+            rotary_pos_emb = rotary_pos_emb,
+            context_rotary_pos_emb = context_rotary_pos_emb,
+            polar_pos_emb = polar_pos_emb,
+            rel_proj_pos_bias = rel_proj_pos_bias,
+            pos_emb_prefix_kv = pos_emb_prefix_kv
+        )
+        has_fused_pos_emb = has_pos_emb(pos_emb_kwargs)
+        has_fused_only = (
+            self.has_talking_heads
+            or self.softclamp_logits
+            or exists(resolved_sink)
+            or has_fused_pos_emb
+            or exists(minkowski_curvature)
+            or self.l2_distance_antipodal
+            or exists(learned_distance_mlp)
+        )
+        use_flash = self.flash and not exists(attn_delta) and num_unrotated_kv == 0
+
+        auto_backend = self.auto_flash_backend(
+            q, k, v,
+            mask = mask,
+            attn_bias = attn_bias,
+            minkowski_curvature = minkowski_curvature,
+            minkowski_geodesic = minkowski_geodesic,
+            minkowski_antipodal = minkowski_antipodal,
+            learned_distance_mlp = learned_distance_mlp,
+            pos_emb_kwargs = pos_emb_kwargs,
+            allow_triton = has_fused_only or self.l2_distance or exists(mask)
+        )
+
+        if use_flash and has_fused_only and not exists(self.flash_fn) and not exists(auto_backend):
+            use_flash = False
+
+        # keep kv heads compact when the flash backend supports modulo GQA natively
+
+        native_gqa = (
+            use_flash
+            and not is_block_mask
+            and (exists(auto_backend) or 'gqa_mod_layout' in self.flash_fn_params)
+        )
+
+        if kv_heads == 1:
+            k, v = tuple(rearrange(t, 'b 1 n d -> b n d') for t in (k, v))
+        elif kv_heads < heads and not native_gqa:
+            k, v = tuple(repeat(t, 'b kvh n d -> b (r kvh) n d', r = heads // kv_heads) for t in (k, v))
+
+        # handle flex attention BlockMask
+
+        if is_block_mask:
+            assert not causal, 'causal masking should be encoded inside the BlockMask'
+            assert not exists(attn_bias) and not exists(prev_attn) and not self.add_zero_kv and not has_fused_pos_emb
+            assert not exists(attn_delta) and num_unrotated_kv == 0 and not exists(minkowski_curvature) and not self.l2_distance and not self.l2_distance_antipodal and not exists(learned_distance_mlp)
+
+            if k.ndim == 3:
+                k, v = tuple(repeat(t, 'b ... -> b h ...', h = heads) for t in (k, v))
+
+            flex_attn_fn = flex_attention
+            if q.device.type in ('cuda', 'xpu') and not torch.compiler.is_compiling():
+                flex_attn_fn = get_compiled_flex_attention()
+
+            return flex_attn_fn(q, k, v, block_mask = mask, scale = scale), Intermediates()
+
+        # handle zero kv, as means for allowing network to attend to nothing
+
+        if self.add_zero_kv:
+            assert not exists(polar_pos_emb), 'add_zero_kv is not compatible with fused polar_pos_emb'
+            k, v = tuple(pad_left_at_dim(t, 1, dim = -2, value = 0.) for t in (k, v))
+            pos_emb_kwargs['pos_emb_prefix_kv'] = pos_emb_prefix_kv + 1
+
+            mask = maybe(pad_left_at_dim)(mask, 1, value = True)
+            attn_bias = maybe(pad_left_at_dim)(attn_bias, 1, value = 0.)
+
+        if use_flash:
+            assert not exists(prev_attn), 'residual attention not compatible with flash attention'
+            return self.flash_attn(
+                q, k, v,
+                mask = mask,
+                attn_bias = attn_bias,
+                sink_logits = sink_logits,
+                flash_pack_seq_kwargs = flash_pack_seq_kwargs,
+                causal = causal,
+                minkowski_curvature = minkowski_curvature,
+                minkowski_geodesic = minkowski_geodesic,
+                minkowski_antipodal = minkowski_antipodal,
+                learned_distance_mlp = learned_distance_mlp,
+                **pos_emb_kwargs
+            )
+
+        assert not has_fused_pos_emb, 'fused positional embeddings require flash = True with MPS/Triton flash attention or a compatible flash_fn'
+
+        kv_einsum_eq = 'b j d' if k.ndim == 3 else 'b h j d'
+
+        if exists(learned_distance_mlp):
+            sim = learned_distance_pairwise(q, k, learned_distance_mlp)
+        elif exists(minkowski_curvature):
+            if minkowski_antipodal:
+                sim = qk_antipodal_minkowski_sim(q, k, minkowski_curvature)
+            elif minkowski_geodesic:
+                sim = qk_minkowski_geodesic_sim(q, k, minkowski_curvature)
+            else:
+                sim = qk_minkowski_sim(q, k, minkowski_curvature)
+        elif self.l2_distance_antipodal:
+            sim = qk_antipodal_euclidean_sim(q, k)
+        elif self.l2_distance:
+            sim = -qk_l2_dist_squared(q, k)
+        else:
+            sim = einsum(f'b h i d, {kv_einsum_eq} -> b h i j', q, k)
+
+        sim = sim * scale
+
+        if exists(prev_attn):
+            sim = sim + prev_attn
+
+        qk_similarities = sim.clone()
+
+        if exists(self.pre_scale_post_talking_heads):
+            pre_to_post_scale = self.pre_scale_post_talking_heads(sim)
+
+        if exists(self.pre_softmax_talking_heads):
+            sim = sim + self.pre_softmax_talking_heads(sim)
+
+        if exists(attn_bias):
+            sim = sim + attn_bias
+
+        if self.softclamp_logits:
+            sim = softclamp(sim, self.logit_softclamp_value)
+
+        # pre-masking - handle cog by storing sign
+
+        if self.cog_signed:
+            sim_sign = sim.sign()
+            sim = sim.abs()
+
+        # masking
+
+        i, j, dtype = *sim.shape[-2:], sim.dtype
+
+        mask_value = -torch.finfo(sim.dtype).max
+
+        attn_mask = mask
+        if self.inverted_attention:
+            attn_mask = rearrange(row_mask, 'b i -> b 1 i 1') if exists(row_mask) else None
+
+        if exists(attn_mask):
+            sim = sim.masked_fill(~attn_mask, mask_value)
+
+        if causal:
+            causal_mask = self.create_causal_mask(i, j, device = device)
+            sim = sim.masked_fill(causal_mask, mask_value)
+
+        row_is_entirely_masked = None
+
+        if exists(mask):
+            row_is_entirely_masked = ~mask.any(dim = -1)
+
+        if exists(self.cope):
+            sim = sim + self.cope(q, sim)
+
+        if self.selective:
+            sim = selective_attn(sim)
+
+        has_sink = self.head_learned_sink or exists(sink_logits)
+
+        if has_sink:
+            # add learned or input-dependent attention sink
+            if exists(sink_logits):
+                attn_sink = rearrange(sink_logits, 'b h i -> b h i 1')
+            else:
+                b, _, i, _ = shape(sim, 'b h i j')
+                attn_sink = repeat(self.head_attn_sink, 'h -> b h i 1', b = b, i = i)
+
+            if self.cog_signed:
+                attn_sink, attn_sink_sign = attn_sink.abs(), attn_sink.sign()
+                sim_sign = cat((attn_sink_sign, sim_sign), dim = -1)
+
+            sim = cat((attn_sink, sim), dim = -1)
+
+        pre_softmax_attn = sim
+
+        attn = self.attn_fn(sim)
+
+        if self.inverted_attention:
+            if exists(mask):
+                attn = attn.masked_fill(~mask, 0.)
+
+            attn = l1norm(attn)
+
+        attn = attn.type(dtype)
+
+        # https://openreview.net/forum?id=uomCTwGflg
+
+        if exists(attn_delta):
+            attn = attn + attn_delta
+
+        # add back the sign
+
+        if self.cog_signed:
+            attn = attn * sim_sign
+
+        post_softmax_attn = attn
+
+        if has_sink:
+            # remove attention sink
+            attn = attn[..., 1:]
+
+        attn = self.attn_dropout(attn)
+
+        if exists(self.post_softmax_talking_heads):
+            attn = self.post_softmax_talking_heads(attn)
+
+        if exists(self.pre_scale_post_talking_heads):
+            attn = attn * pre_to_post_scale
+
+        value_prefix_out = None
+
+        if num_unrotated_kv > 0:
+            prefix = num_unrotated_kv + int(self.add_zero_kv)
+            attn_prefix, attn_content = attn[..., :prefix], attn[..., prefix:]
+            v_prefix, v_content = v[..., :prefix, :], v[..., prefix:, :]
+            value_prefix_out = einsum(f'b h i j, {kv_einsum_eq} -> b h i d', attn_prefix, v_prefix)
+            out = einsum(f'b h i j, {kv_einsum_eq} -> b h i d', attn_content, v_content)
+        else:
+            out = einsum(f'b h i j, {kv_einsum_eq} -> b h i d', attn, v)
+
+        if exists(row_is_entirely_masked):
+            out = out.masked_fill(row_is_entirely_masked[..., None], 0.)
+
+            if exists(value_prefix_out):
+                value_prefix_out = value_prefix_out.masked_fill(row_is_entirely_masked[..., None], 0.)
+
+        intermediates = Intermediates(
+            qk_similarities = qk_similarities,
+            pre_softmax_attn = pre_softmax_attn,
+            post_softmax_attn = post_softmax_attn,
+            value_prefix_out = value_prefix_out
+        )
+
+        return out, intermediates
