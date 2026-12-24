@@ -759,3 +759,33 @@ def test_triton_flash_dropout_runs_and_gradients_finite(depth):
     out1.sum().backward()
     torch.cuda.synchronize()
     assert all(torch.isfinite(t.grad).all() for t in (q, k, v, *mlp.parameters()))
+
+@pytest.mark.skipif(not AVAILABLE_BACKENDS, reason = 'requires MPS or CUDA+Triton')
+@param('backend_cfg', AVAILABLE_BACKENDS, ids = [b[0] for b in AVAILABLE_BACKENDS])
+@param('cog_signed', (True, [0, 2]))
+def test_learned_distance_cog_signed(backend_cfg, cog_signed):
+    _, device, _, _ = backend_cfg
+    torch.manual_seed(17)
+    b, h, kvh, n, d = 2, 4, 2, 24, 16
+    q = torch.randn(b, h, n, d, device = device, requires_grad = True)
+    k = torch.randn(b, kvh, n, d, device = device, requires_grad = True)
+    v = torch.randn(b, kvh, n, d, device = device, requires_grad = True)
+    qr, kr, vr = clone_for_grad(q, k, v)
+    g = torch.randn_like(q)
+
+    kw = dict(dim_head = d, heads = h, causal = True, depth = 2, hidden_dim = 16, cog_signed = cog_signed, head_learned_sink = True)
+    m_flash = LearnedDistanceAttend(flash = True, **kw).to(device)
+    m_eager = LearnedDistanceAttend(flash = False, **kw).to(device)
+    m_eager.load_state_dict(m_flash.state_dict())
+
+    out = m_flash(q, k, v)
+    out.backward(g)
+    ref = m_eager(qr, kr, vr)
+    ref.backward(g)
+    sync_device(device)
+
+    assert_tensors_close(
+        (out, q.grad, k.grad, v.grad, *(p.grad for p in m_flash.parameters())),
+        (ref, qr.grad, kr.grad, vr.grad, *(p.grad for p in m_eager.parameters())),
+        atol = 3e-4, rtol = 2e-3
+    )

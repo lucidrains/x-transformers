@@ -21,6 +21,7 @@ from torch.nn.attention.flex_attention import BlockMask
 
 from loguru import logger
 
+from x_transformers.attend.flash_utils import has_cog_signed
 from x_transformers.attend import (
     Attend,
     Intermediates,
@@ -2500,6 +2501,7 @@ class Attention(Module):
                 logit_softclamp_value = logit_softclamp_value,
                 head_learned_sink = head_learned_sink and not head_learned_sink_input_dependent,
                 add_zero_kv = add_zero_kv,
+                cog_signed = cog_signed,
             )
         elif use_learned_distance:
             assert not (l2_distance or l2_distance_antipodal), 'cannot combine l2_distance and learned_distance attention'
@@ -2552,7 +2554,7 @@ class Attention(Module):
             assert not qkvo_rope, 'value preconditioning is not compatible with qkvo_rope'
             assert not any((
                 exists(custom_attn_fn), hard, sigmoid, gumbel_softmax,
-                selective, cog_signed, add_zero_kv, head_learned_sink,
+                selective, has_cog_signed(cog_signed), add_zero_kv, head_learned_sink,
                 head_learned_sink_input_dependent, use_cope, softclamp_logits, inverted_attention
             )), 'unsupported attend modifier combined with value preconditioning'
 

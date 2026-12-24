@@ -34,6 +34,7 @@ class HyperbolicAttend(Module):
         logit_softclamp_value = 50.,
         head_learned_sink = False,
         add_zero_kv = False,
+        cog_signed = False,
     ):
         super().__init__()
         is_geodesic = geodesic or antipodal
@@ -72,6 +73,7 @@ class HyperbolicAttend(Module):
             logit_softclamp_value = logit_softclamp_value,
             head_learned_sink = head_learned_sink,
             add_zero_kv = add_zero_kv,
+            cog_signed = cog_signed,
         )
 
     def get_curvature(self):

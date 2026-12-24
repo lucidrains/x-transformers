@@ -18,7 +18,14 @@ from einops import rearrange, repeat, pack, unpack
 from torch_einops_utils import and_masks, maybe, pad_left_at_dim, pad_right_at_dim
 from torch_einops_utils.shape import shape, size, is_shape
 
-from x_transformers.attend.flash_utils import POS_EMB_KEYS, default_score_scale
+from x_transformers.attend.flash_utils import (
+    CogSignedSpec,
+    POS_EMB_KEYS,
+    default_score_scale,
+    has_cog_signed,
+    resolve_cog_signed_spec,
+    split_cog_sign_mag
+)
 from x_transformers.attend.mps_flash import (
     assert_mps_flash_available,
     can_use_mps_flash,
@@ -358,6 +365,7 @@ def call_flash_fn(
     minkowski_curvature = None,
     minkowski_geodesic = False,
     minkowski_antipodal = False,
+    cog_signed: CogSignedSpec = False,
     learned_distance_mlp = None,
     **pos_emb_kwargs
 ):
@@ -418,6 +426,7 @@ def call_flash_fn(
         (minkowski_curvature,          'minkowski_curvature',          ('minkowski_curvature',)),
         (True if minkowski_geodesic else None,  'minkowski_geodesic',  ('minkowski_geodesic',)),
         (True if minkowski_antipodal else None, 'minkowski_antipodal', ('minkowski_antipodal',)),
+        (cog_signed if has_cog_signed(cog_signed) else None, 'cog_signed', ('cog_signed',)),
         (learned_distance_mlp,         'learned_distance_mlp',         ('mlp', 'learned_distance_mlp')),
         *((pos_emb_kwargs.get(k), k, (k,)) for k in POS_EMB_KEYS[:-1]),
         (prefix_kv if prefix_kv > 0 else None, 'pos_emb_prefix_kv', ('pos_emb_prefix_kv',))
@@ -551,11 +560,13 @@ class Attend(Module):
         assert not (selective and not causal), 'selective attention is designed for autoregressive'
         self.selective = selective
 
-        # cog attention - negative weights for expressiveness
+        # cog attention - negative weights for expressiveness (all heads or designated subset)
         # https://openreview.net/forum?id=ezRrwwbxd0
 
-        assert not (flash and cog_signed), 'cog attention not available for flash'
-        self.cog_signed = cog_signed
+        cog_enabled, cog_mask = resolve_cog_signed_spec(cog_signed, heads = heads)
+        assert not (flash and cog_enabled and not supports_flash_opt('cog_signed')), 'cog attention not supported for this flash attention backend'
+        self.cog_signed = cog_enabled
+        self.register_buffer('cog_signed_head_mask', cog_mask.detach().clone() if exists(cog_mask) else None, persistent = False)
 
         # l2 distance attention
 
@@ -633,13 +644,24 @@ class Attend(Module):
 
         return pre_w, post_w, pre_scale_post_w
 
-    def mlp_flash_check_kwargs(self, mask, attn_bias, pos_emb_kwargs: dict) -> dict:
+    def get_cog_signed(self, heads: int, device: torch.device):
+        if not self.cog_signed:
+            return False
+
+        if not exists(self.cog_signed_head_mask):
+            return True
+
+        assert self.cog_signed_head_mask.shape[0] == heads, f'cog_signed mask length {self.cog_signed_head_mask.shape[0]} != heads {heads}'
+        return self.cog_signed_head_mask.to(device)
+
+    def mlp_flash_check_kwargs(self, mask, attn_bias, pos_emb_kwargs: dict, cog_signed: CogSignedSpec = False) -> dict:
         return dict(
             mask = mask,
             attn_bias = attn_bias,
             dropout = self.dropout,
             training = self.training,
             talking_heads = self.has_talking_heads,
+            cog_signed = cog_signed,
             rel_proj_pos_bias = pos_emb_kwargs.get('rel_proj_pos_bias'),
             pos_emb_prefix_kv = pos_emb_kwargs.get('pos_emb_prefix_kv', 0),
         )
@@ -661,13 +683,15 @@ class Attend(Module):
         if exists(self.flash_fn) or self.flash_pack_seq:
             return None
 
+        cog_signed = self.get_cog_signed(q.shape[1], q.device)
+
         if exists(learned_distance_mlp):
             pe = pos_emb_kwargs or {}
             if has_qk_pos_emb(pe):
                 return None
 
             spec = extract_fusable_mlp(learned_distance_mlp)
-            mlp_check = self.mlp_flash_check_kwargs(mask, attn_bias, pe)
+            mlp_check = self.mlp_flash_check_kwargs(mask, attn_bias, pe, cog_signed = cog_signed)
 
             if prefer_mps and can_use_mps_learned_distance(q, k, v, spec, **mlp_check):
                 return 'mps'
@@ -688,6 +712,7 @@ class Attend(Module):
             minkowski_curvature = minkowski_curvature,
             minkowski_geodesic = minkowski_geodesic,
             minkowski_antipodal = minkowski_antipodal,
+            cog_signed = cog_signed,
             **(pos_emb_kwargs or {})
         )
 
@@ -732,9 +757,11 @@ class Attend(Module):
                 pos_emb_kwargs = pos_emb_kwargs
             ))
 
+        cog_signed = self.get_cog_signed(q.shape[1], q.device)
+
         if exists(learned_distance_mlp):
             spec = extract_fusable_mlp(learned_distance_mlp)
-            mlp_check = self.mlp_flash_check_kwargs(mask, attn_bias, pos_emb_kwargs)
+            mlp_check = self.mlp_flash_check_kwargs(mask, attn_bias, pos_emb_kwargs, cog_signed = cog_signed)
             if self.flash_fn is mps_learned_distance_flash_attention:
                 return can_use_mps_learned_distance(q, k, v, spec, **mlp_check)
             if self.flash_fn is triton_learned_distance_flash_attention:
@@ -747,6 +774,7 @@ class Attend(Module):
             minkowski_curvature = minkowski_curvature,
             minkowski_geodesic = minkowski_geodesic,
             minkowski_antipodal = minkowski_antipodal,
+            cog_signed = cog_signed,
             **pos_emb_kwargs
         )
 
@@ -773,6 +801,8 @@ class Attend(Module):
             needed.append('minkowski_geodesic')
         if minkowski_antipodal:
             needed.append('minkowski_antipodal')
+        if self.cog_signed:
+            needed.append('cog_signed')
         return all(exists(pick_param(self.flash_fn_params, self.flash_fn_has_var_kw, name)) for name in needed)
 
     def flash_attn(
@@ -802,6 +832,7 @@ class Attend(Module):
         pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads = self.get_talking_heads_weights()
         resolved_sink = default(sink_logits, self.head_attn_sink)
         softclamp = self.logit_softclamp_value if self.softclamp_logits else None
+        cog_signed = self.get_cog_signed(heads, device)
 
         # custom pluggable flash attention backend
 
@@ -825,6 +856,7 @@ class Attend(Module):
                 minkowski_curvature = minkowski_curvature,
                 minkowski_geodesic = minkowski_geodesic,
                 minkowski_antipodal = minkowski_antipodal,
+                cog_signed = cog_signed,
                 learned_distance_mlp = learned_distance_mlp,
                 **pos_emb_kwargs
             )
@@ -839,6 +871,7 @@ class Attend(Module):
             or has_pos_emb(pos_emb_kwargs)
             or exists(minkowski_curvature)
             or self.l2_distance_antipodal
+            or self.cog_signed
             or exists(learned_distance_mlp)
         )
 
@@ -864,6 +897,7 @@ class Attend(Module):
                     attn_bias = attn_bias,
                     softclamp_value = softclamp,
                     sink_logits = resolved_sink,
+                    cog_signed = cog_signed,
                     rel_proj_pos_bias = pos_emb_kwargs.get('rel_proj_pos_bias'),
                     pos_emb_prefix_kv = pos_emb_kwargs.get('pos_emb_prefix_kv', 0),
                     gqa_mod_layout = True,
@@ -891,6 +925,7 @@ class Attend(Module):
                 minkowski_curvature = minkowski_curvature,
                 minkowski_geodesic = minkowski_geodesic,
                 minkowski_antipodal = minkowski_antipodal,
+                cog_signed = cog_signed,
                 **pos_emb_kwargs
             )
 
@@ -905,7 +940,7 @@ class Attend(Module):
             )
             return out, Intermediates()
 
-        assert not has_fused_only, 'talking heads, softclamp, sink logits, antipodal l2, minkowski hyperbolic, and fused positional embeddings with flash = True require MPS/Triton flash attention or a compatible flash_fn'
+        assert not has_fused_only, 'talking heads, softclamp, sink logits, cog_signed, antipodal l2, minkowski hyperbolic, and fused positional embeddings with flash = True require MPS/Triton flash attention or a compatible flash_fn'
 
         k, v = expand_kv(k, v, heads)
 
@@ -1080,6 +1115,7 @@ class Attend(Module):
             or has_fused_pos_emb
             or exists(minkowski_curvature)
             or self.l2_distance_antipodal
+            or self.cog_signed
             or exists(learned_distance_mlp)
         )
         use_flash = self.flash and not exists(attn_delta) and num_unrotated_kv == 0
@@ -1117,7 +1153,7 @@ class Attend(Module):
         if is_block_mask:
             assert not causal, 'causal masking should be encoded inside the BlockMask'
             assert not exists(attn_bias) and not exists(prev_attn) and not self.add_zero_kv and not has_fused_pos_emb
-            assert not exists(attn_delta) and num_unrotated_kv == 0 and not exists(minkowski_curvature) and not self.l2_distance and not self.l2_distance_antipodal and not exists(learned_distance_mlp)
+            assert not exists(attn_delta) and num_unrotated_kv == 0 and not exists(minkowski_curvature) and not self.l2_distance and not self.l2_distance_antipodal and not self.cog_signed and not exists(learned_distance_mlp)
 
             if k.ndim == 3:
                 k, v = tuple(repeat(t, 'b ... -> b h ...', h = heads) for t in (k, v))
@@ -1195,9 +1231,12 @@ class Attend(Module):
 
         # pre-masking - handle cog by storing sign
 
+        cog_mask_4d = None
         if self.cog_signed:
-            sim_sign = sim.sign()
-            sim = sim.abs()
+            cog_mask = self.get_cog_signed(heads, device)
+            if torch.is_tensor(cog_mask):
+                cog_mask_4d = rearrange(cog_mask, 'h -> 1 h 1 1')
+            sim_sign, sim = split_cog_sign_mag(sim, cog_mask_4d)
 
         # masking
 
@@ -1238,8 +1277,8 @@ class Attend(Module):
                 attn_sink = repeat(self.head_attn_sink, 'h -> b h i 1', b = b, i = i)
 
             if self.cog_signed:
-                attn_sink, attn_sink_sign = attn_sink.abs(), attn_sink.sign()
-                sim_sign = cat((attn_sink_sign, sim_sign), dim = -1)
+                attn_sink_sign, attn_sink = split_cog_sign_mag(attn_sink, cog_mask_4d)
+                sim_sign = cat((attn_sink_sign.type(dtype), sim_sign), dim = -1)
 
             sim = cat((attn_sink, sim), dim = -1)
 

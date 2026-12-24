@@ -2228,8 +2228,10 @@ def test_stochastic_attn():
     assert log_probs.shape == (1, 8, 1024)
 
 @param('head_learned_sink', (True, False))
+@param('attn_cog_signed', (True, 2, [0, 3], [True, False, True, False, False, False, False, False]))
 def test_attn_negative_weights(
-    head_learned_sink
+    head_learned_sink,
+    attn_cog_signed
 ):
     from x_transformers import TransformerWrapper, Decoder
 
@@ -2237,17 +2239,48 @@ def test_attn_negative_weights(
         num_tokens = 256,
         max_seq_len = 1024,
         attn_layers = Decoder(
-            dim = 512,
-            depth = 12,
+            dim = 128,
+            depth = 2,
             heads = 8,
-            attn_cog_signed = True,
-            attn_head_learned_sink = True
+            attn_cog_signed = attn_cog_signed,
+            attn_head_learned_sink = head_learned_sink
         ),
     )
 
     x = torch.randint(0, 256, (1, 10))
 
     logits = model(x)
+    logits.sum().backward()
+
+def test_cog_signed_spec_validation():
+    from x_transformers.attend.flash_utils import resolve_cog_signed_spec, has_cog_signed
+
+    assert resolve_cog_signed_spec(False, heads = 4) == (False, None)
+    assert resolve_cog_signed_spec(True, heads = 4) == (True, None)
+    assert resolve_cog_signed_spec(0, heads = 4) == (False, None)
+    assert resolve_cog_signed_spec(4, heads = 4) == (True, None)
+    assert resolve_cog_signed_spec([], heads = 4) == (False, None)
+    assert resolve_cog_signed_spec(set(), heads = 4) == (False, None)
+    assert resolve_cog_signed_spec([False] * 4, heads = 4) == (False, None)
+    assert resolve_cog_signed_spec([True] * 4, heads = 4) == (True, None)
+    assert resolve_cog_signed_spec({0, 1, 2, 3}, heads = 4) == (True, None)
+    assert resolve_cog_signed_spec(torch.zeros(4, dtype = torch.bool), heads = 4) == (False, None)
+    assert resolve_cog_signed_spec(torch.ones(4, dtype = torch.bool), heads = 4) == (True, None)
+
+    expected = torch.tensor([True, False, True, False])
+    for spec in ([0, 2], {0, 2}, [True, False, True, False], expected):
+        enabled, mask = resolve_cog_signed_spec(spec, heads = 4)
+        assert enabled and torch.equal(mask, expected)
+
+    enabled, mask = resolve_cog_signed_spec(2, heads = 4)
+    assert enabled and torch.equal(mask, torch.tensor([True, True, False, False]))
+
+    assert not has_cog_signed(False) and not has_cog_signed(0) and not has_cog_signed([False, False])
+    assert has_cog_signed(2) and has_cog_signed([0, 2]) and has_cog_signed(expected)
+
+    for bad in (-1, 5, [0, 0], [0, 4], [-1], [True, False], [0, True], 'bad', torch.tensor([1, 0])):
+        with pytest.raises(AssertionError):
+            resolve_cog_signed_spec(bad, heads = 4)
 
 @param('per_token_latents', (False, True))
 @param('dec_head_depth', (0, 4))

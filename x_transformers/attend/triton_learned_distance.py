@@ -9,8 +9,10 @@ from einops import rearrange
 from torch_einops_utils.shape import shape, exists, default
 
 from x_transformers.attend.flash_utils import (
+    CogSignedSpec,
     FusableMLPSpec,
     LOG2E,
+    PreparedCogSigned,
     PreparedPosEmb,
     build_mlp_meta_tensor,
     ceil_div,
@@ -22,6 +24,7 @@ from x_transformers.attend.flash_utils import (
     normalize_flash_mask,
     normalize_sink,
     pack_mlp_rest,
+    prepare_cog_signed,
     prepare_pos_emb,
     project_qk_layer1,
     restore_grad,
@@ -81,6 +84,7 @@ def can_use_triton_learned_distance(
     dropout: float = 0.,
     training: bool = False,
     talking_heads: bool = False,
+    cog_signed: CogSignedSpec = False,
     rel_proj_pos_bias: tuple[Tensor, Tensor] | None = None,
     pos_emb_prefix_kv: int = 0,
 ) -> bool:
@@ -106,6 +110,7 @@ def can_use_triton_learned_distance(
         mask = mask,
         attn_bias = attn_bias,
         allow_bias = True,
+        cog_signed = cog_signed,
         rel_proj_pos_bias = rel_proj_pos_bias,
         pos_emb_prefix_kv = pos_emb_prefix_kv,
     )
@@ -1025,12 +1030,46 @@ if HAS_TRITON:
             fm = tl.load(Mask_ptr + m_offs, mask = q_ok[:, None] & k_ok[None, :], other = 0) != 0
             valid = valid & fm
 
-        return tl.where(valid, s_log2, -float('inf')), valid
+        return s_log2, valid
+
+    @triton.jit
+    def _mlp_cog_head_flag_1d(CogMask_ptr, head, COG_MODE: tl.constexpr):
+        if COG_MODE == 2:
+            return tl.zeros([1], dtype = tl.int1) | (tl.load(CogMask_ptr + head) != 0)
+        else:
+            return tl.zeros([1], dtype = tl.int1)
+
+    @triton.jit
+    def _mlp_cog_mag(x, head_cog_mask, COG_MODE: tl.constexpr):
+        if COG_MODE == 0:
+            return x
+        elif COG_MODE == 1:
+            return tl.abs(x)
+        else:
+            return tl.where(head_cog_mask, tl.abs(x), x)
+
+    @triton.jit
+    def _mlp_cog_sign_and_mag(s_log2, head_cog_2d, COG_MODE: tl.constexpr):
+        if COG_MODE == 0:
+            return 1.0, s_log2
+        else:
+            raw_sign = tl.where(s_log2 > 0.0, 1.0, tl.where(s_log2 < 0.0, -1.0, 0.0))
+            if COG_MODE == 1:
+                return raw_sign, tl.abs(s_log2)
+            else:
+                return tl.where(head_cog_2d, raw_sign, 1.0), tl.where(head_cog_2d, tl.abs(s_log2), s_log2)
+
+    @triton.jit
+    def _mlp_cog_ds(prob, dp, delta, sec2, COG_MODE: tl.constexpr):
+        if COG_MODE == 0:
+            return prob * (dp - delta) * sec2
+        else:
+            return (tl.abs(prob) * dp - prob * delta) * sec2
 
     @triton.jit
     def _triton_mlp_flash_fwd_kernel(
         Q_ptr, K_ptr, V_ptr, W_flat, B_flat, meta_ptr,
-        Mask_ptr, Bias_ptr, Sink_ptr, RelW_ptr, RelBank_ptr,
+        Mask_ptr, Bias_ptr, Sink_ptr, RelW_ptr, RelBank_ptr, CogMask_ptr,
         O_ptr, L_ptr, scratch_ptr,
         N_q, N_k, H_q, H_kv, H_k, H1, depth, max_H, total_w, total_b, num_slots,
         eff_scale, softclamp, inv_softclamp, window_size,
@@ -1045,7 +1084,7 @@ if HAS_TRITON:
         HAS_BIAS: tl.constexpr, HAS_SOFTCLAMP: tl.constexpr,
         HAS_SINK: tl.constexpr, SINK_PER_QUERY: tl.constexpr,
         HAS_REL_PROJ: tl.constexpr, REL_R: tl.constexpr,
-        HAS_DROPOUT: tl.constexpr,
+        HAS_DROPOUT: tl.constexpr, COG_MODE: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
         BLOCK_H: tl.constexpr, DOT_PREC: tl.constexpr
     ):
@@ -1082,6 +1121,8 @@ if HAS_TRITON:
         offs_dv = tl.arange(0, DV_PAD)
         dv_ok = offs_dv < D_V
         head_seed = rng_seed + (batch_idx * H_q + head_q) * RNG_HEAD_STRIDE
+        head_cog_1d = _mlp_cog_head_flag_1d(CogMask_ptr, head_q, COG_MODE)
+        head_cog_2d = head_cog_1d[:, None]
 
         for q_tile in range(slot, num_q_tiles, num_slots):
             q_block = (num_q_tiles - 1 - q_tile) if HAS_CAUSAL else q_tile
@@ -1091,10 +1132,11 @@ if HAS_TRITON:
 
             if HAS_SINK:
                 if SINK_PER_QUERY:
-                    sink_val = tl.load(Sink_ptr + q_off + offs_m, mask = m_ok, other = -float('inf'))
+                    sink_val = tl.load(Sink_ptr + q_off + offs_m, mask = m_ok, other = 0.0)
                 else:
                     sink_val = tl.full([BLOCK_M], tl.load(Sink_ptr + head_q), dtype = tl.float32)
-                m_i = tl.where(m_ok, sink_val * LOG2E_C, -float('inf'))
+                sink_eff = _mlp_cog_mag(sink_val, head_cog_1d, COG_MODE)
+                m_i = tl.where(m_ok, sink_eff * LOG2E_C, -float('inf'))
                 l_i = tl.where(m_ok, 1.0, 0.0)
             else:
                 m_i = tl.full([BLOCK_M], -float('inf'), dtype = tl.float32)
@@ -1133,7 +1175,7 @@ if HAS_TRITON:
                     N_q, causal_offset, prefix_kv, rel_max_dist, BLOCK_M, BLOCK_N, HAS_REL_PROJ, REL_R
                 )
 
-                s_log2, _ = _apply_mask_bias_clamp_fwd(
+                s_log2, valid = _apply_mask_bias_clamp_fwd(
                     raw, rel_b, offs_m, offs_n, m_ok, n_ok,
                     batch_idx, head_q, N_q, N_k, causal_offset, window_size,
                     eff_scale, softclamp, inv_softclamp,
@@ -1141,21 +1183,24 @@ if HAS_TRITON:
                     HAS_CAUSAL, HAS_WINDOW, HAS_KEY_MASK, HAS_FULL_MASK, HAS_BIAS, HAS_REL_PROJ, HAS_SOFTCLAMP
                 )
 
-                tile_max = tl.max(s_log2, axis = 1)
+                cog_sign, s_mag = _mlp_cog_sign_and_mag(s_log2, head_cog_2d, COG_MODE)
+                s_masked = tl.where(valid, s_mag, -float('inf'))
+                tile_max = tl.max(s_masked, axis = 1)
                 m_new = tl.maximum(m_i, tile_max)
                 alpha = tl.where((m_i > -float('inf')) & (m_new > m_i), tl.exp2(m_i - m_new), 1.0)
                 acc_o = acc_o * alpha[:, None]
                 l_i = l_i * alpha
                 m_i = m_new
 
-                p = tl.where(s_log2 > -float('inf'), tl.exp2(s_log2 - m_i[:, None]), 0.0)
+                p = tl.where(valid, tl.exp2(s_mag - m_i[:, None]), 0.0)
                 l_i = l_i + tl.sum(p, axis = 1)
+                p_signed = p * cog_sign if COG_MODE != 0 else p
 
                 if HAS_DROPOUT:
                     keep = tl.rand(head_seed, (offs_m[:, None] * N_k + offs_n[None, :]).to(tl.int32)) > dropout_p
-                    p_drop = tl.where(keep, p * inv_keep_prob, 0.0)
+                    p_drop = tl.where(keep, p_signed * inv_keep_prob, 0.0)
                 else:
-                    p_drop = p
+                    p_drop = p_signed
 
                 v_tile = tl.load(
                     v_base + offs_n[:, None].to(tl.int64) * D_V + offs_dv[None, :],
@@ -1175,7 +1220,7 @@ if HAS_TRITON:
     @triton.jit
     def _triton_mlp_flash_bwd_dq_kernel(
         Q_ptr, K_ptr, V_ptr, dO_ptr, L_ptr, Delta_ptr, W_flat, B_flat, meta_ptr,
-        Mask_ptr, Bias_ptr, RelW_ptr, RelBank_ptr,
+        Mask_ptr, Bias_ptr, RelW_ptr, RelBank_ptr, CogMask_ptr,
         dQ_ptr, dW_part, dB_part, dBias_ptr, dRelW_ptr, dRelBank_ptr, scratch_ptr,
         N_q, N_k, H_q, H_kv, H_k, H1, depth, max_H, total_w, total_b, num_slots,
         eff_scale, softclamp, inv_softclamp, window_size,
@@ -1189,7 +1234,7 @@ if HAS_TRITON:
         HAS_KEY_MASK: tl.constexpr, HAS_FULL_MASK: tl.constexpr,
         HAS_BIAS: tl.constexpr, HAS_SOFTCLAMP: tl.constexpr,
         HAS_REL_PROJ: tl.constexpr, REL_R: tl.constexpr,
-        HAS_DROPOUT: tl.constexpr,
+        HAS_DROPOUT: tl.constexpr, COG_MODE: tl.constexpr,
         NEED_DQ: tl.constexpr, NEED_DW: tl.constexpr, NEED_DB: tl.constexpr,
         NEED_DBIAS: tl.constexpr, BIAS_BCAST: tl.constexpr,
         NEED_DREL_W: tl.constexpr, NEED_DREL_BANK: tl.constexpr,
@@ -1237,6 +1282,7 @@ if HAS_TRITON:
         dv_ok = offs_dv < D_V
         offs_8 = tl.arange(0, 8)
         head_seed = rng_seed + (batch_idx * H_q + head_q) * RNG_HEAD_STRIDE
+        head_cog_2d = _mlp_cog_head_flag_1d(CogMask_ptr, head_q, COG_MODE)[:, None]
 
         db2_acc = 0.0
 
@@ -1308,7 +1354,10 @@ if HAS_TRITON:
                     fm = tl.load(Mask_ptr + m_offs, mask = m_ok[:, None] & n_ok[None, :], other = 0) != 0
                     valid = valid & fm
 
-                p = tl.where(valid, tl.exp2(s_log2 - lse_m[:, None]), 0.0)
+                cog_sign, s_mag = _mlp_cog_sign_and_mag(s_log2, head_cog_2d, COG_MODE)
+                p = tl.where(valid, tl.exp2(s_mag - lse_m[:, None]), 0.0)
+                if COG_MODE != 0:
+                    p = p * cog_sign
 
                 v_tile = tl.load(v_base + offs_n[:, None].to(tl.int64) * D_V + offs_dv[None, :], mask = n_ok[:, None] & dv_ok[None, :], other = 0.0)
                 dp = tl.dot(do_tile, tl.trans(v_tile), input_precision = DOT_PREC)
@@ -1319,7 +1368,7 @@ if HAS_TRITON:
                 else:
                     dp_eff = dp
 
-                ds_pre = tl.where(valid, p * (dp_eff - delta_m[:, None]) * sec2, 0.0)
+                ds_pre = tl.where(valid, _mlp_cog_ds(p, dp_eff, delta_m[:, None], sec2, COG_MODE), 0.0)
 
                 if HAS_BIAS and NEED_DBIAS:
                     b_offs = batch_idx.to(tl.int64) * bias_sb + head_q.to(tl.int64) * bias_sh + offs_m[:, None].to(tl.int64) * bias_sq + offs_n[None, :].to(tl.int64)
@@ -1390,7 +1439,7 @@ if HAS_TRITON:
     @triton.jit
     def _triton_mlp_flash_bwd_dkv_kernel(
         Q_ptr, K_ptr, V_ptr, dO_ptr, L_ptr, Delta_ptr, W_flat, B_flat, meta_ptr,
-        Mask_ptr, Bias_ptr, RelW_ptr, RelBank_ptr,
+        Mask_ptr, Bias_ptr, RelW_ptr, RelBank_ptr, CogMask_ptr,
         dK_ptr, dV_ptr, scratch_ptr,
         N_q, N_k, H_q, H_kv, H_k, H1, depth, max_H, total_w, total_b, num_slots,
         eff_scale, softclamp, inv_softclamp, window_size,
@@ -1404,7 +1453,7 @@ if HAS_TRITON:
         HAS_KEY_MASK: tl.constexpr, HAS_FULL_MASK: tl.constexpr,
         HAS_BIAS: tl.constexpr, HAS_SOFTCLAMP: tl.constexpr,
         HAS_REL_PROJ: tl.constexpr, REL_R: tl.constexpr,
-        HAS_DROPOUT: tl.constexpr,
+        HAS_DROPOUT: tl.constexpr, COG_MODE: tl.constexpr,
         NEED_DK: tl.constexpr, NEED_DV: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
         BLOCK_H: tl.constexpr, DOT_PREC: tl.constexpr
@@ -1451,6 +1500,7 @@ if HAS_TRITON:
 
             for g in range(0, group_size):
                 head_q = (g * H_kv + head_kv) if GQA_MOD else (head_kv * group_size + g)
+                head_cog_2d = _mlp_cog_head_flag_1d(CogMask_ptr, head_q, COG_MODE)[:, None]
                 head_k = head_q if H_k == H_q else head_kv
                 head_mlp = head_q if PER_HEAD else 0
 
@@ -1523,7 +1573,10 @@ if HAS_TRITON:
                         fm = tl.load(Mask_ptr + m_offs, mask = m_ok[:, None] & n_ok[None, :], other = 0) != 0
                         valid = valid & fm
 
-                    p = tl.where(valid, tl.exp2(s_log2 - lse_m[:, None]), 0.0)
+                    cog_sign, s_mag = _mlp_cog_sign_and_mag(s_log2, head_cog_2d, COG_MODE)
+                    p = tl.where(valid, tl.exp2(s_mag - lse_m[:, None]), 0.0)
+                    if COG_MODE != 0:
+                        p = p * cog_sign
 
                     if HAS_DROPOUT:
                         keep = tl.rand(head_seed, (offs_m[:, None] * N_k + offs_n[None, :]).to(tl.int32)) > dropout_p
@@ -1540,7 +1593,7 @@ if HAS_TRITON:
                             dp_eff = tl.where(keep, dp * inv_keep_prob, 0.0)
                         else:
                             dp_eff = dp
-                        draw = tl.where(valid, p * (dp_eff - delta_m[:, None]) * sec2 * eff_scale, 0.0)
+                        draw = tl.where(valid, _mlp_cog_ds(p, dp_eff, delta_m[:, None], sec2, COG_MODE) * eff_scale, 0.0)
 
                         if DEPTH_IS_2:
                             draw_t = tl.trans(draw)
@@ -1777,7 +1830,8 @@ class TritonLearnedDistanceFlashAttention(torch.autograd.Function):
         dropout_p: float,
         softclamp_value: float,
         window_size: int,
-        gqa_mod_layout: bool
+        gqa_mod_layout: bool,
+        cog: PreparedCogSigned
     ) -> Tensor:
         q_proj = q_proj.contiguous()
         k_proj = k_proj.contiguous()
@@ -1823,7 +1877,7 @@ class TritonLearnedDistanceFlashAttention(torch.autograd.Function):
         _triton_mlp_flash_fwd_kernel[(num_slots, heads, batch)](
             q_proj, k_proj, v, w_flat, b_flat, default(meta_tensor, dummy_i32),
             default(mask_u8, dummy_u8), default(attn_bias, dummy_f32), default(sink_f32, dummy_f32),
-            default(rel_w_f32, dummy_f32), default(rel_bank_f32, dummy_f32),
+            default(rel_w_f32, dummy_f32), default(rel_bank_f32, dummy_f32), default(cog.mask_u8, dummy_u8),
             out, lse, scratch,
             q_len, k_len, heads, kv_heads, k_heads, h1, spec.depth, max_h, total_w, total_b, num_slots,
             eff_scale, float(softclamp_value), inv_softclamp, int(window_size),
@@ -1839,29 +1893,29 @@ class TritonLearnedDistanceFlashAttention(torch.autograd.Function):
             HAS_BIAS = exists(attn_bias), HAS_SOFTCLAMP = softclamp_value > 0.,
             HAS_SINK = exists(sink_f32), SINK_PER_QUERY = sink_per_query,
             HAS_REL_PROJ = pos.has_rel_proj, REL_R = max(1, pos.rel_r),
-            HAS_DROPOUT = dropout_p > 0.,
+            HAS_DROPOUT = dropout_p > 0., COG_MODE = cog.cog_mode,
             BLOCK_M = block_m, BLOCK_N = block_n,
             BLOCK_H = _pick_deep_block_h(max_h), DOT_PREC = DOT_PREC,
             num_warps = 4, num_stages = stages
         )
 
-        ctx.save_for_backward(q_proj, k_proj, v, w_flat, b_flat, meta_tensor, out, lse, mask_u8, attn_bias, sink_f32, rel_w_f32, rel_bank_f32)
+        ctx.save_for_backward(q_proj, k_proj, v, w_flat, b_flat, meta_tensor, out, lse, mask_u8, attn_bias, sink_f32, rel_w_f32, rel_bank_f32, cog.mask_u8)
         ctx.meta = (
             spec, rest_layout, causal, eff_scale, float(dropout_p), inv_keep_prob, rng_seed,
             float(softclamp_value), int(window_size), gqa_mod_layout,
             is_full_mask, mask_strides, bias_strides, bias_is_broadcast, bias_meta,
-            sink_logits.dtype if exists(sink_logits) else None, sink_per_query, pos
+            sink_logits.dtype if exists(sink_logits) else None, sink_per_query, pos, cog
         )
         return out
 
     @staticmethod
     def backward(ctx, grad_out: Tensor):
-        q_proj, k_proj, v, w_flat, b_flat, meta_tensor, out, lse, mask_u8, attn_bias, sink_f32, rel_w_f32, rel_bank_f32 = ctx.saved_tensors
+        q_proj, k_proj, v, w_flat, b_flat, meta_tensor, out, lse, mask_u8, attn_bias, sink_f32, rel_w_f32, rel_bank_f32, cog_u8 = ctx.saved_tensors
         (
             spec, rest_layout, causal, eff_scale, dropout_p, inv_keep_prob, rng_seed,
             softclamp_value, window_size, gqa_mod_layout,
             is_full_mask, mask_strides, bias_strides, bias_is_broadcast, bias_meta,
-            sink_dtype, sink_per_query, pos
+            sink_dtype, sink_per_query, pos, cog
         ) = ctx.meta
 
         need_dq, need_dk, need_dv, need_dw, need_db, need_sink, need_dbias, need_drel_w, need_drel_bank = ctx.needs_input_grad[:9]
@@ -1920,7 +1974,7 @@ class TritonLearnedDistanceFlashAttention(torch.autograd.Function):
             _triton_mlp_flash_bwd_dq_kernel[(num_slots, heads, batch)](
                 q_proj, k_proj, v, grad_out, lse, delta_vec, w_flat, b_flat, default(meta_tensor, dummy_i32),
                 default(mask_u8, dummy_u8), default(attn_bias, dummy_f32),
-                default(rel_w_f32, dummy_f32), default(rel_bank_f32, dummy_f32),
+                default(rel_w_f32, dummy_f32), default(rel_bank_f32, dummy_f32), default(cog_u8, dummy_u8),
                 dq_f32, dw_part, db_part, dbias_f32, d_rel_w_f32, d_rel_bank_f32, scratch,
                 q_len, k_len, heads, kv_heads, k_heads, h1, spec.depth, max_h, total_w, total_b, num_slots,
                 eff_scale, softclamp_value, inv_softclamp, window_size,
@@ -1935,7 +1989,7 @@ class TritonLearnedDistanceFlashAttention(torch.autograd.Function):
                 HAS_FULL_MASK = exists(mask_u8) and is_full_mask,
                 HAS_BIAS = exists(attn_bias), HAS_SOFTCLAMP = softclamp_value > 0.,
                 HAS_REL_PROJ = pos.has_rel_proj, REL_R = max(1, pos.rel_r),
-                HAS_DROPOUT = dropout_p > 0.,
+                HAS_DROPOUT = dropout_p > 0., COG_MODE = cog.cog_mode,
                 NEED_DQ = need_dq, NEED_DW = need_dw, NEED_DB = need_db,
                 NEED_DBIAS = bool(exists(attn_bias) and need_dbias), BIAS_BCAST = bias_is_broadcast,
                 NEED_DREL_W = need_drel_w, NEED_DREL_BANK = need_drel_bank,
@@ -1973,7 +2027,7 @@ class TritonLearnedDistanceFlashAttention(torch.autograd.Function):
             _triton_mlp_flash_bwd_dkv_kernel[(num_slots_k, kv_heads, batch)](
                 q_proj, k_proj, v, grad_out, lse, delta_vec, w_flat, b_flat, default(meta_tensor, dummy_i32),
                 default(mask_u8, dummy_u8), default(attn_bias, dummy_f32),
-                default(rel_w_f32, dummy_f32), default(rel_bank_f32, dummy_f32),
+                default(rel_w_f32, dummy_f32), default(rel_bank_f32, dummy_f32), default(cog_u8, dummy_u8),
                 dk_f32, dv_out, scratch_k,
                 q_len, k_len, heads, kv_heads, k_heads, h1, spec.depth, max_h, total_w, total_b, num_slots_k,
                 eff_scale, softclamp_value, inv_softclamp, window_size,
@@ -1988,7 +2042,7 @@ class TritonLearnedDistanceFlashAttention(torch.autograd.Function):
                 HAS_FULL_MASK = exists(mask_u8) and is_full_mask,
                 HAS_BIAS = exists(attn_bias), HAS_SOFTCLAMP = softclamp_value > 0.,
                 HAS_REL_PROJ = pos.has_rel_proj, REL_R = max(1, pos.rel_r),
-                HAS_DROPOUT = dropout_p > 0.,
+                HAS_DROPOUT = dropout_p > 0., COG_MODE = cog.cog_mode,
                 NEED_DK = need_dk, NEED_DV = need_dv,
                 BLOCK_M = block_m, BLOCK_N = block_n,
                 BLOCK_H = block_h, DOT_PREC = DOT_PREC,
@@ -2000,9 +2054,9 @@ class TritonLearnedDistanceFlashAttention(torch.autograd.Function):
                 dv = dv_out
 
         if exists(sink_f32) and need_sink:
-            grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, sink_per_query, sink_dtype)
+            grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, sink_per_query, sink_dtype, cog.cog_mode, cog.mask_bool)
 
-        return (dq, dk, dv, dw, db, grad_sink, grad_bias, grad_rel_w, grad_rel_bank) + (None,) * 15
+        return (dq, dk, dv, dw, db, grad_sink, grad_bias, grad_rel_w, grad_rel_bank) + (None,) * 16
 
 def triton_learned_distance_flash_attention(
     q: Tensor,
@@ -2019,6 +2073,7 @@ def triton_learned_distance_flash_attention(
     softclamp_value: float | None = None,
     sink_logits: Tensor | None = None,
     window_size: int | None = None,
+    cog_signed: CogSignedSpec = False,
     rel_proj_pos_bias: tuple[Tensor, Tensor] | None = None,
     pos_emb_prefix_kv: int = 0,
     gqa_mod_layout: bool = False,
@@ -2059,9 +2114,10 @@ def triton_learned_distance_flash_attention(
         batch, heads, q_len, k_len, dim_qk, dim_qk, pos_emb_prefix_kv, q.device,
         transpose_rel_w = True
     )
+    cog = prepare_cog_signed(cog_signed, heads, q.device)
 
     return TritonLearnedDistanceFlashAttention.apply(
         q_proj, k_proj, v, w_flat, b_flat, sink_logits, bias_f32, rel_w, rel_bank,
         mask_u8, is_full_mask, mask_strides, bias_strides, bias_is_broadcast, bias_meta, pos,
-        spec, rest_layout, causal, attn_scale, float(dropout_p), softclamp, window, gqa_mod_layout
+        spec, rest_layout, causal, attn_scale, float(dropout_p), softclamp, window, gqa_mod_layout, cog
     )

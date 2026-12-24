@@ -9,7 +9,10 @@ from torch import Tensor
 from torch_einops_utils.shape import shape, exists, default
 
 from x_transformers.attend.flash_utils import (
+    COG_MODE_NONE,
+    CogSignedSpec,
     FusableMLPSpec,
+    PreparedCogSigned,
     PreparedPosEmb,
     build_mlp_meta_tensor,
     ceil_div,
@@ -20,6 +23,7 @@ from x_transformers.attend.flash_utils import (
     normalize_flash_mask,
     normalize_sink,
     pack_mlp_rest,
+    prepare_cog_signed,
     prepare_pos_emb,
     project_qk_layer1,
     restore_grad,
@@ -64,6 +68,7 @@ def can_use_mps_learned_distance(
     dropout: float = 0.,
     training: bool = False,
     talking_heads: bool = False,
+    cog_signed: CogSignedSpec = False,
     rel_proj_pos_bias: tuple[Tensor, Tensor] | None = None,
     pos_emb_prefix_kv: int = 0,
 ) -> bool:
@@ -86,6 +91,7 @@ def can_use_mps_learned_distance(
         mask = mask,
         attn_bias = attn_bias,
         allow_bias = True,
+        cog_signed = cog_signed,
         rel_proj_pos_bias = rel_proj_pos_bias,
         pos_emb_prefix_kv = pos_emb_prefix_kv,
     )
@@ -1184,6 +1190,7 @@ class MPSMLPFlashSpec:
     per_head: bool
     has_rel_proj: bool = False
     rel_r: int = 0
+    cog_mode: int = COG_MODE_NONE
 
 @dataclass(frozen = True)
 class MPSMLPFlashKernels:
@@ -1238,6 +1245,7 @@ constant constexpr bool GQA_MOD_LAYOUT = {msl_bool(spec.gqa_mod_layout)};
 constant constexpr bool PER_HEAD       = {msl_bool(spec.per_head)};
 constant constexpr bool HAS_REL_PROJ   = {msl_bool(spec.has_rel_proj)};
 constant constexpr uint REL_R          = {spec.rel_r};
+constant constexpr uint COG_MODE       = {spec.cog_mode};
 
 inline uint map_q_to_kv(uint head_q, uint H_kv, uint group_size) {{
     return GQA_MOD_LAYOUT ? (head_q % H_kv) : (head_q / group_size);
@@ -1457,21 +1465,42 @@ inline void accum_rel_proj_grads(
     }}
 }}
 
+inline float cog_sign_f(float x) {{
+    return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f);
+}}
+
+inline bool is_head_cog(uint h, device const uchar* cog_mask) {{
+    return (COG_MODE == 1u) || ((COG_MODE == 2u) && (cog_mask[h] != 0));
+}}
+
+inline float cog_mag(float sc, bool is_cog) {{
+    return is_cog ? fabs(sc) : sc;
+}}
+
+inline float cog_ds(float p_sec2, float dp, float delta, bool is_cog) {{
+    return is_cog ? fma(fabs(p_sec2), dp, -p_sec2 * delta) : (p_sec2 * (dp - delta));
+}}
+
 inline float score_to_log2(float raw, float eff_scale, float softclamp, float inv_softclamp, float bias_val) {{
     float s = raw * eff_scale + ((HAS_BIAS || HAS_REL_PROJ) ? bias_val : 0.0f);
     if (HAS_SOFTCLAMP) s = softclamp * tanh(s * inv_softclamp);
     return s * LOG2E_F;
 }}
 
-inline float prob_and_sec2(float raw, float lse, float eff_scale, float softclamp, float inv_softclamp, float bias_val, thread float& sec2) {{
+inline float prob_and_sec2(
+    float raw, float lse, float eff_scale, float softclamp, float inv_softclamp,
+    float bias_val, thread float& sec2, bool is_cog = false
+) {{
     float s = raw * eff_scale + ((HAS_BIAS || HAS_REL_PROJ) ? bias_val : 0.0f);
     if (HAS_SOFTCLAMP) {{
         float t = tanh(s * inv_softclamp);
         sec2 = 1.0f - t * t;
-        return fast::exp2(fma(softclamp * t, LOG2E_F, -lse));
+        s = softclamp * t;
+    }} else {{
+        sec2 = 1.0f;
     }}
-    sec2 = 1.0f;
-    return fast::exp2(fma(s, LOG2E_F, -lse));
+    if (!is_cog) return fast::exp2(fma(s, LOG2E_F, -lse));
+    return cog_sign_f(s) * fast::exp2(fma(fabs(s), LOG2E_F, -lse));
 }}
 
 // ---- preprocess delta[b, h, q] = sum_d dO[q, d] * O[q, d] ----
@@ -1713,6 +1742,7 @@ kernel void mlp_flash_fwd(
     device const float* rel_w      [[buffer(18)]],
     device const float* rel_bank   [[buffer(19)]],
     constant ulong4&    rel_cfg    [[buffer(20)]], // rel_max_dist, prefix_kv, 0, 0
+    device const uchar* cog_mask   [[buffer(21)]],
     uint3 tg                       [[threadgroup_position_in_grid]],
     uint  tid                      [[thread_index_in_threadgroup]],
     uint  sg                       [[simdgroup_index_in_threadgroup]],
@@ -1727,6 +1757,7 @@ kernel void mlp_flash_fwd(
     const float eff_scale = f_cfg.x, softclamp = f_cfg.y, inv_softclamp = f_cfg.z;
 
     const uint slot = tg.x, head_q = tg.y, batch_idx = tg.z;
+    const bool head_cog = is_head_cog(head_q, cog_mask);
     const uint head_kv = map_q_to_kv(head_q, H_kv, H_q / H_kv);
     const uint head_k = (H_k == H_q) ? head_q : head_kv;
     const uint head_mlp = PER_HEAD ? head_q : 0u;
@@ -1770,7 +1801,8 @@ kernel void mlp_flash_fwd(
 
         float run_max = -INFINITY, run_sum = 0.0f;
         if (HAS_SINK && q_row < N_q) {{
-            run_max = (SINK_PER_QUERY ? sink[q_off + q_row] : sink[head_q]) * LOG2E_F;
+            float sink_val = SINK_PER_QUERY ? sink[q_off + q_row] : sink[head_q];
+            run_max = cog_mag(sink_val, head_cog) * LOG2E_F;
             run_sum = 1.0f;
         }}
 
@@ -1858,7 +1890,7 @@ kernel void mlp_flash_fwd(
                              + eval_rel_proj(rel_w, rel_bank, q_off + q_row, (int)q_row, gk, causal_offset, rel_max_dist, prefix_kv);
                     float sc = score_to_log2(raw_vals[t * 2u + e], eff_scale, softclamp, inv_softclamp, bv);
                     tile_scores[t * 2u + e] = sc;
-                    local_max = max(local_max, sc);
+                    local_max = max(local_max, cog_mag(sc, head_cog));
                 }}
             }}
 
@@ -1881,8 +1913,8 @@ kernel void mlp_flash_fwd(
                 #pragma unroll
                 for (uint e = 0; e < 2u; ++e) {{
                     float sc = tile_scores[t * 2u + e];
-                    float prob = (sc > -INFINITY) ? fast::exp2(sc - run_max) : 0.0f;
-                    p_row[t * 8u + e] = T(prob);
+                    float prob = (sc > -INFINITY) ? fast::exp2(cog_mag(sc, head_cog) - run_max) : 0.0f;
+                    p_row[t * 8u + e] = T(head_cog ? (cog_sign_f(sc) * prob) : prob);
                     local_sum += prob;
                 }}
             }}
@@ -1930,6 +1962,7 @@ kernel void mlp_flash_bwd_dq(
     device float*       d_rel_w    [[buffer(24)]],
     device float*       d_rel_bank [[buffer(25)]],
     constant ulong4&    rel_cfg    [[buffer(26)]], // rel_max_dist, prefix_kv, 0, 0
+    device const uchar* cog_mask   [[buffer(27)]],
     uint3 tg                       [[threadgroup_position_in_grid]],
     uint  tid                      [[thread_index_in_threadgroup]],
     uint  sg                       [[simdgroup_index_in_threadgroup]],
@@ -1952,6 +1985,7 @@ kernel void mlp_flash_bwd_dq(
     const float eff_scale = f_cfg.x, softclamp = f_cfg.y, inv_softclamp = f_cfg.z;
 
     const uint slot = tg.x, head_q = tg.y, batch_idx = tg.z;
+    const bool head_cog = is_head_cog(head_q, cog_mask);
     const uint head_kv = map_q_to_kv(head_q, H_kv, H_q / H_kv);
     const uint head_k = (H_k == H_q) ? head_q : head_kv;
     const uint head_mlp = PER_HEAD ? head_q : 0u;
@@ -2094,8 +2128,8 @@ kernel void mlp_flash_bwd_dq(
                     float bv = (HAS_BIAS ? attn_bias[bias_row_off + (uint)gk] : 0.0f)
                              + eval_rel_proj(rel_w, rel_bank, q_off + q_row, (int)q_row, gk, causal_offset, rel_max_dist, prefix_kv);
                     float sec2 = 1.0f;
-                    float p = prob_and_sec2(raw_vals[t * 2u + e], lse_q, eff_scale, softclamp, inv_softclamp, bv, sec2);
-                    float ds_pre = p * (dp_frag[t].thread_elements()[e] - delta_q) * sec2;
+                    float p = prob_and_sec2(raw_vals[t * 2u + e], lse_q, eff_scale, softclamp, inv_softclamp, bv, sec2, head_cog);
+                    float ds_pre = cog_ds(p * sec2, dp_frag[t].thread_elements()[e], delta_q, head_cog);
                     ds_pre_vals[t * 2u + e] = ds_pre;
                     if (HAS_BIAS && need_dbias) {{
                         if (bias_bcast) atomic_add_f32(dBias + bias_row_off + (uint)gk, ds_pre);
@@ -2222,6 +2256,7 @@ kernel void mlp_flash_bwd_dkv(
     device const float* rel_w      [[buffer(20)]],
     device const float* rel_bank   [[buffer(21)]],
     constant ulong4&    rel_cfg    [[buffer(22)]], // rel_max_dist, prefix_kv, 0, 0
+    device const uchar* cog_mask   [[buffer(23)]],
     uint3 tg                       [[threadgroup_position_in_grid]],
     uint  tid                      [[thread_index_in_threadgroup]],
     uint  sg                       [[simdgroup_index_in_threadgroup]],
@@ -2284,6 +2319,7 @@ kernel void mlp_flash_bwd_dkv(
 
         for (uint g = 0; g < group_size; ++g) {{
             const uint head_q = map_kv_to_q(head_kv, g, H_kv, group_size);
+            const bool head_cog = is_head_cog(head_q, cog_mask);
             const uint head_k = (H_k == H_q) ? head_q : head_kv;
             const uint head_mlp = PER_HEAD ? head_q : 0u;
             const ulong q_off = (ulong)(batch_idx * H_q + head_q) * N_q;
@@ -2386,9 +2422,9 @@ kernel void mlp_flash_bwd_dkv(
                         float bv = (HAS_BIAS ? attn_bias[(ulong)batch_idx * bias_sb + (ulong)head_q * bias_sh + (ulong)gq * bias_sq + k_row] : 0.0f)
                                  + eval_rel_proj(rel_w, rel_bank, q_off + (uint)gq, gq, (int)k_row, causal_offset, rel_max_dist, prefix_kv);
                         float sec2 = 1.0f;
-                        float p = prob_and_sec2(raw_vals[t * 2u + e], lse_v, eff_scale, softclamp, inv_softclamp, bv, sec2);
+                        float p = prob_and_sec2(raw_vals[t * 2u + e], lse_v, eff_scale, softclamp, inv_softclamp, bv, sec2, head_cog);
                         p_row[t * 8u + e] = T(p);
-                        draw_vals[t * 2u + e] = p * (dpt_frag[t].thread_elements()[e] - smem_delta[ql]) * sec2 * eff_scale;
+                        draw_vals[t * 2u + e] = cog_ds(p * sec2, dpt_frag[t].thread_elements()[e], smem_delta[ql], head_cog) * eff_scale;
                     }}
                 }}
 
@@ -2505,7 +2541,8 @@ class MPSLearnedDistanceFlashAttention(torch.autograd.Function):
         scale: float,
         softclamp_value: float,
         window_size: int,
-        gqa_mod_layout: bool
+        gqa_mod_layout: bool,
+        cog: PreparedCogSigned
     ) -> Tensor:
         q_proj = ensure_aligned(q_proj)
         k_proj = ensure_aligned(k_proj)
@@ -2539,6 +2576,7 @@ class MPSLearnedDistanceFlashAttention(torch.autograd.Function):
             per_head = spec.per_head,
             has_rel_proj = pos.has_rel_proj,
             rel_r = pos.rel_r,
+            cog_mode = cog.cog_mode,
         )
         kernels = compile_mps_mlp_flash_kernels(flash_spec)
 
@@ -2578,24 +2616,25 @@ class MPSLearnedDistanceFlashAttention(torch.autograd.Function):
             default(rel_w_f32, dummy_f32),
             default(rel_bank_f32, dummy_f32),
             (pos.rel_max_dist, pos.prefix_kv, 0, 0),
+            default(cog.mask_u8, dummy_u8),
             threads = (num_slots * kernels.threads, heads, batch),
             group_size = (kernels.threads, 1, 1)
         )
 
-        ctx.save_for_backward(q_proj, k_proj, v, w_flat, b_flat, meta_tensor, out, lse, mask_u8, attn_bias, sink_f32, rel_w_f32, rel_bank_f32)
+        ctx.save_for_backward(q_proj, k_proj, v, w_flat, b_flat, meta_tensor, out, lse, mask_u8, attn_bias, sink_f32, rel_w_f32, rel_bank_f32, cog.mask_u8)
         ctx.meta = (
             flash_spec, spec, rest_layout, eff_scale, float(softclamp_value), int(window_size),
             mask_strides, bias_strides, bias_is_broadcast, bias_meta,
-            sink_logits.dtype if exists(sink_logits) else None, sink_per_query, pos
+            sink_logits.dtype if exists(sink_logits) else None, sink_per_query, pos, cog.mask_bool
         )
         return out
 
     @staticmethod
     def backward(ctx, grad_out: Tensor):
-        q_proj, k_proj, v, w_flat, b_flat, meta_tensor, out, lse, mask_u8, attn_bias, sink_f32, rel_w_f32, rel_bank_f32 = ctx.saved_tensors
+        q_proj, k_proj, v, w_flat, b_flat, meta_tensor, out, lse, mask_u8, attn_bias, sink_f32, rel_w_f32, rel_bank_f32, cog_u8 = ctx.saved_tensors
         (
             flash_spec, spec, rest_layout, eff_scale, softclamp_value, window_size,
-            mask_strides, bias_strides, bias_is_broadcast, bias_meta, sink_dtype, sink_per_query, pos
+            mask_strides, bias_strides, bias_is_broadcast, bias_meta, sink_dtype, sink_per_query, pos, cog_mask_bool
         ) = ctx.meta
 
         need_dq, need_dk, need_dv, need_dw, need_db, need_sink, need_dbias, need_drel_w, need_drel_bank = ctx.needs_input_grad[:9]
@@ -2677,6 +2716,7 @@ class MPSLearnedDistanceFlashAttention(torch.autograd.Function):
                 default(rel_bank_f32, dummy_f32),
                 d_rel_w_f32, d_rel_bank_f32,
                 (pos.rel_max_dist, pos.prefix_kv, 0, 0),
+                default(cog_u8, dummy_u8),
                 threads = (num_slots * kernels.threads, heads, batch),
                 group_size = (kernels.threads, 1, 1)
             )
@@ -2724,6 +2764,7 @@ class MPSLearnedDistanceFlashAttention(torch.autograd.Function):
                 default(rel_w_f32, dummy_f32),
                 default(rel_bank_f32, dummy_f32),
                 (pos.rel_max_dist, pos.prefix_kv, 0, 0),
+                default(cog_u8, dummy_u8),
                 threads = (num_slots_k * kernels.threads, kv_heads, batch),
                 group_size = (kernels.threads, 1, 1)
             )
@@ -2733,9 +2774,9 @@ class MPSLearnedDistanceFlashAttention(torch.autograd.Function):
                 dv = dv_out
 
         if exists(sink_f32) and need_sink:
-            grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, sink_per_query, sink_dtype)
+            grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, sink_per_query, sink_dtype, flash_spec.cog_mode, cog_mask_bool)
 
-        return (dq, dk, dv, dw, db, grad_sink, grad_bias, grad_rel_w, grad_rel_bank) + (None,) * 14
+        return (dq, dk, dv, dw, db, grad_sink, grad_bias, grad_rel_w, grad_rel_bank) + (None,) * 15
 
 def mps_learned_distance_flash_attention(
     q: Tensor,
@@ -2751,6 +2792,7 @@ def mps_learned_distance_flash_attention(
     softclamp_value: float | None = None,
     sink_logits: Tensor | None = None,
     window_size: int | None = None,
+    cog_signed: CogSignedSpec = False,
     rel_proj_pos_bias: tuple[Tensor, Tensor] | None = None,
     pos_emb_prefix_kv: int = 0,
     gqa_mod_layout: bool = False,
@@ -2789,9 +2831,10 @@ def mps_learned_distance_flash_attention(
         batch, heads, q_len, k_len, dim_qk, round_up_multiple(dim_qk, 8), pos_emb_prefix_kv, q.device,
         finalize = ensure_aligned
     )
+    cog = prepare_cog_signed(cog_signed, heads, q.device, finalize = ensure_aligned)
 
     return MPSLearnedDistanceFlashAttention.apply(
         q_proj, k_proj, v, w_flat, b_flat, sink_logits, bias_f32, rel_w, rel_bank,
         mask_u8, is_full_mask, mask_strides, bias_strides, bias_is_broadcast, bias_meta, pos,
-        spec, rest_layout, causal, attn_scale, softclamp, window, gqa_mod_layout
+        spec, rest_layout, causal, attn_scale, softclamp, window, gqa_mod_layout, cog
     )

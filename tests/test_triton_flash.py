@@ -1228,7 +1228,7 @@ def test_triton_sm80_bf16_ptx_compilation():
         "import x_transformers.attend.triton_flash as tf\n"
         "sig = {\n"
         "    'Q_ptr': '*bf16', 'K_ptr': '*bf16', 'V_ptr': '*bf16', 'O_ptr': '*bf16', 'L_ptr': '*fp32',\n"
-        "    'Mask_ptr': '*u8', 'Bias_ptr': '*fp32', 'Sink_ptr': '*fp32',\n"
+        "    'Mask_ptr': '*u8', 'Bias_ptr': '*fp32', 'Sink_ptr': '*fp32', 'CogMask_ptr': '*u8',\n"
         "    'PosQ0_ptr': '*fp32', 'PosQ1_ptr': '*fp32', 'PosK0_ptr': '*fp32', 'PosK1_ptr': '*fp32',\n"
         "    'RelW_ptr': '*fp32', 'RelBank_ptr': '*fp32', 'Curv_ptr': '*fp32',\n"
         "    'N_q': 'i32', 'N_k': 'i32', 'H_q': 'i32', 'H_kv': 'i32',\n"
@@ -1239,9 +1239,9 @@ def test_triton_sm80_bf16_ptx_compilation():
         "    'pos_q_sb': 'i64', 'pos_k_sb': 'i64', 'rel_max_dist': 'i32', 'prefix_kv': 'i32', 'curv_scalar': 'fp32',\n"
         "}\n"
         "for extra in (\n"
-        "    dict(HAS_ROTARY = False, HAS_POPE = False, HAS_POPE_BIAS = False, HAS_REL_PROJ = False, REL_R = 1, SCORE_MODE = 0, CURV_IS_TENSOR = False, CURV_PER_HEAD = False),\n"
-        "    dict(HAS_ROTARY = True,  HAS_POPE = False, HAS_POPE_BIAS = False, HAS_REL_PROJ = False, REL_R = 1, SCORE_MODE = 1, CURV_IS_TENSOR = False, CURV_PER_HEAD = False),\n"
-        "    dict(HAS_ROTARY = False, HAS_POPE = True,  HAS_POPE_BIAS = True,  HAS_REL_PROJ = True,  REL_R = 16, SCORE_MODE = 2, CURV_IS_TENSOR = True, CURV_PER_HEAD = True),\n"
+        "    dict(COG_MODE = 0, HAS_ROTARY = False, HAS_POPE = False, HAS_POPE_BIAS = False, HAS_REL_PROJ = False, REL_R = 1, SCORE_MODE = 0, CURV_IS_TENSOR = False, CURV_PER_HEAD = False),\n"
+        "    dict(COG_MODE = 1, HAS_ROTARY = True,  HAS_POPE = False, HAS_POPE_BIAS = False, HAS_REL_PROJ = False, REL_R = 1, SCORE_MODE = 1, CURV_IS_TENSOR = False, CURV_PER_HEAD = False),\n"
+        "    dict(COG_MODE = 2, HAS_ROTARY = False, HAS_POPE = True,  HAS_POPE_BIAS = True,  HAS_REL_PROJ = True,  REL_R = 16, SCORE_MODE = 2, CURV_IS_TENSOR = True, CURV_PER_HEAD = True),\n"
         "):\n"
         "    c = triton_compile(ASTSource(fn = tf._flash_fwd_kernel, signature = sig, constexprs = dict(\n"
         "        D_QK = 64, D_V = 64, D_QK_PAD = 64, D_V_PAD = 64, BLOCK_M = 64, BLOCK_N = 32,\n"
@@ -1807,5 +1807,87 @@ def test_triton_flash_causal_self_kv_mask(drop_first, monkeypatch):
     eager_out.backward(g)
 
     assert (flash_out - eager_out).abs().max().item() < 5e-4
+    for (_, p_f), (_, p_e) in zip(flash_model.named_parameters(), eager_model.named_parameters()):
+        assert torch.allclose(p_f.grad, p_e.grad, atol = 1e-3, rtol = 2e-3)
+
+@param('cog_signed', (True, [0, 3]))
+@param('talking', (False, True))
+def test_triton_flash_cog_signed(cog_signed, talking):
+    torch.manual_seed(0)
+    dev = triton_device()
+    seq_len = 20 if is_triton_interpret() else 64
+    q, k, v = make_qkv(2, 4, 2, seq_len, 32)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    grad_out = torch.randn_like(q)
+
+    attend_kwargs = dict(
+        heads = 4,
+        causal = True,
+        cog_signed = cog_signed,
+        head_learned_sink = True,
+        softclamp_logits = True,
+        logit_softclamp_value = 20.,
+        pre_talking_heads = talking,
+        post_talking_heads = talking,
+        pre_scale_post_talking_heads = talking,
+    )
+    a_tri = Attend(flash_fn = triton_flash_attention, **attend_kwargs).to(dev)
+    a_ref = Attend(flash = False, **attend_kwargs).to(dev)
+    with torch.no_grad():
+        for p in a_tri.parameters():
+            p.uniform_(-0.5, 0.5)
+    a_ref.load_state_dict(a_tri.state_dict())
+
+    out, _ = a_tri(q, k, v)
+    out.backward(grad_out)
+    ref, _ = a_ref(q_ref, k_ref, v_ref)
+    ref.backward(grad_out)
+
+    assert_grads_close(
+        (out, q.grad, k.grad, v.grad, *(p.grad for p in a_tri.parameters())),
+        (ref, q_ref.grad, k_ref.grad, v_ref.grad, *(p.grad for p in a_ref.parameters())),
+        2e-4
+    )
+
+def test_triton_flash_cog_signed_e2e(monkeypatch):
+    import x_transformers.attend.attend as attend_mod
+
+    torch.manual_seed(0)
+    dev = triton_device()
+    dec_kwargs = dict(
+        dim = 64,
+        depth = 2,
+        heads = 4,
+        attn_kv_heads = 2,
+        rotary_pos_emb = True,
+        attn_head_learned_sink = True,
+        attn_cog_signed = (True, [0, 2]),
+    )
+
+    flash_model = TransformerWrapper(num_tokens = 32, max_seq_len = 32, attn_layers = Decoder(attn_flash = True, **dec_kwargs)).to(dev)
+    eager_model = TransformerWrapper(num_tokens = 32, max_seq_len = 32, attn_layers = Decoder(attn_flash = False, **dec_kwargs)).to(dev)
+    eager_model.load_state_dict(flash_model.state_dict())
+
+    tokens = torch.randint(0, 32, (2, 18), device = dev)
+    grad_out = torch.randn(2, 18, 32, device = dev)
+
+    calls = 0
+    orig_fn = attend_mod.triton_flash_attention
+    def spy(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_fn(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(attend_mod, 'triton_flash_attention', spy)
+        flash_logits = flash_model(tokens)
+        flash_logits.backward(grad_out)
+
+    assert calls == 2
+
+    eager_logits = eager_model(tokens)
+    eager_logits.backward(grad_out)
+
+    assert (flash_logits - eager_logits).abs().max().item() < 5e-4
     for (_, p_f), (_, p_e) in zip(flash_model.named_parameters(), eager_model.named_parameters()):
         assert torch.allclose(p_f.grad, p_e.grad, atol = 1e-3, rtol = 2e-3)
