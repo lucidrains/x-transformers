@@ -4465,7 +4465,7 @@ class AttentionLayers(Module):
         block_hiddens = []
 
         for ind, (layer_type, skip_combine, (norm, block, residual_fn), layer_dropout, layer_integrator, layer_dim) in enumerate(zip(*layer_variables)):
-            is_last = ind == (len(self.layers) - 1)
+            is_last = ind == (len(layers_execute_order) - 1)
 
             block_begin = divisible_by(ind, self.len_default_block)
             block_ind = ind // self.len_default_block
