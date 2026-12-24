@@ -5516,6 +5516,9 @@ class TransformerWrapper(Module):
 
             x = x[:, :mem_seq]
 
+            if not exists(mem_every) and exists(mask):
+                mask = mask[:, num_mems:]
+
         # store last layer hiddens, for access in case of cls token or attention pooling
 
         intermediates.last_layer_hiddens = x
