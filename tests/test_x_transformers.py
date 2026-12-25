@@ -5734,3 +5734,45 @@ def test_generate_pads_after_eos(wrapper_type, seq_len):
         seq[seq_len:] = pad_value
 
     assert torch.equal(eos_out, expected)
+
+@param('wrapper', ('transformer', 'multi_input'))
+def test_interspersed_memory_tokens_with_mask(wrapper):
+    kwargs = dict(
+        max_seq_len = 16,
+        num_memory_tokens = 2,
+        memory_tokens_interspersed_every = 3,
+        attn_layers = Decoder(
+            dim = 32,
+            depth = 2,
+            heads = 4
+        )
+    )
+
+    if wrapper == 'transformer':
+        model = TransformerWrapper(num_tokens = 20, **kwargs)
+        forward = model
+    else:
+        model = MultiInputTransformerWrapper(num_tokens = dict(token = 20), **kwargs)
+        forward = lambda x, **kwargs: model(dict(token = x), **kwargs)['token']
+
+    model.eval()
+
+    x = torch.randint(0, 20, (2, 11))
+    mask = torch.ones_like(x).bool()
+
+    # masking nothing does not change the output
+
+    assert torch.allclose(forward(x, mask = mask), forward(x), atol = 1e-5)
+
+    # padding on either side does not reach the other tokens
+
+    mask[0, :4] = False
+    mask[1, 7:] = False
+
+    other_x = torch.where(mask, x, (x + 1) % 20)
+
+    logits = forward(x, mask = mask)
+    other_logits = forward(other_x, mask = mask)
+
+    assert logits.shape == (2, 11, 20)
+    assert torch.allclose(logits[mask], other_logits[mask], atol = 1e-5)
