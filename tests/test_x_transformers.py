@@ -6,7 +6,7 @@ from torch import nn
 from torch.nn import Module
 import torch.nn.functional as F
 
-from einops import rearrange, reduce
+from einops import rearrange, reduce, einsum
 from torch_einops_utils import trainable_parameters
 
 from x_transformers.x_transformers import (
@@ -94,21 +94,21 @@ def test_flash_attention_on_xpu():
 
 def test_readme():
     model = XTransformer(
-        dim = 512,
-        enc_num_tokens = 256,
-        enc_depth = 6,
-        enc_heads = 8,
-        enc_max_seq_len = 1024,
-        dec_num_tokens = 256,
-        dec_depth = 6,
-        dec_heads = 8,
-        dec_max_seq_len = 1024,
+        dim = 64,
+        enc_num_tokens = 128,
+        enc_depth = 2,
+        enc_heads = 4,
+        enc_max_seq_len = 32,
+        dec_num_tokens = 128,
+        dec_depth = 2,
+        dec_heads = 4,
+        dec_max_seq_len = 32,
         tie_token_emb = True
     )
 
-    src = torch.randint(0, 256, (1, 1024))
+    src = torch.randint(0, 128, (1, 32))
     src_mask = torch.ones_like(src).bool()
-    tgt = torch.randint(0, 256, (1, 1024))
+    tgt = torch.randint(0, 128, (1, 32))
 
     loss = model(src, tgt, mask = src_mask)
     loss.backward()
@@ -199,148 +199,148 @@ def test_cope():
 
 def test_adaptive_layernorm():
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         attn_layers = Decoder(
-            dim = 512,
-            dim_condition = 768,
-            depth = 12,
-            heads = 8,
+            dim = 64,
+            dim_condition = 96,
+            depth = 2,
+            heads = 4,
             use_adaptive_layernorm = True,
             use_adaptive_layerscale = True
         )
     )
 
-    x = torch.randint(0, 256, (2, 1024))
-    condition = torch.randn(2, 768)
+    x = torch.randint(0, 128, (2, 32))
+    condition = torch.randn(2, 96)
 
     model(x, condition = condition)
 
 def test_adaptive_rmsnorm():
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         attn_layers = Decoder(
-            dim = 512,
-            depth = 12,
-            heads = 8,
-            dim_condition = 768,
+            dim = 64,
+            depth = 2,
+            heads = 4,
+            dim_condition = 96,
             use_adaptive_rmsnorm = True,
             adaptive_condition_mlp = True
         )
     )
 
-    x = torch.randint(0, 256, (2, 1024))
-    condition = torch.randn(2, 768)
+    x = torch.randint(0, 128, (2, 32))
+    condition = torch.randn(2, 96)
 
     model(x, condition = condition)
 
 def test_attn_softclamp_logits():
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         attn_layers = Decoder(
-            dim = 512,
-            dim_condition = 768,
-            depth = 12,
-            heads = 8,
+            dim = 64,
+            dim_condition = 96,
+            depth = 2,
+            heads = 4,
             attn_softclamp_logits = True,
         )
     )
 
-    x = torch.randint(0, 256, (1, 1024))
+    x = torch.randint(0, 128, (1, 32))
 
     model(x)
 
 def test_multiple_input_embeds():
     model = MultiInputTransformerWrapper(
         num_tokens = dict(
-            note = 20000,
+            note = 128,
             pitch = 32,
             tone = 16
         ),
-        max_seq_len = 1024,
+        max_seq_len = 32,
         return_only_embed = True,
         attn_layers = Decoder(
-            dim = 128,
-            depth = 6,
-            heads = 8
+            dim = 64,
+            depth = 2,
+            heads = 4
         )
     )
 
     x = dict(
-        note = torch.randint(0, 20000, (2, 1024)),
-        pitch = torch.randint(0, 32, (2, 1024)),
-        tone = torch.randint(0, 16, (2, 1024))
+        note = torch.randint(0, 128, (2, 32)),
+        pitch = torch.randint(0, 32, (2, 32)),
+        tone = torch.randint(0, 16, (2, 32))
     )
 
     embed = model(x)
 
-    assert embed.shape == (2, 1024, 128)
+    assert embed.shape == (2, 32, 64)
 
 def test_average_pool_embed():
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         num_memory_tokens = 2,
         average_pool_embed = True,
         attn_layers = Encoder(
-            dim = 128,
-            depth = 6,
-            heads = 8
+            dim = 64,
+            depth = 2,
+            heads = 4
         )
     )
 
-    x = torch.randint(0, 20000, (2, 1024))
-    mask = torch.randint(0, 2, (2, 1024)).bool()
+    x = torch.randint(0, 128, (2, 32))
+    mask = torch.randint(0, 2, (2, 32)).bool()
 
     logits = model(x, mask = mask)
 
-    assert logits.shape == (2, 20000)
+    assert logits.shape == (2, 128)
 
 @param('num_cls_tokens', (1, 2))
 def test_cls_token(num_cls_tokens):
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         num_memory_tokens = 2,
         use_cls_token = True,
         num_cls_tokens=num_cls_tokens,
         attn_layers = Encoder(
-            dim = 128,
-            depth = 6,
-            heads = 8
+            dim = 64,
+            depth = 2,
+            heads = 4
         )
     )
 
-    x = torch.randint(0, 20000, (2, 1024))
-    mask = torch.randint(0, 2, (2, 1024)).bool()
+    x = torch.randint(0, 128, (2, 32))
+    mask = torch.randint(0, 2, (2, 32)).bool()
 
     logits = model(x, mask = mask)
 
     if num_cls_tokens == 1:
-        expected_shape = (2, 20000)
+        expected_shape = (2, 128)
     else:
-        expected_shape = (2, num_cls_tokens, 20000)
+        expected_shape = (2, num_cls_tokens, 128)
 
     assert logits.shape == expected_shape
 
 def test_squeeze_logit_dim_one():
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         logits_dim = 1,
         average_pool_embed = True,
         squeeze_out_last_dim = True,
         attn_layers = Encoder(
-            dim = 128,
-            depth = 6,
-            heads = 8
+            dim = 64,
+            depth = 2,
+            heads = 4
         )
     )
 
-    x = torch.randint(0, 20000, (2, 1024))
-    mask = torch.randint(0, 2, (2, 1024)).bool()
+    x = torch.randint(0, 128, (2, 32))
+    mask = torch.randint(0, 2, (2, 32)).bool()
 
     logits = model(x, mask = mask)
 
@@ -350,35 +350,59 @@ def test_squeeze_logit_dim_one():
 def test_unet_skip(depth):
 
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         attn_layers = Encoder(
-            dim = 128,
+            dim = 32,
             depth = depth,
-            heads = 8,
+            heads = 4,
             unet_skips = True
         )
     )
 
-    x = torch.randint(0, 20000, (2, 1024))
-    mask = torch.randint(0, 2, (2, 1024)).bool()
+    x = torch.randint(0, 128, (2, 32))
+    mask = torch.randint(0, 2, (2, 32)).bool()
 
     model(x, mask = mask)
 
+@param('depth, block_kwargs', (
+    (2, dict(cross_attend = True)),
+    (4, dict(cross_attend = True)),
+    (5, dict(cross_attend = True)),
+    (2, dict(macaron = True)),
+    (4, dict(macaron = True)),
+    (5, dict(macaron = True)),
+    (None, dict(custom_layers = ('a', 'f'))),
+    (None, dict(custom_layers = ('a', 'f', 'a', 'f'))),
+    (3, dict(custom_layers = ('a', 'f', 'a', 'f'))),
+    (3, dict(sandwich_coef = 2)),
+    (1, dict(par_ratio = 2))
+))
+def test_unet_skip_block_sizes(depth, block_kwargs):
+    attn_layers = AttentionLayers(dim = 16, depth = depth, heads = 2, unet_skips = True, **block_kwargs)
+
+    x = torch.randn(1, 8, 16)
+    context = x if attn_layers.cross_attend else None
+
+    assert attn_layers(x, context = context).shape == x.shape
+
+    for ind, skip_combine in enumerate(attn_layers.skip_combines):
+        assert skip_combine is None or skip_combine.prev_layer_ind < ind
+
 def test_recycling():
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         recycling = True,
-        train_max_recycle_steps = 5,
+        train_max_recycle_steps = 3,
         attn_layers = Decoder(
-            dim = 128,
-            depth = 6,
-            heads = 8
+            dim = 64,
+            depth = 2,
+            heads = 4
         )
     )
 
-    x = torch.randint(0, 20000, (2, 1024))
+    x = torch.randint(0, 128, (2, 32))
 
     logits = model(x)
 
@@ -388,17 +412,17 @@ def test_recycling():
 
 def test_mos():
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         mixture_of_softmax = True,
         attn_layers = Decoder(
-            dim = 128,
-            depth = 6,
-            heads = 8
+            dim = 32,
+            depth = 2,
+            heads = 4
         )
     )
 
-    x = torch.randint(0, 20000, (2, 1024))
+    x = torch.randint(0, 128, (2, 32))
 
     logits = model(x)
 
@@ -413,12 +437,12 @@ def test_mos():
 def test_l2_distance(attn_one_kv_head, attn_qk_norm_dim_scale, attn_flash, attn_l2_distance_antipodal):
 
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         attn_layers = Decoder(
-            dim = 512,
+            dim = 64,
             depth = 2,
-            heads = 8,
+            heads = 4,
             attn_qk_norm = True,
             attn_qk_norm_dim_scale = attn_qk_norm_dim_scale,
             attn_l2_distance = True,
@@ -428,7 +452,7 @@ def test_l2_distance(attn_one_kv_head, attn_qk_norm_dim_scale, attn_flash, attn_
         )
     )
 
-    x = torch.randint(0, 256, (1, 1024))
+    x = torch.randint(0, 128, (1, 32))
 
     model(x)
 
@@ -455,24 +479,10 @@ def test_l2_distance_flash_parity(antipodal):
     assert torch.allclose(dk_f, dk_e, atol = 1e-4, rtol = 1e-4)
     assert torch.allclose(dv_f, dv_e, atol = 1e-4, rtol = 1e-4)
 
-@param('attn_hyperbolic_type', ('minkowski', 'geodesic'))
+@param('hyperbolic_mode', ('minkowski', 'geodesic', 'antipodal'))
 @param('attn_one_kv_head', (True, False))
 @param('attn_flash', (False, True))
-def test_hyperbolic(attn_hyperbolic_type, attn_one_kv_head, attn_flash):
-
-    if attn_hyperbolic_type == 'geodesic' and attn_flash:
-        with pytest.raises(AssertionError):
-            Decoder(
-                dim = 128,
-                depth = 2,
-                heads = 4,
-                rotary_pos_emb = True,
-                attn_flash = True,
-                attn_one_kv_head = attn_one_kv_head,
-                attn_hyperbolic_type = 'geodesic',
-            )
-        return
-
+def test_hyperbolic(hyperbolic_mode, attn_one_kv_head, attn_flash):
     model = TransformerWrapper(
         num_tokens = 256,
         max_seq_len = 128,
@@ -483,7 +493,9 @@ def test_hyperbolic(attn_hyperbolic_type, attn_one_kv_head, attn_flash):
             rotary_pos_emb = True,
             attn_flash = attn_flash,
             attn_one_kv_head = attn_one_kv_head,
-            attn_hyperbolic_type = attn_hyperbolic_type,
+            attn_hyperbolic = hyperbolic_mode == 'minkowski',
+            attn_hyperbolic_geodesic = hyperbolic_mode == 'geodesic',
+            attn_hyperbolic_antipodal = hyperbolic_mode == 'antipodal',
         )
     )
 
@@ -491,7 +503,8 @@ def test_hyperbolic(attn_hyperbolic_type, attn_one_kv_head, attn_flash):
 
     model(x)
 
-def test_hyperbolic_learned_curvature():
+@param('hyperbolic_mode', ('minkowski', 'geodesic', 'antipodal'))
+def test_hyperbolic_learned_curvature(hyperbolic_mode):
     from x_transformers import HyperbolicAttend
 
     model = TransformerWrapper(
@@ -502,6 +515,8 @@ def test_hyperbolic_learned_curvature():
             depth = 2,
             heads = 4,
             rotary_pos_emb = True,
+            attn_hyperbolic_geodesic = hyperbolic_mode == 'geodesic',
+            attn_hyperbolic_antipodal = hyperbolic_mode == 'antipodal',
             attn_hyperbolic_curvature = 0.75,
             attn_hyperbolic_learned_curvature = True,
         )
@@ -512,7 +527,8 @@ def test_hyperbolic_learned_curvature():
 
     for attend in attends:
         assert isinstance(attend, HyperbolicAttend)
-        assert attend.mode == 'minkowski'
+        assert attend.geodesic is (hyperbolic_mode == 'geodesic')
+        assert attend.antipodal is (hyperbolic_mode == 'antipodal')
         assert attend.raw_curvature is not None
         assert attend.raw_curvature.shape == (4,)
         assert torch.allclose(attend.get_curvature(), torch.full((4,), 0.75), atol = 1e-6)
@@ -526,28 +542,27 @@ def test_hyperbolic_learned_curvature():
         assert torch.isfinite(attend.raw_curvature.grad).all()
         assert attend.raw_curvature.grad.abs().sum() > 0
 
+    model.zero_grad()
     with torch.no_grad():
         attends[0].raw_curvature.fill_(-100.)
         assert (attends[0].get_curvature() >= 0.).all()
 
-def test_hyperbolic_geodesic_assertions():
+    logits_flat = model(x)
+    logits_flat.sum().backward()
+    assert torch.isfinite(attends[0].raw_curvature.grad).all()
+
+def test_hyperbolic_zero_curvature_is_euclidean():
     from x_transformers import HyperbolicAttend
-
-    with pytest.raises(AssertionError):
-        HyperbolicAttend(heads = 4, dim_head = 32, mode = 'geodesic', learned_curvature = True)
-
-    with pytest.raises(AssertionError):
-        HyperbolicAttend(heads = 4, dim_head = 32, mode = 'geodesic', flash = True)
-
-    with pytest.raises(AssertionError):
-        HyperbolicAttend(heads = 4, dim_head = 32, mode = 'geodesic', flash_fn = F.scaled_dot_product_attention)
-
-    with pytest.raises(AssertionError):
-        Decoder(dim = 128, depth = 1, heads = 4, attn_hyperbolic_type = 'geodesic', attn_hyperbolic_learned_curvature = True)
-
-def test_hyperbolic_minkowski_zero_curvature_is_euclidean():
-    from x_transformers import HyperbolicAttend
-    from x_transformers.attend import Attend, qk_l2_dist_squared, qk_minkowski_sim
+    from x_transformers.attend import Attend
+    from x_transformers.attend.flash_utils import ANTIPODAL_EPS
+    from x_transformers.spaces import (
+        euclidean_dist,
+        qk_l2_dist_squared,
+        qk_minkowski_sim,
+        qk_minkowski_geodesic_sim,
+        qk_antipodal_euclidean_sim,
+        qk_antipodal_minkowski_sim
+    )
 
     torch.manual_seed(0)
     q = torch.randn(2, 4, 24, 32, requires_grad = True)
@@ -555,10 +570,12 @@ def test_hyperbolic_minkowski_zero_curvature_is_euclidean():
     v = torch.randn(2, 4, 24, 32, requires_grad = True)
 
     assert torch.allclose(qk_minkowski_sim(q, k, 0.), -0.5 * qk_l2_dist_squared(q, k), atol = 1e-5, rtol = 1e-5)
+    assert torch.allclose(qk_minkowski_geodesic_sim(q, k, 0.), -euclidean_dist(q, k, eps = ANTIPODAL_EPS), atol = 1e-5, rtol = 1e-5)
+    assert torch.allclose(qk_antipodal_minkowski_sim(q, k, 0.), qk_antipodal_euclidean_sim(q, k), atol = 1e-5, rtol = 1e-5)
 
     scale = 32 ** -0.5
     euclid = Attend(l2_distance = True, causal = True, scale = scale)
-    mink = HyperbolicAttend(heads = 4, dim_head = 32, mode = 'minkowski', curvature = 0., causal = True, scale = 2. * scale)
+    mink = HyperbolicAttend(heads = 4, dim_head = 32, antipodal = False, curvature = 0., causal = True, scale = 2. * scale)
 
     out_e, _ = euclid(q, k, v)
     dq_e, dk_e, dv_e = torch.autograd.grad(out_e.square().sum(), (q, k, v))
@@ -571,16 +588,44 @@ def test_hyperbolic_minkowski_zero_curvature_is_euclidean():
     assert torch.allclose(dk_m, dk_e, atol = 1e-5, rtol = 1e-5)
     assert torch.allclose(dv_m, dv_e, atol = 1e-5, rtol = 1e-5)
 
-def test_hyperbolic_geodesic_attn():
-    attn = Attention(dim = 128, dim_head = 32, heads = 4, causal = True, hyperbolic_type = 'geodesic')
-    x = torch.randn(2, 32, 128)
-    out = attn(x)
-    assert out.shape == x.shape
+    geod_m = HyperbolicAttend(heads = 4, dim_head = 32, geodesic = True, curvature = 0., causal = True)
+    sim_euc = -euclidean_dist(q, k, eps = ANTIPODAL_EPS) * (2. ** 0.5)
+    causal_mask = torch.ones((24, 24), dtype = torch.bool).triu(1)
+    attn_euc = sim_euc.masked_fill(causal_mask, -torch.finfo(sim_euc.dtype).max).softmax(dim = -1)
+    out_ge = einsum(attn_euc, v, 'b h i j, b h j d -> b h i d')
+    dq_ge, dk_ge, dv_ge = torch.autograd.grad(out_ge.square().sum(), (q, k, v))
+
+    out_gm = geod_m(q, k, v)
+    dq_gm, dk_gm, dv_gm = torch.autograd.grad(out_gm.square().sum(), (q, k, v))
+    assert torch.allclose(out_gm, out_ge, atol = 1e-6, rtol = 1e-6)
+    assert torch.allclose(dq_gm, dq_ge, atol = 1e-5, rtol = 1e-5)
+    assert torch.allclose(dk_gm, dk_ge, atol = 1e-5, rtol = 1e-5)
+    assert torch.allclose(dv_gm, dv_ge, atol = 1e-5, rtol = 1e-5)
+
+    for mink_kw in (dict(minkowski_geodesic = True), dict(minkowski_antipodal = True)):
+        c_zero = torch.zeros(4, requires_grad = True)
+        out_z, _ = Attend(causal = True, flash = False)(q, k, v, minkowski_curvature = c_zero, **mink_kw)
+        dc_z, = torch.autograd.grad(out_z.square().sum(), (c_zero,))
+        assert torch.isfinite(dc_z).all() and dc_z.abs().sum() > 0
+
+    anti_e = Attend(l2_distance_antipodal = True, causal = True)
+    anti_m = HyperbolicAttend(heads = 4, dim_head = 32, antipodal = True, curvature = 0., causal = True)
+
+    out_ae, _ = anti_e(q, k, v)
+    dq_ae, dk_ae, dv_ae = torch.autograd.grad(out_ae.square().sum(), (q, k, v))
+
+    out_am = anti_m(q, k, v)
+    dq_am, dk_am, dv_am = torch.autograd.grad(out_am.square().sum(), (q, k, v))
+
+    assert torch.allclose(out_am, out_ae, atol = 1e-6, rtol = 1e-6)
+    assert torch.allclose(dq_am, dq_ae, atol = 1e-5, rtol = 1e-5)
+    assert torch.allclose(dk_am, dk_ae, atol = 1e-5, rtol = 1e-5)
+    assert torch.allclose(dv_am, dv_ae, atol = 1e-5, rtol = 1e-5)
 
 def test_custom_attend_hyperbolic():
     from x_transformers import HyperbolicAttend
 
-    attend = HyperbolicAttend(heads = 4, dim_head = 32)
+    attend = HyperbolicAttend(heads = 4, dim_head = 32, antipodal = True, learned_curvature = True)
 
     model = TransformerWrapper(
         num_tokens = 256,
@@ -597,13 +642,13 @@ def test_custom_attend_hyperbolic():
 
     attends = [layer.attend for _, layer, _ in model.attn_layers.layers if isinstance(layer, Attention)]
     assert attends[0] is not attends[1] and attends[0] is not attend
-    assert attends[0].q_weight is not attends[1].q_weight
+    assert attends[0].raw_curvature is not attends[1].raw_curvature
 
     x = torch.randint(0, 256, (2, 32))
     logits = model(x)
     logits.sum().backward()
 
-    assert all(a.log_scale.grad is not None for a in attends)
+    assert all(a.raw_curvature.grad is not None for a in attends)
 
 def test_custom_attend_fisher_rao():
     from einops import einsum
@@ -656,20 +701,20 @@ def test_custom_attend_fisher_rao():
 def test_reinject_input():
 
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         recycling = True,
         attn_layers = Decoder(
-            dim = 512,
-            depth = 12,
-            heads = 8,
+            dim = 64,
+            depth = 2,
+            heads = 4,
             reinject_input = True
         )
     )
 
-    x = torch.randint(0, 256, (1, 1024))
+    x = torch.randint(0, 128, (1, 32))
 
-    model(x) # (1, 1024, 20000)
+    model(x)
 
 @param('learned_value_residual_mix', (False, True))
 def test_value_residual(
@@ -677,18 +722,18 @@ def test_value_residual(
 ):
 
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         attn_layers = Decoder(
-            dim = 128,
-            depth = 6,
-            heads = 8,
+            dim = 64,
+            depth = 2,
+            heads = 4,
             add_value_residual = True,
             learned_value_residual_mix = learned_value_residual_mix
         )
     )
 
-    x = torch.randint(0, 20000, (2, 1024))
+    x = torch.randint(0, 128, (2, 32))
 
     model(x)
 
@@ -1151,36 +1196,36 @@ def test_hybrid(hybrid_axial_dim):
     from torch.nn import GRU
 
     dec = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         attn_layers = Decoder(
-            dim = 128,
-            depth = 6,
-            heads = 8,
-            attn_dim_head = 64,
+            dim = 32,
+            depth = 2,
+            heads = 4,
+            attn_dim_head = 16,
             attn_hybrid_fold_axial_dim = hybrid_axial_dim,
-            attn_hybrid_module = GRU(128, 64 * 8, batch_first = True)
+            attn_hybrid_module = GRU(32, 16 * 4, batch_first = True)
         )
     )
 
-    x = torch.randint(0, 20000, (2, 1024))
+    x = torch.randint(0, 128, (2, 32))
 
     embed = dec(x)
 
     enc = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         attn_layers = Encoder(
-            dim = 128,
-            depth = 6,
-            heads = 8,
-            attn_dim_head = 64,
+            dim = 32,
+            depth = 2,
+            heads = 4,
+            attn_dim_head = 16,
             attn_hybrid_fold_axial_dim = hybrid_axial_dim,
-            attn_hybrid_module = GRU(128, 64 * 4, batch_first = True, bidirectional = True)
+            attn_hybrid_module = GRU(32, 16 * 2, batch_first = True, bidirectional = True)
         )
     )
 
-    mask = torch.randint(0, 2, (2, 1024)).bool()
+    mask = torch.randint(0, 2, (2, 32)).bool()
     embed = enc(x, mask = mask)
 
 def test_hybrid_cache():
@@ -1337,23 +1382,23 @@ def test_belief_state_wrapper(
     from x_transformers.belief_state_wrapper import BeliefStateWrapper
 
     forward_model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         attn_layers = Decoder(
-            dim = 512,
-            depth = 6,
-            heads = 8,
+            dim = 64,
+            depth = 2,
+            heads = 4,
             rotary_pos_emb = True
         )
     )
 
     backward_model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         attn_layers = Decoder(
-            dim = 512,
-            depth = 6,
-            heads = 8,
+            dim = 64,
+            depth = 2,
+            heads = 4,
             rotary_pos_emb = True
         )
     )
@@ -1365,7 +1410,7 @@ def test_belief_state_wrapper(
         pred_distance = pred_distance
     )
 
-    seq = torch.randint(0, 20000, (2, 16))
+    seq = torch.randint(0, 128, (2, 16))
 
     lens = None
 
@@ -1377,25 +1422,25 @@ def test_belief_state_wrapper(
 
     suffix = None
     if goal_suffix:
-        suffix = torch.randint(0, 20000, (2, 2))
+        suffix = torch.randint(0, 128, (2, 2))
 
     sampled = model.generate_with_suffix_cond(seq[:, :1], 16, suffix = suffix)
     assert sampled.shape == (2, 16)
 
 def test_dynamic_tanh():
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         attn_layers = Decoder(
-            dim = 128,
-            depth = 6,
-            heads = 8,
+            dim = 64,
+            depth = 2,
+            heads = 4,
             use_dynamic_tanh = True,
             dynamic_tanh_init_alpha = 1.5
         )
     )
 
-    x = torch.randint(0, 20000, (2, 1024))
+    x = torch.randint(0, 128, (2, 32))
 
     model(x)
 
@@ -1406,23 +1451,23 @@ def test_entropy_based_tokenizer(
     from x_transformers.entropy_based_tokenizer import EntropyBasedTokenizer
 
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 64,
         attn_layers = Decoder(
-            dim = 128,
-            depth = 6,
-            heads = 8,
-            attn_dim_head = 64,
+            dim = 64,
+            depth = 2,
+            heads = 4,
+            attn_dim_head = 16,
         )
     )
 
-    tokenizer = EntropyBasedTokenizer(model, entropy_threshold = 9.738)
+    tokenizer = EntropyBasedTokenizer(model, entropy_threshold = 4.5)
 
-    seq = torch.randint(0, 20000, (2, 1024))
+    seq = torch.randint(0, 128, (2, 64))
 
     lens = None
     if var_length:
-        lens = torch.randint(512, 768, (2,))
+        lens = torch.randint(32, 48, (2,))
 
     segmented_seq = tokenizer(seq, lens, return_segmented_seq = True)
 
@@ -1434,13 +1479,13 @@ def test_entropy_based_tokenizer_max_token_len():
     from x_transformers.entropy_based_tokenizer import EntropyBasedTokenizer
 
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         attn_layers = Decoder(
-            dim = 128,
-            depth = 6,
-            heads = 8,
-            attn_dim_head = 64,
+            dim = 64,
+            depth = 2,
+            heads = 4,
+            attn_dim_head = 16,
         )
     )
 
@@ -1450,7 +1495,7 @@ def test_entropy_based_tokenizer_max_token_len():
         max_token_size = 4
     )
 
-    seq = torch.randint(0, 20000, (1, 16,))
+    seq = torch.randint(0, 128, (1, 16,))
     lens = torch.tensor([14])
 
     token_lengths = tokenizer(seq, lens = lens)
@@ -1461,42 +1506,42 @@ def test_entropy_based_tokenizer_max_token_len():
 def test_custom_ff_activation():
 
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         attn_layers = Decoder(
-            dim = 128,
-            depth = 6,
-            heads = 8,
-            attn_dim_head = 64,
+            dim = 64,
+            depth = 2,
+            heads = 4,
+            attn_dim_head = 16,
             ff_custom_activation = nn.Sigmoid()
         )
     )
 
-    seq = torch.randint(0, 20000, (2, 1024))
+    seq = torch.randint(0, 128, (2, 32))
 
     logits = model(seq)
 
-    assert logits.shape == (2, 1024, 20000)
+    assert logits.shape == (2, 32, 128)
 
 def test_ff_deep_embed():
 
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         ff_deep_embed = True,
         attn_layers = Decoder(
-            dim = 512,
-            depth = 6,
-            heads = 8,
+            dim = 64,
+            depth = 2,
+            heads = 4,
             rotary_pos_emb = True,
         )
     )
 
-    seq = torch.randint(0, 20000, (2, 1024))
+    seq = torch.randint(0, 128, (2, 32))
 
     logits = model(seq)
 
-    assert logits.shape == (2, 1024, 20000)
+    assert logits.shape == (2, 32, 128)
 
 @param('probabilistic', (False, True))
 @param('cache_kv', (False, True))
@@ -1515,14 +1560,14 @@ def test_continuous(
     )
 
     model = ContinuousTransformerWrapper(
-        dim_in = 777,
-        dim_out = 777,
-        max_seq_len = 1024,
+        dim_in = 32,
+        dim_out = 32,
+        max_seq_len = 64,
         probabilistic = probabilistic,
         attn_layers = Decoder(
-            dim = 512,
-            depth = 12,
-            heads = 8
+            dim = 64,
+            depth = 2,
+            heads = 4
         )
     )
 
@@ -1532,9 +1577,9 @@ def test_continuous(
 
     # mock data
 
-    x = torch.randn((2, 64, 777))
-    mask = torch.ones(2, 64).bool() if not pass_lens else None
-    lens = torch.tensor([64, 40]) if pass_lens else None
+    x = torch.randn((2, 16, 32))
+    mask = torch.ones(2, 16).bool() if not pass_lens else None
+    lens = torch.tensor([16, 10]) if pass_lens else None
 
     # train on a lot of data above
 
@@ -1543,9 +1588,9 @@ def test_continuous(
 
     # then generate
 
-    start_emb = torch.randn(1, 777)
-    generated = model.generate(start_emb, 17, cache_kv = cache_kv) # (17, 777)
-    assert generated.shape == (17, 777)
+    start_emb = torch.randn(1, 32)
+    generated = model.generate(start_emb, 17, cache_kv = cache_kv) # (17, 32)
+    assert generated.shape == (17, 32)
 
 @param('add_continuous_pred_head', (False, True))
 def test_autoregressive_wrapper(
@@ -1555,17 +1600,17 @@ def test_autoregressive_wrapper(
     from x_transformers import AutoregressiveWrapper
 
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         add_continuous_pred_head = add_continuous_pred_head,
         attn_layers = Decoder(
-            dim = 512,
-            depth = 6,
-            heads = 8,
+            dim = 64,
+            depth = 2,
+            heads = 4,
         )
     )
 
-    x = torch.randint(0, 20000, (2, 1024))
+    x = torch.randint(0, 128, (2, 32))
 
     wrapper = AutoregressiveWrapper(model)
     loss = wrapper(x)
@@ -1598,19 +1643,19 @@ def test_prepend_embed():
     from x_transformers import AutoregressiveWrapper
 
     model = TransformerWrapper(
-        num_tokens = 256,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 64,
         attn_layers = Decoder(
-            dim = 512,
-            depth = 12,
-            heads = 8
+            dim = 64,
+            depth = 2,
+            heads = 4
         )
     )
 
     model = AutoregressiveWrapper(model)
 
-    x = torch.randint(0, 256, (2, 10))
-    prepend_embeds = torch.randn(2, 3, 512)
+    x = torch.randint(0, 128, (2, 10))
+    prepend_embeds = torch.randn(2, 3, 64)
     prepend_mask = torch.randint(0, 2, (2, 3)).bool()
 
     loss = model(x, prepend_mask = prepend_mask, prepend_embeds = prepend_embeds)
@@ -1618,7 +1663,7 @@ def test_prepend_embed():
 
     sample = model.generate(
         prompts = x[:, :1],
-        seq_len = 100,
+        seq_len = 16,
         temperature = 0.,
         prepend_embeds = prepend_embeds,
         prepend_mask = prepend_mask,
@@ -1627,7 +1672,7 @@ def test_prepend_embed():
 
     sample_no_cache = model.generate(
         prompts = x[:, :1],
-        seq_len = 100,
+        seq_len = 16,
         temperature = 0.,
         prepend_embeds = prepend_embeds,
         prepend_mask = prepend_mask,
@@ -1663,13 +1708,13 @@ def test_up(
     from x_transformers.up_wrapper import UniversalPretrainWrapper
 
     model = TransformerWrapper(
-        num_tokens = 256,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         attn_pool = True,
         attn_layers = Decoder(
-            dim = 512,
-            depth = 12,
-            heads = 8
+            dim = 64,
+            depth = 2,
+            heads = 4
         ),
     )
 
@@ -1951,70 +1996,70 @@ def test_prompts_given_as_list_tensor():
     from x_transformers import AutoregressiveWrapper
 
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 64,
         attn_layers = Decoder(
-            dim = 512,
-            depth = 12,
-            heads = 8
+            dim = 64,
+            depth = 2,
+            heads = 4
         )
     )
 
     wrapped = AutoregressiveWrapper(model)
 
-    seq = torch.randint(0, 20000, (3, 1024))
+    seq = torch.randint(0, 128, (3, 32))
 
     loss = wrapped(seq)
     loss.backward()
 
     sampled = wrapped.generate([
-        torch.randint(0, 20000, (3,)),
-        torch.randint(0, 20000, (5,)),
-        torch.randint(0, 20000, (2,)),
-        torch.randint(0, 20000, (7,)),
-    ], 256)
+        torch.randint(0, 128, (3,)),
+        torch.randint(0, 128, (5,)),
+        torch.randint(0, 128, (2,)),
+        torch.randint(0, 128, (7,)),
+    ], 16)
 
-    assert sampled.shape == (4, 256)
+    assert sampled.shape == (4, 16)
 
 def test_external_key_values():
     from x_transformers import AutoregressiveWrapper
 
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         attn_layers = Decoder(
-            dim = 512,
-            depth = 3,
-            heads = 8,
+            dim = 64,
+            depth = 2,
+            heads = 4,
             attn_dim_head = 16
         )
     )
 
-    seq = torch.randint(0, 20000, (3, 1024))
+    seq = torch.randint(0, 128, (3, 32))
 
     key_values = [
-        (torch.randn(3, 2, 32, 16), torch.randn(3, 2, 32, 16)),
-        (torch.randn(3, 2, 32, 16), torch.randn(3, 2, 32, 16)),
+        (torch.randn(3, 2, 16, 16), torch.randn(3, 2, 16, 16)),
+        (torch.randn(3, 2, 16, 16), torch.randn(3, 2, 16, 16)),
     ]
 
-    additional_kv_mask = torch.randint(0, 2, (3, 32)).bool()
+    additional_kv_mask = torch.randint(0, 2, (3, 16)).bool()
 
     logits = model(seq, self_attn_additional_kv = key_values, additional_kv_mask = additional_kv_mask)
 
 def test_learned_head_attn_sink():
 
     model = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         attn_layers = Decoder(
-            dim = 512,
-            depth = 12,
-            heads = 8,
+            dim = 64,
+            depth = 2,
+            heads = 4,
             attn_head_learned_sink = True
         )
     )
 
-    seq = torch.randint(0, 20000, (3, 1024))
+    seq = torch.randint(0, 128, (3, 32))
 
     logits = model(seq)
 
@@ -2048,27 +2093,27 @@ def test_accept_layer_intermediates():
     from x_transformers import TransformerWrapper, Decoder, AutoregressiveWrapper
 
     vlm = TransformerWrapper(
-        num_tokens = 20000,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         attn_layers = Decoder(
-            dim = 512,
-            depth = 3,
+            dim = 64,
+            depth = 2,
             heads = 4,
         )
     )
 
-    seq = torch.randint(0, 20000, (3, 1024))
-    mask = torch.randint(0, 2, (3, 1024)).bool()
+    seq = torch.randint(0, 128, (3, 32))
+    mask = torch.randint(0, 2, (3, 32)).bool()
 
     _, intermediates = vlm(seq, return_intermediates = True)
 
     action_model = Decoder(
-        dim = 512,
-        depth = 6,
-        heads = 8,
+        dim = 64,
+        depth = 2,
+        heads = 4,
     )
 
-    seq = torch.randn(3, 32, 512)
+    seq = torch.randn(3, 16, 64)
 
     embeds = action_model(
         seq,
@@ -2077,7 +2122,7 @@ def test_accept_layer_intermediates():
         additional_kv_mask = mask
     )
 
-    assert embeds.shape == (3, 32, 512)
+    assert embeds.shape == (3, 16, 64)
 
 @param('use_loss_weight', (False, True))
 def test_simple_mdlm(
@@ -2086,22 +2131,22 @@ def test_simple_mdlm(
     from x_transformers.nonautoregressive_wrapper import NonAutoregressiveWrapper
 
     model = TransformerWrapper(
-        num_tokens = 256 + 1,
-        max_seq_len = 1024,
+        num_tokens = 128 + 1,
+        max_seq_len = 32,
         attn_layers = Encoder(
-            dim = 512,
-            depth = 4,
+            dim = 64,
+            depth = 2,
             rotary_pos_emb = True
         )
     )
 
     nar = NonAutoregressiveWrapper(
         model,
-        mask_id = 256,
+        mask_id = 128,
         use_simple_mdlm_loss_weight = use_loss_weight
     )
 
-    seq = torch.randint(0, 256, (1, 1024))
+    seq = torch.randint(0, 128, (1, 32))
 
     loss = nar(seq)
     loss.loss.backward()
@@ -2164,21 +2209,21 @@ def test_vae():
     from x_transformers.gpt_vae import GPTVAE
 
     model = GPTVAE(
-        num_tokens = 256,
-        max_seq_len = 1024,
-        dim = 512,
-        depth = 4,
+        num_tokens = 128,
+        max_seq_len = 32,
+        dim = 64,
+        depth = 2,
         enc_depth = 2
     )
 
-    seq = torch.randint(0, 256, (1, 1024))
+    seq = torch.randint(0, 128, (1, 32))
 
     loss = model(seq)
     loss.backward()
 
-    style = torch.randint(0, 256, (1, 1024))
+    style = torch.randint(0, 128, (1, 32))
 
-    out = model.generate(seq[:, :512], 512, seq_for_latents = style)
+    out = model.generate(seq[:, :16], 16, seq_for_latents = style)
 
 def test_muon_params():
     from x_transformers import Attention, FeedForward, Encoder
@@ -2206,8 +2251,10 @@ def test_stochastic_attn():
     assert log_probs.shape == (1, 8, 1024)
 
 @param('head_learned_sink', (True, False))
+@param('attn_cog_signed', (True, 2, [0, 3], [True, False, True, False, False, False, False, False]))
 def test_attn_negative_weights(
-    head_learned_sink
+    head_learned_sink,
+    attn_cog_signed
 ):
     from x_transformers import TransformerWrapper, Decoder
 
@@ -2215,17 +2262,48 @@ def test_attn_negative_weights(
         num_tokens = 256,
         max_seq_len = 1024,
         attn_layers = Decoder(
-            dim = 512,
-            depth = 12,
+            dim = 128,
+            depth = 2,
             heads = 8,
-            attn_cog_signed = True,
-            attn_head_learned_sink = True
+            attn_cog_signed = attn_cog_signed,
+            attn_head_learned_sink = head_learned_sink
         ),
     )
 
     x = torch.randint(0, 256, (1, 10))
 
     logits = model(x)
+    logits.sum().backward()
+
+def test_cog_signed_spec_validation():
+    from x_transformers.attend.flash_utils import resolve_cog_signed_spec, has_cog_signed
+
+    assert resolve_cog_signed_spec(False, heads = 4) == (False, None)
+    assert resolve_cog_signed_spec(True, heads = 4) == (True, None)
+    assert resolve_cog_signed_spec(0, heads = 4) == (False, None)
+    assert resolve_cog_signed_spec(4, heads = 4) == (True, None)
+    assert resolve_cog_signed_spec([], heads = 4) == (False, None)
+    assert resolve_cog_signed_spec(set(), heads = 4) == (False, None)
+    assert resolve_cog_signed_spec([False] * 4, heads = 4) == (False, None)
+    assert resolve_cog_signed_spec([True] * 4, heads = 4) == (True, None)
+    assert resolve_cog_signed_spec({0, 1, 2, 3}, heads = 4) == (True, None)
+    assert resolve_cog_signed_spec(torch.zeros(4, dtype = torch.bool), heads = 4) == (False, None)
+    assert resolve_cog_signed_spec(torch.ones(4, dtype = torch.bool), heads = 4) == (True, None)
+
+    expected = torch.tensor([True, False, True, False])
+    for spec in ([0, 2], {0, 2}, [True, False, True, False], expected):
+        enabled, mask = resolve_cog_signed_spec(spec, heads = 4)
+        assert enabled and torch.equal(mask, expected)
+
+    enabled, mask = resolve_cog_signed_spec(2, heads = 4)
+    assert enabled and torch.equal(mask, torch.tensor([True, True, False, False]))
+
+    assert not has_cog_signed(False) and not has_cog_signed(0) and not has_cog_signed([False, False])
+    assert has_cog_signed(2) and has_cog_signed([0, 2]) and has_cog_signed(expected)
+
+    for bad in (-1, 5, [0, 0], [0, 4], [-1], [True, False], [0, True], 'bad', torch.tensor([1, 0])):
+        with pytest.raises(AssertionError):
+            resolve_cog_signed_spec(bad, heads = 4)
 
 @param('per_token_latents', (False, True))
 @param('dec_head_depth', (0, 4))
@@ -3211,11 +3289,11 @@ def test_ttt_equivalency(use_custom_loss, ttt_use_muon, episodic_mem_len):
     from x_transformers.xl_autoregressive_wrapper import XLAutoregressiveWrapper, TTTModuleWrapper, TTTMetaLearningTargetKLLoss
 
     model = TransformerWrapper(
-        num_tokens = 256,
-        max_seq_len = 512,
-        max_mem_len = 512,
+        num_tokens = 128,
+        max_seq_len = 64,
+        max_mem_len = 64,
         attn_layers = Decoder(
-            dim = 256,
+            dim = 128,
             depth = 2,
             heads = 4
         )
@@ -3233,7 +3311,7 @@ def test_ttt_equivalency(use_custom_loss, ttt_use_muon, episodic_mem_len):
     ttt_next_latent_loss = use_custom_loss == 'next_latent'
 
     if use_custom_loss == 'kl':
-        custom_loss = TTTMetaLearningTargetKLLoss(dim = 256, num_classes = 256)
+        custom_loss = TTTMetaLearningTargetKLLoss(dim = 128, num_classes = 128)
 
     ttt_module_paths = ('attn_layers.layers.0.1.to_v',)
     if episodic_mem_len > 0:
@@ -3253,7 +3331,7 @@ def test_ttt_equivalency(use_custom_loss, ttt_use_muon, episodic_mem_len):
 
     # longer sequence to trigger inner ttt gradient updates
 
-    x = torch.randint(0, 256, (2, 1025))
+    x = torch.randint(0, 128, (2, 129))
 
     loss_base = wrapper_base(x)
     loss_ttt = wrapper_ttt(x)
@@ -4282,17 +4360,17 @@ def test_discover():
 @param('depth_scale_residual', (False, True, 0.5))
 def test_depth_scale_residual(depth_scale_residual):
     model = TransformerWrapper(
-        num_tokens = 256,
-        max_seq_len = 1024,
+        num_tokens = 128,
+        max_seq_len = 32,
         attn_layers = Decoder(
-            dim = 512,
+            dim = 64,
             depth = 4,
-            heads = 8,
+            heads = 4,
             depth_scale_residual = depth_scale_residual
         )
     )
 
-    x = torch.randint(0, 256, (2, 1024))
+    x = torch.randint(0, 128, (2, 32))
     logits = model(x)
     logits.sum().backward()
 
@@ -4918,7 +4996,7 @@ def test_custom_value_preconditioner():
     assert_all_grads_finite(p.alpha for p in preconds)
 
 def test_custom_flash_fn(monkeypatch):
-    import x_transformers.mps_flash as mps_flash_mod
+    import x_transformers.attend.mps_flash as mps_flash_mod
     from x_transformers import Attend, tri_dao_flash_attn, mps_flash_attention
 
     calls = []
@@ -5070,6 +5148,7 @@ def test_cached_inference_past_max_seq_len_and_chunk_boundaries():
     with torch.no_grad():
         assert torch.isfinite(qkvo_model(torch.randint(0, 32, (2, 12)))).all()
 
+@param('fp64', (False, True))
 @param('head_kwargs', (
     dict(euclidean_logits = True),
     dict(euclidean_logits = True, logits_head_kwargs = dict(squared = True)),
@@ -5077,8 +5156,9 @@ def test_cached_inference_past_max_seq_len_and_chunk_boundaries():
     dict(minkowski_logits = True),
     dict(minkowski_logits = True, logits_head_kwargs = dict(curvature = 4., learned_curvature = True)),
     dict(minkowski_logits = True, logits_head_kwargs = dict(curvature = 4., squared = True)),
+    dict(minkowski_logits = True, logits_head_kwargs = dict(curvature = 1., antipodal = True, learned_curvature = True)),
 ))
-def test_euclidean_and_minkowski_logits(head_kwargs):
+def test_euclidean_and_minkowski_logits(head_kwargs, fp64):
     from x_transformers import EuclideanLinear, MinkowskiLinear
 
     model = TransformerWrapper(
@@ -5088,35 +5168,54 @@ def test_euclidean_and_minkowski_logits(head_kwargs):
         **head_kwargs
     )
 
+    if fp64:
+        model.token_emb.double()
+        model.to_logits.double()
+
     x = torch.randint(0, 64, (2, 10))
     logits = model(x)
     assert logits.shape == (2, 10, 64)
     assert torch.isfinite(logits).all()
 
     logits.sum().backward()
+    if fp64:
+        assert model.token_emb.emb.weight.grad.dtype == torch.float64
     assert_all_grads_finite(model)
 
     # verify MinkowskiLinear smoothly converges to EuclideanLinear as c -> 0+
 
-    euc = EuclideanLinear(32, 16)
-    mink = MinkowskiLinear(32, 16, curvature = 1e-5, curvature_eps = 1e-8)
+    dtype = torch.float64 if fp64 else torch.float32
+    euc = EuclideanLinear(32, 16).to(dtype)
+    mink = MinkowskiLinear(32, 16, curvature = 1e-5, curvature_eps = 1e-8).to(dtype)
     with torch.no_grad():
         mink.weight.copy_(euc.weight)
         mink.scale.copy_(euc.scale)
 
-    h = torch.randn(4, 32)
-    assert torch.allclose(mink(h), euc(h), atol = 1e-4, rtol = 1e-4)
+    h = torch.randn(4, 32, dtype = dtype)
+    out = mink(h)
+    assert out.dtype == dtype and torch.allclose(out, euc(h), atol = 1e-4, rtol = 1e-4)
 
-def test_minkowski_embedding_maps():
+@param('dtype', (torch.float32, torch.float64))
+def test_minkowski_embedding_maps(dtype):
     from x_transformers import EuclideanEmbedding, MinkowskiEmbedding
     from x_transformers.spaces import expmap_0_spatial, logmap_0_spatial
 
-    tangent = torch.randn(4, 32) * 0.5
-    assert torch.allclose(logmap_0_spatial(expmap_0_spatial(tangent, 2.0), 2.0), tangent, atol = 1e-5, rtol = 1e-5)
+    tangent = torch.randn(4, 32, dtype = dtype) * 0.5
+    recovered = logmap_0_spatial(expmap_0_spatial(tangent, 2.0), 2.0)
+    assert recovered.dtype == dtype and torch.allclose(recovered, tangent, atol = 1e-5, rtol = 1e-5)
+
+    # exact Euclidean identity & finite curvature gradient at c = 0
+    for fn in (expmap_0_spatial, logmap_0_spatial):
+        t_in = tangent.clone().requires_grad_(True)
+        c_zero = torch.tensor(0., dtype = dtype, requires_grad = True)
+        mapped = fn(t_in, c_zero)
+        assert mapped.dtype == dtype and torch.allclose(mapped, t_in, atol = 1e-6)
+        mapped.square().sum().backward()
+        assert_all_grads_finite((t_in, c_zero))
 
     for mode in ('expmap', 'logmap'):
-        euc_emb = EuclideanEmbedding(32, 16)
-        mink_emb = MinkowskiEmbedding(32, 16, mode = mode, curvature = 1e-5, curvature_eps = 1e-8)
+        euc_emb = EuclideanEmbedding(32, 16).to(dtype)
+        mink_emb = MinkowskiEmbedding(32, 16, mode = mode, curvature = 1e-5, curvature_eps = 1e-8).to(dtype)
         with torch.no_grad():
             mink_emb.emb.weight.copy_(euc_emb.emb.weight)
 
@@ -5401,6 +5500,7 @@ def test_distance_backends_and_parity(monkeypatch):
         antipodal_euclidean_sim,
         minkowski_dist,
         minkowski_sim,
+        antipodal_minkowski_sim,
         get_distance_backend,
         set_distance_backend,
         use_distance_backend,
@@ -5457,6 +5557,18 @@ def test_distance_backends_and_parity(monkeypatch):
     antipodal64 = ((xa_sq + wa_sq + 2. * dot64).clamp(min = 0.) + 1e-6).sqrt() - ((xa_sq + wa_sq - 2. * dot64).clamp(min = 0.) + 1e-6).sqrt()
     antipodal64.backward(g64)
 
+    xm64 = x_cpu.double().requires_grad_(True)
+    wm64 = w_cpu.double().requires_grad_(True)
+    cm64 = torch.tensor(1.5, dtype = torch.float64, requires_grad = True)
+    xm_sq = reduce(xm64.square(), '... d -> ... 1', 'sum')
+    wm_sq = reduce(wm64.square(), 'n d -> n', 'sum')
+    hypm64 = minkowski_hyp_term(xm_sq, wm_sq, cm64)
+    dotm64 = F.linear(xm64, wm64)
+    dp64 = ((2. * (hypm64 + dotm64)).clamp(min = 0.) + 1e-6).sqrt()
+    dm64 = ((2. * (hypm64 - dotm64)).clamp(min = 0.) + 1e-6).sqrt()
+    antipodal_mink64 = dp64 * asinh_over_x(0.5 * cm64.sqrt() * dp64) - dm64 * asinh_over_x(0.5 * cm64.sqrt() * dm64)
+    antipodal_mink64.backward(g64)
+
     for dev in devices:
         backends = ['torch', 'cpu']
         if dev.type == 'mps':
@@ -5476,8 +5588,11 @@ def test_distance_backends_and_parity(monkeypatch):
             assert torch.allclose(out.detach().cpu(), out64.detach().float(), atol = 2e-4, rtol = 2e-4)
             assert torch.allclose(x.grad.cpu(), x64.grad.float(), atol = 2e-4, rtol = 2e-4)
             assert torch.allclose(w.grad.cpu(), w64.grad.float(), atol = 2e-4, rtol = 2e-4)
-            if bk in ('mps', 'triton'):
-                assert torch.allclose(c.grad.cpu(), c64.grad.float(), atol = 1e-4, rtol = 1e-4)
+            assert torch.allclose(c.grad.cpu(), c64.grad.float(), atol = 2e-4, rtol = 2e-4)
+
+            c_zero_d = torch.tensor(0., device = dev, requires_grad = True)
+            minkowski_dist(x.detach(), w.detach(), c_zero_d, squared = False, backend = bk).mul(g64.float().to(dev)).sum().backward()
+            assert torch.isfinite(c_zero_d.grad) and c_zero_d.grad.abs() > 0
 
             mink_sq = minkowski_dist(x.detach(), w.detach(), 1.5, squared = True, backend = bk)
             assert torch.allclose(mink_sq.cpu(), d2_64.detach().float(), atol = 2e-4, rtol = 2e-4)
@@ -5493,6 +5608,22 @@ def test_distance_backends_and_parity(monkeypatch):
             assert torch.allclose(anti.detach().cpu(), antipodal64.detach().float(), atol = 2e-4, rtol = 2e-4)
             assert torch.allclose(xa.grad.cpu(), xa64.grad.float(), atol = 2e-4, rtol = 2e-4)
             assert torch.allclose(wa.grad.cpu(), wa64.grad.float(), atol = 2e-4, rtol = 2e-4)
+
+            xm = x_cpu.clone().to(dev).requires_grad_(True)
+            wm = w_cpu.clone().to(dev).requires_grad_(True)
+            cm = torch.tensor(1.5, device = dev, requires_grad = True)
+            anti_m = antipodal_minkowski_sim(xm, wm, cm, backend = bk)
+            anti_m.backward(g64.float().to(dev))
+            assert torch.allclose(anti_m.detach().cpu(), antipodal_mink64.detach().float(), atol = 2e-4, rtol = 2e-4)
+            assert torch.allclose(xm.grad.cpu(), xm64.grad.float(), atol = 2e-4, rtol = 2e-4)
+            assert torch.allclose(wm.grad.cpu(), wm64.grad.float(), atol = 2e-4, rtol = 2e-4)
+            assert torch.allclose(cm.grad.cpu(), cm64.grad.float(), atol = 2e-4, rtol = 2e-4)
+
+            c_zero_a = torch.tensor(0., device = dev, requires_grad = True)
+            anti_m_zero = antipodal_minkowski_sim(xm.detach(), wm.detach(), c_zero_a, backend = bk)
+            assert torch.allclose(anti_m_zero, antipodal_euclidean_sim(xm.detach(), wm.detach(), backend = bk), atol = 1e-4, rtol = 1e-4)
+            anti_m_zero.mul(g64.float().to(dev)).sum().backward()
+            assert torch.isfinite(c_zero_a.grad) and c_zero_a.grad.abs() > 0
 
             q = q_cpu.clone().to(dev).requires_grad_(True)
             k = k_cpu.clone().to(dev).requires_grad_(True)
@@ -5526,3 +5657,103 @@ def test_distance_backends_and_parity(monkeypatch):
 
     dot, q_sq, k_sq = qk_dot_and_norms(q_cpu, k_cpu)
     assert dot.shape == (2, 4, 10, 10) and q_sq.shape == (2, 4, 10, 1) and k_sq.shape == (2, 4, 1, 10)
+
+def test_custom_final_norm_with_hyperbolic():
+    from x_transformers import RMSNorm
+    from x_transformers.spaces import compute_dtype, inv_softplus
+
+    class RadialRMSNorm(Module):
+        def __init__(self, dim, unit_offset = False):
+            super().__init__()
+            self.dim = dim
+            self.rmsnorm = RMSNorm(dim, unit_offset = unit_offset)
+            self.to_radius = nn.Linear(dim + 1, 1)
+            nn.init.zeros_(self.to_radius.weight)
+            nn.init.constant_(self.to_radius.bias, inv_softplus(1.))
+
+        def forward(self, x):
+            h_dir = self.rmsnorm(x)
+            rms = (reduce(x.to(compute_dtype(x)).square(), '... d -> ... 1', 'mean') + 1e-12).sqrt()
+            feat = torch.cat((h_dir * (self.dim ** -0.5), rms.log1p().to(x.dtype)), dim = -1)
+            return h_dir * F.softplus(self.to_radius(feat))
+
+    # module instance or callable
+
+    for fn_arg in (RadialRMSNorm(32), RadialRMSNorm):
+        model = TransformerWrapper(
+            num_tokens = 64,
+            max_seq_len = 16,
+            attn_layers = Decoder(dim = 32, depth = 2, heads = 4, use_rmsnorm = True, rotary_pos_emb = True, final_norm = fn_arg),
+            minkowski_embed = True,
+            tie_embedding = True
+        )
+        assert isinstance(model.attn_layers.final_norm, RadialRMSNorm)
+        logits = model(torch.randint(0, 64, (2, 8)))
+        assert logits.shape == (2, 8, 64) and torch.isfinite(logits).all()
+        logits.sum().backward()
+        assert_all_grads_finite(model)
+
+    # XTransformer & adaptive norm
+
+    xt = XTransformer(
+        dim = 32,
+        enc_num_tokens = 64, enc_depth = 1, enc_heads = 4, enc_max_seq_len = 16,
+        dec_num_tokens = 64, dec_depth = 1, dec_heads = 4, dec_max_seq_len = 16,
+        dec_minkowski_embed = True, dec_tie_embedding = True, dec_final_norm = RadialRMSNorm(32)
+    )
+    assert isinstance(xt.decoder.net.attn_layers.final_norm, RadialRMSNorm)
+    xt(torch.randint(0, 64, (2, 8)), torch.randint(0, 64, (2, 8))).backward()
+    assert_all_grads_finite(xt)
+
+    cond_dec = Decoder(dim = 32, depth = 1, heads = 4, use_adaptive_rmsnorm = True, dim_condition = 16, final_norm = RadialRMSNorm(32))
+    out = cond_dec(torch.randn(2, 6, 32), condition = torch.randn(2, 16))
+    assert out.shape == (2, 6, 32) and torch.isfinite(out).all()
+
+@param('wrapper_type', ('xl', 'full_bandwidth'))
+@param('seq_len', (6, 32))
+def test_generate_pads_after_eos(wrapper_type, seq_len):
+    from x_transformers.xl_autoregressive_wrapper import XLAutoregressiveWrapper
+    from x_transformers.full_bandwidth import FullBandwidth
+
+    torch.manual_seed(0)
+
+    eos_token, pad_value = 7, 0
+
+    model = TransformerWrapper(
+        num_tokens = 8,
+        max_seq_len = 64,
+        tie_embedding = True,
+        post_emb_norm = True,
+        attn_layers = Decoder(
+            dim = 32,
+            depth = 1,
+            heads = 2,
+            rotary_pos_emb = True,
+            depth_scale_residual = True
+        )
+    )
+
+    wrapper_klass = XLAutoregressiveWrapper if wrapper_type == 'xl' else FullBandwidth
+    wrapper = wrapper_klass(model, pad_value = pad_value)
+
+    # an eos token in the prompt does not end the generation
+
+    prompts = torch.tensor([[eos_token, 1, 2, 3]] * 4)
+
+    generate = with_seed(1)(wrapper.generate)
+    generate_kwargs = dict(filter_logits_fn = lambda logits: logits)
+
+    out = generate(prompts, seq_len, **generate_kwargs)
+    eos_out = generate(prompts, seq_len, eos_token = eos_token, **generate_kwargs)
+
+    # tokens up to the first eos are kept, the rest is padded, and decoding stops once every sequence has ended
+
+    lens = [seq.index(eos_token) + 1 if eos_token in seq else seq_len for seq in out.tolist()]
+    assert len(set(lens)) > 1
+
+    expected = out[:, :max(lens)]
+
+    for seq, seq_len in zip(expected, lens):
+        seq[seq_len:] = pad_value
+
+    assert torch.equal(eos_out, expected)

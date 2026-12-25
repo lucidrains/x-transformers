@@ -11,14 +11,14 @@ from einops import rearrange, einsum
 from torch_einops_utils import safe_cat
 from torch_einops_utils.shape import shape, size, is_shape
 
-from x_transformers.attend import Attend, Intermediates, exists, default, inspect_fn_params
-from x_transformers.mps_flash import (
+from x_transformers.attend.attend import Attend, Intermediates, exists, default, inspect_fn_params
+from x_transformers.attend.mps_flash import (
     can_use_mps_lucid,
     mps_flash_attention,
     mps_lucid_decode,
     mps_lucid_precondition
 )
-from x_transformers.triton_flash import (
+from x_transformers.attend.triton_flash import (
     can_use_triton_lucid,
     triton_flash_attention,
     triton_lucid_decode,
@@ -88,6 +88,20 @@ def call_preconditioner(
 
 # blocked triangular solver (bounded memory fallback for long cpu / cuda sequences)
 
+class ContiguousGrad(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: Tensor) -> Tensor:
+        return x
+
+    @staticmethod
+    def backward(ctx, grad: Tensor) -> Tensor:
+        return grad.contiguous()
+
+def solve_triangular(a: Tensor, b: Tensor, *, upper: bool) -> Tensor:
+    # mps solve_triangular misreads non-contiguous inputs and grads
+    out = torch.linalg.solve_triangular(a.contiguous(), b.contiguous(), upper = upper, unitriangular = True)
+    return ContiguousGrad.apply(out) if (out.device.type == 'mps' and out.requires_grad) else out
+
 def block_tril_solve(
     norm_keys: Tensor,
     rhs_all: Tensor,
@@ -119,7 +133,7 @@ def block_tril_solve(
         diag_beta = beta[..., row_start:row_end] if exists(beta) else None
 
         diag = torch.eye(row_end - row_start, device = norm_keys.device) + gate_by_beta(diag_kernel, diag_beta, upper = upper)
-        out[..., row_start:row_end, :] = torch.linalg.solve_triangular(diag, rhs, upper = upper, unitriangular = True)
+        out[..., row_start:row_end, :] = solve_triangular(diag, rhs, upper = upper)
 
     return out
 
@@ -242,7 +256,7 @@ def lucid_precondition_torch(
 
     precond_mat = torch.eye(seq_len, device = keys.device) + off_diag
     rhs = values.float() * rearrange(beta.float(), 'b h n -> b h n 1') if exists(beta) else values.float()
-    precond = torch.linalg.solve_triangular(precond_mat, rhs, upper = False, unitriangular = True)
+    precond = solve_triangular(precond_mat, rhs, upper = False)
 
     if exists(key_mask):
         precond = precond * row_mask
