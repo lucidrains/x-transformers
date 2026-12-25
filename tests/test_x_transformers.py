@@ -5685,3 +5685,52 @@ def test_custom_final_norm_with_hyperbolic():
     cond_dec = Decoder(dim = 32, depth = 1, heads = 4, use_adaptive_rmsnorm = True, dim_condition = 16, final_norm = RadialRMSNorm(32))
     out = cond_dec(torch.randn(2, 6, 32), condition = torch.randn(2, 16))
     assert out.shape == (2, 6, 32) and torch.isfinite(out).all()
+
+@param('wrapper_type', ('xl', 'full_bandwidth'))
+@param('seq_len', (6, 32))
+def test_generate_pads_after_eos(wrapper_type, seq_len):
+    from x_transformers.xl_autoregressive_wrapper import XLAutoregressiveWrapper
+    from x_transformers.full_bandwidth import FullBandwidth
+
+    torch.manual_seed(0)
+
+    eos_token, pad_value = 7, 0
+
+    model = TransformerWrapper(
+        num_tokens = 8,
+        max_seq_len = 64,
+        tie_embedding = True,
+        post_emb_norm = True,
+        attn_layers = Decoder(
+            dim = 32,
+            depth = 1,
+            heads = 2,
+            rotary_pos_emb = True,
+            depth_scale_residual = True
+        )
+    )
+
+    wrapper_klass = XLAutoregressiveWrapper if wrapper_type == 'xl' else FullBandwidth
+    wrapper = wrapper_klass(model, pad_value = pad_value)
+
+    # an eos token in the prompt does not end the generation
+
+    prompts = torch.tensor([[eos_token, 1, 2, 3]] * 4)
+
+    generate = with_seed(1)(wrapper.generate)
+    generate_kwargs = dict(filter_logits_fn = lambda logits: logits)
+
+    out = generate(prompts, seq_len, **generate_kwargs)
+    eos_out = generate(prompts, seq_len, eos_token = eos_token, **generate_kwargs)
+
+    # tokens up to the first eos are kept, the rest is padded, and decoding stops once every sequence has ended
+
+    lens = [seq.index(eos_token) + 1 if eos_token in seq else seq_len for seq in out.tolist()]
+    assert len(set(lens)) > 1
+
+    expected = out[:, :max(lens)]
+
+    for seq, seq_len in zip(expected, lens):
+        seq[seq_len:] = pad_value
+
+    assert torch.equal(eos_out, expected)
