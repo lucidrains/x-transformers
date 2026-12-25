@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
 from functools import partial
 import math
 from math import ceil
@@ -469,81 +470,84 @@ class AutoregressiveWrapper(Module):
 
             amateur_model = tuple(module.net if isinstance(module, AutoregressiveWrapper) else module for module in amateur_model)
 
-            for module in amateur_model:
-                module.eval()
-
-        # sampling up to seq_len
-
-        for _ in range(seq_len):
-
-            x = out
-
-            if restrict_to_max_seq_len:
-                max_len_exceeded = out.shape[-1] > max_seq_len
-
-                assert not (cache_kv and max_len_exceeded and not self.net.can_cache_kv_outside_max_seq_len), 'the network cannot use cached key values when decoding outside the max sequence length. most likely because you are using absolute positional embedding. you can switch to rotary embeddings to resolve this issue'
-
-                x = out[:, -max_seq_len:]
-
-                if exists(cache):
-                    for inter in cache.attn_intermediates:
-                        if inter.layer_type == 'a':
-                            inter.cached_kv = [t[..., -(max_seq_len - 1):, :] for t in inter.cached_kv]
-
-            logits, new_cache = self.net(
-                x,
-                return_intermediates = True,
-                cache = cache,
-                seq_start_pos = seq_start_pos,
-                **kwargs
-            )
-
-            if cache_kv and self.net.can_cache_kv:
-                cache = new_cache
-
-            logits = logits[:, -1]
-
-            # handle contrastive decoding, Li et al.
-            # https://arxiv.org/abs/2210.15097
-
+        with ExitStack() as restore_modes:
             if exists(amateur_model):
-                for i, (amateur, amateur_cache, amateur_contrastive_decode_kwargs) in enumerate(zip(amateur_model, amateur_caches, contrastive_decode_kwargs)):
-                    amateur_logits, next_amateur_cache = amateur(
-                        x,
-                        return_intermediates = True,
-                        cache = amateur_cache,
-                        seq_start_pos = seq_start_pos,
-                        **kwargs
-                    )
+                for module in amateur_model:
+                    restore_modes.callback(module.train, module.training)
+                    module.eval()
 
-                    amateur_logits = amateur_logits[:, -1]
+            # sampling up to seq_len
 
-                    assert amateur_logits.shape == logits.shape, 'logits dimension are not the same between amateur and expert model'
-                    logits = contrastive_decode_fn(logits, amateur_logits, **amateur_contrastive_decode_kwargs)
+            for _ in range(seq_len):
 
-                    if cache_kv and amateur.can_cache_kv:
-                        amateur_caches[i] = next_amateur_cache
+                x = out
 
-            # filter by top_k, top_p (nucleus), top_a, or custom
+                if restrict_to_max_seq_len:
+                    max_len_exceeded = out.shape[-1] > max_seq_len
 
-            if greedy:
-                sample = logits.argmax(dim = -1, keepdim = True)
-            else:
-                filtered_logits = filter_logits_fn(logits, **filter_kwargs)
-                probs = F.softmax(filtered_logits / temperature, dim=-1)
-                sample = torch.multinomial(probs, 1)
+                    assert not (cache_kv and max_len_exceeded and not self.net.can_cache_kv_outside_max_seq_len), 'the network cannot use cached key values when decoding outside the max sequence length. most likely because you are using absolute positional embedding. you can switch to rotary embeddings to resolve this issue'
 
-            # concat sample
+                    x = out[:, -max_seq_len:]
 
-            out = torch.cat((out, sample), dim=-1)
+                    if exists(cache):
+                        for inter in cache.attn_intermediates:
+                            if inter.layer_type == 'a':
+                                inter.cached_kv = [t[..., -(max_seq_len - 1):, :] for t in inter.cached_kv]
 
-            if not exists(eos_token):
-                continue
+                logits, new_cache = self.net(
+                    x,
+                    return_intermediates = True,
+                    cache = cache,
+                    seq_start_pos = seq_start_pos,
+                    **kwargs
+                )
 
-            is_eos_tokens = (out == eos_token)
+                if cache_kv and self.net.can_cache_kv:
+                    cache = new_cache
 
-            if is_eos_tokens.any(dim = -1).all():
-                break
+                logits = logits[:, -1]
+
+                # handle contrastive decoding, Li et al.
+                # https://arxiv.org/abs/2210.15097
+
+                if exists(amateur_model):
+                    for i, (amateur, amateur_cache, amateur_contrastive_decode_kwargs) in enumerate(zip(amateur_model, amateur_caches, contrastive_decode_kwargs)):
+                        amateur_logits, next_amateur_cache = amateur(
+                            x,
+                            return_intermediates = True,
+                            cache = amateur_cache,
+                            seq_start_pos = seq_start_pos,
+                            **kwargs
+                        )
+
+                        amateur_logits = amateur_logits[:, -1]
+
+                        assert amateur_logits.shape == logits.shape, 'logits dimension are not the same between amateur and expert model'
+                        logits = contrastive_decode_fn(logits, amateur_logits, **amateur_contrastive_decode_kwargs)
+
+                        if cache_kv and amateur.can_cache_kv:
+                            amateur_caches[i] = next_amateur_cache
+
+                # filter by top_k, top_p (nucleus), top_a, or custom
+
+                if greedy:
+                    sample = logits.argmax(dim = -1, keepdim = True)
+                else:
+                    filtered_logits = filter_logits_fn(logits, **filter_kwargs)
+                    probs = F.softmax(filtered_logits / temperature, dim=-1)
+                    sample = torch.multinomial(probs, 1)
+
+                # concat sample
+
+                out = torch.cat((out, sample), dim=-1)
+
+                if not exists(eos_token):
+                    continue
+
+                is_eos_tokens = (out == eos_token)
+
+                if is_eos_tokens.any(dim = -1).all():
+                    break
 
         if exists(eos_token):
             # mask out everything after the eos tokens

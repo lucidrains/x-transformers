@@ -1900,18 +1900,31 @@ def test_contrastive_decoding(wrap_amateur):
 
     wrapper = AutoregressiveWrapper(create_model())
 
-    amateur = create_model()
-
-    if wrap_amateur:
-        amateur = AutoregressiveWrapper(amateur)
+    amateur_net = create_model()
+    amateur = AutoregressiveWrapper(amateur_net) if wrap_amateur else amateur_net
 
     prompts = torch.tensor([[1, 2, 3], [4, 5, 6]])
 
     cached = wrapper.generate(prompts, seq_len = 5, temperature = 0., amateur_model = amateur)
+    assert amateur_net.training
+
+    amateur.eval()
     uncached = wrapper.generate(prompts, seq_len = 5, temperature = 0., amateur_model = amateur, cache_kv = False)
+    assert not amateur_net.training
 
     assert cached.shape == (2, 5)
     assert torch.equal(cached, uncached)
+
+    def fail_forward(module, inputs):
+        assert not module.training
+        raise RuntimeError('forward failed')
+
+    amateur.train()
+    with amateur_net.register_forward_pre_hook(fail_forward):
+        with pytest.raises(RuntimeError, match = 'forward failed'):
+            wrapper.generate(prompts, seq_len = 1, amateur_model = amateur)
+
+    assert amateur_net.training
 
 
 @param('num_pooled_tokens', (1, 3))
