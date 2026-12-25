@@ -5734,3 +5734,37 @@ def test_generate_pads_after_eos(wrapper_type, seq_len):
         seq[seq_len:] = pad_value
 
     assert torch.equal(eos_out, expected)
+
+@param('flash', (True, False))
+@param('kv_heads', (None, 2))
+def test_mem_kv_with_value_dim_head(flash, kv_heads):
+    model = TransformerWrapper(
+        num_tokens = 20,
+        max_seq_len = 16,
+        attn_layers = Decoder(
+            dim = 32,
+            depth = 2,
+            heads = 4,
+            rotary_pos_emb = True,
+            attn_flash = flash,
+            attn_kv_heads = kv_heads,
+            attn_dim_head = 8,
+            attn_value_dim_head = 12,
+            attn_num_mem_kv = 3
+        )
+    )
+
+    model.eval()
+
+    x = torch.randint(0, 20, (2, 8))
+    logits = model(x)
+
+    assert logits.shape == (2, 8, 20)
+
+    # decoding one token at a time with the cache gives the same logits
+
+    _, cache = model(x[:, :4], return_intermediates = True)
+
+    for i in range(4, 8):
+        step_logits, cache = model(x[:, :i + 1], cache = cache, return_intermediates = True)
+        assert torch.allclose(step_logits[:, -1], logits[:, i], atol = 1e-5)
