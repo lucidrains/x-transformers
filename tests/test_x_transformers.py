@@ -18,6 +18,7 @@ from x_transformers.x_transformers import (
     LinearNoBias,
     AttentionLayers,
     Attention,
+    CoPE,
     Attend,
     RotaryEmbedding,
     apply_rotary_pos_emb,
@@ -159,7 +160,8 @@ def test_kv_cache():
 
     assert torch.allclose(next_logits[:, -1], next_logits_with_cache[:, -1], atol = 1e-5)
 
-def test_cope():
+@param('soft_onehot', (False, True))
+def test_cope(soft_onehot):
     model = TransformerWrapper(
         num_tokens = 256,
         max_seq_len = 1024,
@@ -167,12 +169,26 @@ def test_cope():
             dim = 8,
             depth = 2,
             heads = 4,
-            attn_use_cope = True
+            attn_use_cope = True,
+            attn_cope_soft_onehot_pos = soft_onehot
         )
     )
 
-    seq = torch.randint(0, 256, (1, 1024))
+    seq = torch.randint(0, 256, (1, 64 if soft_onehot else 1024))
     logits = model(seq)
+
+def test_cope_soft_onehot_matches_interpolation_at_integer_positions():
+    interpolated = CoPE(dim = 8, heads = 2, max_pos = 16)
+    soft = CoPE(dim = 8, heads = 2, max_pos = 16, soft_onehot = True)
+
+    with torch.no_grad():
+        interpolated.pos_emb.normal_()
+        soft.pos_emb.copy_(interpolated.pos_emb)
+
+    query = torch.randn(1, 2, 6, 8)
+    attn_logits = torch.full((1, 2, 6, 6), 50.) # gates of 1 give integer positions
+
+    assert torch.allclose(soft(query, attn_logits), interpolated(query, attn_logits))
 
 def test_adaptive_layernorm():
     model = TransformerWrapper(
