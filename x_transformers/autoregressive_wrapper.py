@@ -13,7 +13,7 @@ from torch.nn.utils.rnn import pad_sequence
 
 from einops import rearrange, repeat, pack, unpack
 
-from torch_einops_utils import masked_mean, pad_at_dim, lens_to_mask, cross_entropy, tree_map_tensor
+from torch_einops_utils import masked_mean, pad_at_dim, lens_to_mask, cross_entropy, tree_map_tensor, mask_after
 
 def exists(val):
     return val is not None
@@ -222,13 +222,6 @@ class AutoregressiveWrapper(Module):
         cache_kv = True,
         **kwargs
     ):
-        """Generate up to seq_len new tokens per beam.
-
-        A generated eos_token ends that beam. Its score includes eos but no
-        subsequent padding. Search stops once all retained beams have ended.
-        With return_beams_and_scores, a batch of prompts yields tokens of shape
-        (beams, batch, length) and cumulative log probabilities of shape (beams, batch).
-        """
         max_seq_len, greedy, device = self.max_seq_len, temperature == 0., prompts.device
 
         prompts, packed_shape = pack([prompts], '* n')
@@ -313,8 +306,7 @@ class AutoregressiveWrapper(Module):
 
             next_scores = log_probs.gather(-1, samples)
 
-            # keep a finished beam as a single candidate with unchanged score
-            # repeat eos internally so completion follows the beam through reordering
+            # finished beams only continue with eos at zero incremental score
 
             if exists(eos_token) and not is_first:
                 finished = out[:, -1:] == eos_token
@@ -351,12 +343,11 @@ class AutoregressiveWrapper(Module):
             out = torch.cat((out, samples), dim=-1)
 
             # sort by score and excise
-            # excise out the beams
 
             scores = rearrange(scores, '(b prev_beams) next_beams -> b (prev_beams next_beams)', b = batch)
             curr_num_beams = scores.shape[-1]
 
-            if curr_num_beams > beams:
+            if curr_num_beams > beams or (stochastic and not greedy and beams > 1):
                 scores, sort_indices = scores.sort(dim = -1, descending = True)
 
                 scores = scores[:, :beams]
@@ -368,7 +359,7 @@ class AutoregressiveWrapper(Module):
 
                 out = out[flattened_beam_indices]
 
-                if should_cache:
+                if should_cache and not is_first:
                     parent_beam_indices = flattened_beam_indices // beams
                     modify_cached_kv(cache, lambda t: t[parent_beam_indices], modify_seq_cond = True)
 
@@ -380,20 +371,19 @@ class AutoregressiveWrapper(Module):
         out = out[:, orig_seq_len:]
 
         if exists(eos_token):
-            # retain the first generated eos and pad subsequent copies
-            out = out.masked_fill((out == eos_token).cumsum(dim = -1) > 1, self.pad_value)
+            # mask out everything after the first generated eos token
+            out = out.masked_fill(~mask_after(out, eos_token), self.pad_value)
 
-        # select out the top beam
+        # reshape beams and scores
 
-        out = rearrange(out, '(b beams) seq -> b beams seq', b = batch)
+        out = rearrange(out, '(b beams) n -> beams b n', b = batch)
+        scores = rearrange(scores, '(b beams) -> beams b', b = batch)
 
-        out, = unpack(out, packed_shape, '* beams n') # prompt may have no batch dimension
+        out, = unpack(out, packed_shape, 'beams * n') # prompt may have no batch dimension
+        scores, = unpack(scores, packed_shape, 'beams *')
 
         if not return_beams_and_scores:
-            return out[..., 0, :]
-
-        scores = rearrange(scores, '(b beams) -> beams b', b = batch)
-        out = rearrange(out, 'b beams n -> beams b n')
+            return out[0]
 
         return out, scores
 
@@ -544,21 +534,14 @@ class AutoregressiveWrapper(Module):
 
             out = torch.cat((out, sample), dim=-1)
 
-            if not exists(eos_token):
-                continue
-
-            is_eos_tokens = (out == eos_token)
-
-            if is_eos_tokens.any(dim = -1).all():
+            if exists(eos_token) and (out[:, t:] == eos_token).any(dim = -1).all():
                 break
 
-        if exists(eos_token):
-            # mask out everything after the eos tokens
-            shifted_is_eos_tokens = F.pad(is_eos_tokens, (1, -1))
-            mask = shifted_is_eos_tokens.float().cumsum(dim = -1) >= 1
-            out = out.masked_fill(mask, self.pad_value)
-
         out = out[:, t:]
+
+        if exists(eos_token) and out.shape[-1] > 0:
+            # mask out everything after the first generated eos token
+            out = out.masked_fill(~mask_after(out, eos_token), self.pad_value)
 
         out, = unpack(out, ps, '* n')
 

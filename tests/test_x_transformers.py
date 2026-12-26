@@ -1731,71 +1731,50 @@ def test_beam_search(stochastic):
     assert beams.shape == (4, 2, 10)
     assert scores.shape == (4, 2)
 
-@param('seq_len', (2, 8))
-@param('stochastic', (False, True))
-def test_beam_search_eos(seq_len, stochastic):
-    from x_transformers import AutoregressiveWrapper
+    # unbatched prompt + single-step sorting
+
+    single_beams, single_scores = wrapper.beam_search(x[0, :1], 1, beams = 4, return_beams_and_scores = True, stochastic = stochastic)
+
+    assert single_beams.shape == (4, 1) and single_scores.shape == (4,)
+    assert (single_scores[:-1] >= single_scores[1:]).all()
+
+    # eos completion, score preservation, prompt-eos immunity, and early stopping
+
+    probs = torch.tensor([[0.05, 0.45, 0.49, 0.01], [0.60, 0.01, 0.38, 0.01], [0.30, 0.68, 0.01, 0.01], [0.25] * 4])
 
     class TransitionModel(Module):
-        max_seq_len = 16
-        can_cache_kv = False
-        add_continuous_pred_head = False
-
+        max_seq_len, can_cache_kv, add_continuous_pred_head = 16, False, False
         def forward(self, x, **kwargs):
-            probs = torch.tensor([
-                [0.05, 0.45, 0.49, 0.01],
-                [0.60, 0.01, 0.38, 0.01],
-                [0.30, 0.68, 0.01, 0.01],
-                [0.25, 0.25, 0.25, 0.25]
-            ])
             return probs[x].log(), None
 
-    wrapper = AutoregressiveWrapper(TransitionModel(), pad_value = 3)
-
-    # eos in the prompt does not count. the second batch item finishes before the first
-
+    eos_wrapper = AutoregressiveWrapper(TransitionModel(), pad_value = 3)
     prompts = torch.tensor([[0, 1], [0, 2]])
-    beams, scores = wrapper.beam_search(
-        prompts, seq_len, beams = 2, eos_token = 0,
-        stochastic = stochastic, filter_logits_fn = 'top_k', filter_kwargs = dict(k = 2),
-        return_beams_and_scores = True
-    )
-
     expected = torch.tensor([[[0, 3, 3], [1, 0, 3]], [[2, 1, 0], [0, 3, 3]]])
-    assert torch.equal(beams, expected[..., :seq_len])
 
-    # a finished beam keeps its score and occupies just one slot
+    for seq_len in (2, 8):
+        eos_beams, eos_scores = eos_wrapper.beam_search(
+            prompts, seq_len, beams = 2, eos_token = 0,
+            stochastic = stochastic, filter_logits_fn = 'top_k', filter_kwargs = dict(k = 2),
+            return_beams_and_scores = True
+        )
+        second = 0.38 * 0.68 * (0.60 if seq_len > 2 else 1.)
+        assert torch.equal(eos_beams, expected[..., :seq_len])
+        assert torch.allclose(eos_scores, torch.tensor([[0.60, 0.68 * 0.60], [second, 0.30]]).log())
 
-    second = 0.38 * 0.68 * (0.60 if seq_len > 2 else 1.)
-    torch.testing.assert_close(scores, torch.tensor([[0.60, 0.68 * 0.60], [second, 0.30]]).log())
+    if stochastic:
+        st_beams, st_scores = eos_wrapper.beam_search(prompts, 5, beams = 2, eos_token = 0, stochastic = True, return_beams_and_scores = True)
+        assert (st_scores[0] >= st_scores[1]).all()
+        for b in range(2):
+            for k in range(2):
+                seq = st_beams[k, b].tolist()
+                end = seq.index(0) + 1 if 0 in seq else len(seq)
+                assert all(tok == 3 for tok in seq[end:])
+                states = [prompts[b, -1].item(), *seq[:end]]
+                expected_score = sum(probs[s, t].log().item() for s, t in zip(states, states[1:]))
+                assert torch.isclose(st_scores[k, b], torch.tensor(expected_score))
 
-def test_beam_search_eos_cache_parity():
-    from x_transformers import AutoregressiveWrapper
-
-    torch.manual_seed(0)
-    model = TransformerWrapper(
-        num_tokens = 11,
-        max_seq_len = 16,
-        attn_layers = Decoder(dim = 16, depth = 2, heads = 2, rotary_pos_emb = True)
-    ).eval()
-
-    prompts = torch.tensor([[1, 2, 3], [4, 5, 6]])
-    first = model(prompts)[0, -1].log_softmax(dim = -1)
-    eos_token = first.argmax().item()
-    wrapper = AutoregressiveWrapper(model, pad_value = 10)
-    kwargs = dict(seq_len = 5, beams = 3, eos_token = eos_token)
-
-    beams, scores = wrapper.beam_search(prompts, cache_kv = True, return_beams_and_scores = True, **kwargs)
-    uncached, uncached_scores = wrapper.beam_search(prompts, cache_kv = False, return_beams_and_scores = True, **kwargs)
-
-    assert torch.equal(beams, uncached)
-    torch.testing.assert_close(scores, uncached_scores)
-    assert torch.equal(wrapper.beam_search(prompts, **kwargs), beams[0])
-    assert beams[0, 0, 0] == eos_token
-    assert (beams[0, 0, 1:] == wrapper.pad_value).all()
-    torch.testing.assert_close(scores[0, 0], first[eos_token])
-
-def test_beam_search_kv_cache_parity():
+@param('use_eos', (False, True))
+def test_beam_search_kv_cache_parity(use_eos):
     from x_transformers import TransformerWrapper, Decoder, AutoregressiveWrapper
 
     torch.manual_seed(0)
@@ -1809,40 +1788,29 @@ def test_beam_search_kv_cache_parity():
             heads = 2,
             rotary_pos_emb = True
         )
-    )
+    ).eval()
 
-    wrapper = AutoregressiveWrapper(model)
+    wrapper = AutoregressiveWrapper(model, pad_value = 10)
     prompts = torch.tensor([[1, 2, 3], [4, 5, 6]])
 
-    uncached_beams, uncached_scores = wrapper.beam_search(
-        prompts,
-        seq_len = 5,
-        beams = 3,
-        cache_kv = False,
-        return_beams_and_scores = True
-    )
+    first_log_probs = model(prompts)[0, -1].log_softmax(dim = -1)
+    eos_token = first_log_probs.argmax().item() if use_eos else None
+    kwargs = dict(seq_len = 5, beams = 3, eos_token = eos_token)
 
-    cached_beams, cached_scores = wrapper.beam_search(
-        prompts,
-        seq_len = 5,
-        beams = 3,
-        cache_kv = True,
-        return_beams_and_scores = True
-    )
+    uncached_beams, uncached_scores = wrapper.beam_search(prompts, cache_kv = False, return_beams_and_scores = True, **kwargs)
+    cached_beams, cached_scores = wrapper.beam_search(prompts, cache_kv = True, return_beams_and_scores = True, **kwargs)
+    unrestricted_beams, unrestricted_scores = wrapper.beam_search(prompts, restrict_to_max_seq_len = False, return_beams_and_scores = True, **kwargs)
 
     assert torch.equal(cached_beams, uncached_beams)
     assert torch.allclose(cached_scores, uncached_scores, atol = 1e-5)
 
-    unrestricted_beams, unrestricted_scores = wrapper.beam_search(
-        prompts,
-        seq_len = 5,
-        beams = 3,
-        restrict_to_max_seq_len = False,
-        return_beams_and_scores = True
-    )
-
     assert torch.equal(unrestricted_beams, uncached_beams)
     assert torch.allclose(unrestricted_scores, uncached_scores, atol = 1e-5)
+
+    if use_eos:
+        assert torch.equal(wrapper.beam_search(prompts, **kwargs), cached_beams[0])
+        assert cached_beams[0, 0, 0] == eos_token and (cached_beams[0, 0, 1:] == wrapper.pad_value).all()
+        assert torch.allclose(cached_scores[0, 0], first_log_probs[eos_token], atol = 1e-5)
 
 @param('cache_kv', (False, True))
 @param('per_layer', (False, True))
@@ -5750,9 +5718,10 @@ def test_custom_final_norm_with_hyperbolic():
     out = cond_dec(torch.randn(2, 6, 32), condition = torch.randn(2, 16))
     assert out.shape == (2, 6, 32) and torch.isfinite(out).all()
 
-@param('wrapper_type', ('xl', 'full_bandwidth'))
+@param('wrapper_type', ('autoregressive', 'xl', 'full_bandwidth'))
 @param('seq_len', (6, 32))
 def test_generate_pads_after_eos(wrapper_type, seq_len):
+    from x_transformers import AutoregressiveWrapper
     from x_transformers.xl_autoregressive_wrapper import XLAutoregressiveWrapper
     from x_transformers.full_bandwidth import FullBandwidth
 
@@ -5774,7 +5743,11 @@ def test_generate_pads_after_eos(wrapper_type, seq_len):
         )
     )
 
-    wrapper_klass = XLAutoregressiveWrapper if wrapper_type == 'xl' else FullBandwidth
+    wrapper_klass = dict(
+        autoregressive = AutoregressiveWrapper,
+        xl = XLAutoregressiveWrapper,
+        full_bandwidth = FullBandwidth
+    )[wrapper_type]
     wrapper = wrapper_klass(model, pad_value = pad_value)
 
     # an eos token in the prompt does not end the generation
