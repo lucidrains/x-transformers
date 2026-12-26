@@ -1145,9 +1145,14 @@ class Attend(Module):
             and (exists(auto_backend) or 'gqa_mod_layout' in self.flash_fn_params)
         )
 
+        grouped_kv = 1 < kv_heads < heads and not (
+            self.flash or is_block_mask or self.l2_distance or self.l2_distance_antipodal
+            or exists(minkowski_curvature) or num_unrotated_kv > 0
+        )
+
         if kv_heads == 1:
             k, v = tuple(rearrange(t, 'b 1 n d -> b n d') for t in (k, v))
-        elif kv_heads < heads and not native_gqa:
+        elif kv_heads < heads and not (native_gqa or grouped_kv):
             k, v = tuple(repeat(t, 'b kvh n d -> b (r kvh) n d', r = heads // kv_heads) for t in (k, v))
 
         # handle flex attention BlockMask
@@ -1209,6 +1214,10 @@ class Attend(Module):
             sim = qk_antipodal_euclidean_sim(q, k)
         elif self.l2_distance:
             sim = -qk_l2_dist_squared(q, k)
+        elif grouped_kv:
+            grouped_q = rearrange(q, 'b (r h) i d -> b r h i d', h = kv_heads)
+            sim = einsum('b r h i d, b h j d -> b r h i j', grouped_q, k)
+            sim = rearrange(sim, 'b r h i j -> b (r h) i j')
         else:
             sim = einsum(f'b h i d, {kv_einsum_eq} -> b h i j', q, k)
 
@@ -1328,6 +1337,10 @@ class Attend(Module):
             v_prefix, v_content = v[..., :prefix, :], v[..., prefix:, :]
             value_prefix_out = einsum(f'b h i j, {kv_einsum_eq} -> b h i d', attn_prefix, v_prefix)
             out = einsum(f'b h i j, {kv_einsum_eq} -> b h i d', attn_content, v_content)
+        elif grouped_kv:
+            grouped_attn = rearrange(attn, 'b (r h) i j -> b r h i j', h = kv_heads)
+            out = einsum('b r h i j, b h j d -> b r h i d', grouped_attn, v)
+            out = rearrange(out, 'b r h i d -> b (r h) i d')
         else:
             out = einsum(f'b h i j, {kv_einsum_eq} -> b h i d', attn, v)
 

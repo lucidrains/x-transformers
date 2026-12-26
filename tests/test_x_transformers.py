@@ -41,6 +41,29 @@ def with_seed(seed):
         return inner
     return decorator
 
+@param('query_len', (1, 5))
+@param('metric', ('dot', 'l2', 'antipodal', 'minkowski'))
+def test_grouped_attention_matches_repeated_kv(query_len, metric):
+    attend = Attend(
+        heads = 6,
+        causal = True,
+        add_zero_kv = True,
+        l2_distance = metric in ('l2', 'antipodal'),
+        l2_distance_antipodal = metric == 'antipodal'
+    )
+    q = torch.randn(2, 6, query_len, 8, requires_grad = True)
+    k = torch.randn(2, 2, 9, 8, requires_grad = True)
+    v = torch.randn(2, 2, 9, 4, requires_grad = True)
+    kwargs = dict(mask = torch.rand(2, 9) > 0.5, minkowski_curvature = 0.5 if metric == 'minkowski' else None)
+
+    out, intermediate = attend(q, k, v, **kwargs)
+    expected, reference = attend(q, k.repeat(1, 3, 1, 1), v.repeat(1, 3, 1, 1), **kwargs)
+    torch.testing.assert_close(out, expected)
+    torch.testing.assert_close(intermediate.qk_similarities, reference.qk_similarities)
+    grad = torch.randn_like(out)
+    for observed, wanted in zip(torch.autograd.grad(out, (q, k, v), grad), torch.autograd.grad(expected, (q, k, v), grad)):
+        torch.testing.assert_close(observed, wanted)
+
 def assert_all_grads_finite(target):
     tensors = trainable_parameters(target) if isinstance(target, Module) else target
     assert all(exists(t.grad) and torch.isfinite(t.grad).all() for t in tensors)
