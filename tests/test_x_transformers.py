@@ -5884,6 +5884,8 @@ def test_qk_deltas_before_rope():
     ca_k = torch.randn(2, 2, 12, 4 * 64)
 
     with torch.no_grad():
+        baseline_out = model(tokens, context = ctx, context_pos = ctx_pos)
+
         full_out = model(
             tokens,
             context = ctx,
@@ -5893,6 +5895,14 @@ def test_qk_deltas_before_rope():
             cross_attn_q_deltas = ca_q,
             cross_attn_k_deltas = ca_k
         )
+
+        # each delta parameter alters the output relative to omitting it
+
+        assert not torch.allclose(full_out, baseline_out, atol = 1e-4)
+        assert not torch.allclose(full_out, model(tokens, context = ctx, context_pos = ctx_pos, self_attn_k_deltas = sa_k, cross_attn_q_deltas = ca_q, cross_attn_k_deltas = ca_k), atol = 1e-4)
+        assert not torch.allclose(full_out, model(tokens, context = ctx, context_pos = ctx_pos, self_attn_q_deltas = sa_q, cross_attn_q_deltas = ca_q, cross_attn_k_deltas = ca_k), atol = 1e-4)
+        assert not torch.allclose(full_out, model(tokens, context = ctx, context_pos = ctx_pos, self_attn_q_deltas = sa_q, self_attn_k_deltas = sa_k, cross_attn_k_deltas = ca_k), atol = 1e-4)
+        assert not torch.allclose(full_out, model(tokens, context = ctx, context_pos = ctx_pos, self_attn_q_deltas = sa_q, self_attn_k_deltas = sa_k, cross_attn_q_deltas = ca_q), atol = 1e-4)
 
         _, cache = model(
             tokens[:, :-1],
@@ -5916,7 +5926,61 @@ def test_qk_deltas_before_rope():
             cross_attn_k_deltas = ca_k
         )
 
+        # cross_attn_k_deltas persists in the KV cache even when omitted on the cached decode step
+
+        cached_omitting_ca_k = model(
+            tokens,
+            context = ctx,
+            context_pos = ctx_pos,
+            cache = cache,
+            self_attn_q_deltas = sa_q,
+            self_attn_k_deltas = sa_k,
+            cross_attn_q_deltas = ca_q
+        )
+
+        _, cache_without_ca_k = model(
+            tokens[:, :-1],
+            context = ctx,
+            context_pos = ctx_pos,
+            self_attn_q_deltas = sa_q[:, :, :-1],
+            self_attn_k_deltas = (sa_k[0][:, :-1], None),
+            cross_attn_q_deltas = ca_q[:, :, :-1],
+            return_intermediates = True
+        )
+
+        cached_without_ca_k = model(
+            tokens,
+            context = ctx,
+            context_pos = ctx_pos,
+            cache = cache_without_ca_k,
+            self_attn_q_deltas = sa_q,
+            self_attn_k_deltas = sa_k,
+            cross_attn_q_deltas = ca_q
+        )
+
     assert torch.allclose(full_out[:, -1:], cached_out[:, -1:], atol = 1e-5)
+    assert torch.allclose(full_out[:, -1:], cached_omitting_ca_k[:, -1:], atol = 1e-5)
+    assert not torch.allclose(cached_omitting_ca_k[:, -1:], cached_without_ca_k[:, -1:], atol = 1e-4)
+
+    # descending cross_attn_dim_head tuple with only_cross and rotary_pos_emb
+
+    desc_attn = AttentionLayers(
+        dim = 64,
+        depth = 2,
+        heads = 4,
+        cross_attn_dim_head = (32, 8),
+        cross_attend = True,
+        only_cross = True,
+        rotary_pos_emb = True
+    )
+    desc_out = desc_attn(
+        torch.randn(2, 6, 64),
+        context = torch.randn(2, 8, 64),
+        context_pos = torch.arange(8),
+        cross_attn_q_deltas = (torch.randn(2, 6, 4 * 32), torch.randn(2, 6, 4 * 8)),
+        cross_attn_k_deltas = (torch.randn(2, 8, 4 * 32), torch.randn(2, 8, 4 * 8))
+    )
+    assert desc_out.shape == (2, 6, 64)
 
     # validation errors for missing cross-attn layers or mismatched tuple length
 

@@ -3484,8 +3484,8 @@ class AttentionLayers(Module):
         ff_seq_cond_scale_groups = ff_kwargs.pop('seq_cond_scale_groups', None)
 
         default_dim_head = cross_attn_kwargs.get('dim_head', DEFAULT_DIM_HEAD) if (only_cross and cross_attend) else DEFAULT_DIM_HEAD
-        if isinstance(default_dim_head, tuple):
-            default_dim_head = first(default_dim_head)
+        if isinstance(default_dim_head, tuple) and len(default_dim_head) > 0:
+            default_dim_head = min(default_dim_head)
         dim_head = attn_kwargs.get('dim_head', default_dim_head)
         data_dependent_alibi = attn_kwargs.get('data_dependent_alibi', False)
         flash_pack_seq = attn_kwargs.get('flash_pack_seq', False)
@@ -4190,8 +4190,9 @@ class AttentionLayers(Module):
 
         def expand_layer_values(values, target_layer_type, name = 'values', allow_stacked_tensor = False, require_layers = False):
             num_layers = self.num_attn_layers if target_layer_type == 'a' else self.num_cross_attn_layers
+            layer_label = 'self attention' if target_layer_type == 'a' else 'cross attention'
             if require_layers:
-                assert num_layers > 0, f'expected at least 1 {name} layer, received 0'
+                assert num_layers > 0, f'expected at least 1 {layer_label} layer when passing {name}, received 0'
 
             if allow_stacked_tensor and is_tensor(values) and values.ndim == 4:
                 values = tuple(values)
