@@ -1520,6 +1520,75 @@ def test_ff_deep_embed():
 
     assert logits.shape == (2, 32, 128)
 
+@param('wrapper_kwargs, prepend', (
+    (dict(num_memory_tokens = 2), False),
+    (dict(num_memory_tokens = 2, memory_tokens_interspersed_every = 4), False),
+    (dict(), True),
+    (dict(num_memory_tokens = 2), True)
+))
+def test_ff_deep_embed_with_extra_tokens(wrapper_kwargs, prepend):
+
+    model = TransformerWrapper(
+        num_tokens = 128,
+        max_seq_len = 32,
+        ff_deep_embed = True,
+        attn_layers = Decoder(
+            dim = 64,
+            depth = 2,
+            heads = 4
+        ),
+        **wrapper_kwargs
+    )
+
+    model.eval()
+
+    seq = torch.arange(11)[None]
+    prepend_embeds = torch.randn(1, 3, 64) if prepend else None
+
+    def get_logits():
+        return model(seq, prepend_embeds = prepend_embeds)[:, -11:]
+
+    logits = get_logits()
+    assert logits.shape == (1, 11, 128)
+
+    # the deep embed of the token at position 6 should only change the outputs from that position on
+
+    with torch.no_grad():
+        model.ff_deep_embed[6] += 1.
+
+    changed = (get_logits() - logits).abs().amax(dim = -1)[0] > 1e-4
+
+    assert not changed[:6].any()
+    assert changed[6:].all()
+
+@param('num_memory_tokens', (0, 2))
+def test_ff_deep_embed_with_cls_token(num_memory_tokens):
+
+    model = TransformerWrapper(
+        num_tokens = 128,
+        max_seq_len = 32,
+        ff_deep_embed = True,
+        use_cls_token = True,
+        num_memory_tokens = num_memory_tokens,
+        attn_layers = Encoder(
+            dim = 64,
+            depth = 2,
+            heads = 4
+        )
+    )
+
+    model.eval()
+
+    seq = torch.randint(0, 128, (2, 11))
+    logits = model(seq)
+
+    assert logits.shape == (2, 128)
+
+    # deep embeds are initialized to one, so the output is the same without them
+
+    model.ff_deep_embed = None
+    assert torch.allclose(logits, model(seq), atol = 1e-5)
+
 @param('probabilistic', (False, True))
 @param('cache_kv', (False, True))
 @param('rollout_steps', (1, 4))
