@@ -5808,3 +5808,35 @@ def test_value_activation(silu_values, value_activation):
         cached, _ = model(x, cache = cache, return_intermediates = True)
 
     assert torch.allclose(full[:, -1:], cached[:, -1:], atol = 1e-5)
+
+@param('straight_through', (False, True))
+def test_sparse_topk_sequence_shorter_than_topk(straight_through):
+    model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 1024,
+        attn_layers = Decoder(
+            dim = 64,
+            depth = 2,
+            heads = 4,
+            attn_sparse_topk = 8,
+            attn_sparse_topk_straight_through = straight_through
+        )
+    ).eval()
+
+    dense_model = TransformerWrapper(
+        num_tokens = 256,
+        max_seq_len = 1024,
+        attn_layers = Decoder(
+            dim = 64,
+            depth = 2,
+            heads = 4
+        )
+    ).eval()
+
+    dense_model.load_state_dict(model.state_dict())
+
+    # with fewer keys than topk, every key is kept
+
+    x = torch.randint(0, 256, (2, 6))
+
+    assert torch.allclose(model(x), dense_model(x), atol = 1e-5)
