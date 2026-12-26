@@ -210,15 +210,22 @@ class MultiInputTransformerWrapper(Module):
                 x = pad_at_dim(x, (0, next_seq_len - n), dim = -2, value = 0.)
                 x = rearrange(x, 'b (n m) d -> (b n) m d', m = mem_every)
 
+                if exists(mask):
+                    mask = pad_at_dim(mask, (0, next_seq_len - n), dim = -1, value = False)
+                    mask = rearrange(mask, 'b (n m) -> (b n) m', m = mem_every)
+
             mem = repeat(self.memory_tokens, 'n d -> b n d', b = x.shape[0])
             x, mem_packed_shape = pack((mem, x), 'b * d')
 
             # auto-handle masking after appending memory tokens
-            if not exists(mem_every) and exists(mask):
+            if exists(mask):
                 mask = pad_at_dim(mask, (num_mems, 0), dim = -1, value = True)
 
             if exists(mem_every):
                 x = rearrange(x, '(b n) m d -> b (n m) d', b = b)
+
+                if exists(mask):
+                    mask = rearrange(mask, '(b n) m -> b (n m)', b = b)
 
         if self.shift_mem_down and exists(mems):
             mems_l, mems_r = mems[:self.shift_mem_down], mems[self.shift_mem_down:]
