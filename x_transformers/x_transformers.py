@@ -2160,6 +2160,8 @@ class Attention(Module):
         qk_rmsnorm = False,
         k_rmsnorm = False,
         value_rmsnorm = False,      # used in alphagenome and bytedance's GR3 for further stability
+        silu_values = False,        # https://arxiv.org/abs/2611.02145
+        value_activation: Callable | Module | None = None,
         l2_distance = False,
         l2_distance_antipodal = False,
         hyperbolic = False,                         # https://arxiv.org/abs/2610.20009 (Minkowski / Lorentz hyperboloid)
@@ -2423,6 +2425,10 @@ class Attention(Module):
 
         self.value_rmsnorm = MultiheadRMSNorm(value_dim_head, heads = kv_heads) if value_rmsnorm else None
 
+        assert not (silu_values and exists(value_activation))
+        value_activation = nn.SiLU() if silu_values else value_activation
+        self.value_activation = deepcopy(value_activation) if isinstance(value_activation, Module) else value_activation
+
         # contextual positional encoding
         # https://arxiv.org/html/2405.18719v2
 
@@ -2551,7 +2557,8 @@ class Attention(Module):
             assert not any((
                 exists(custom_attn_fn), hard, sigmoid, gumbel_softmax,
                 selective, has_cog_signed(cog_signed), add_zero_kv, head_learned_sink,
-                head_learned_sink_input_dependent, use_cope, softclamp_logits, inverted_attention
+                head_learned_sink_input_dependent, use_cope, softclamp_logits, inverted_attention,
+                laser
             )), 'unsupported attend modifier combined with value preconditioning'
 
             if lucid_beta:
@@ -2941,6 +2948,7 @@ class Attention(Module):
         # maybe value rmsnorm
 
         v = maybe(self.value_rmsnorm)(v)
+        v = maybe(self.value_activation)(v)
 
         # capture self values for orthogonal projection
         # slice to current sequence length in case XL memories or cached MLA latents were prepended

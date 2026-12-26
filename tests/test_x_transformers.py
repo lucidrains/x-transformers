@@ -5771,3 +5771,36 @@ def test_generate_pads_after_eos(wrapper_type, seq_len):
         seq[seq_len:] = pad_value
 
     assert torch.equal(eos_out, expected)
+
+@param('silu_values', (False, True))
+@param('value_activation', (None, F.gelu, nn.PReLU(4)))
+def test_value_activation(silu_values, value_activation):
+    if silu_values and value_activation is not None:
+        with pytest.raises(AssertionError):
+            Decoder(dim = 32, depth = 1, heads = 4, attn_silu_values = True, attn_value_activation = value_activation)
+        return
+
+    model = TransformerWrapper(
+        num_tokens = 64,
+        max_seq_len = 32,
+        attn_layers = Decoder(
+            dim = 32,
+            depth = 2,
+            heads = 4,
+            rotary_pos_emb = True,
+            attn_silu_values = silu_values,
+            attn_value_activation = value_activation
+        )
+    )
+
+    x = torch.randint(0, 64, (2, 16))
+    logits = model(x)
+    logits.sum().backward()
+
+    model.eval()
+    with torch.no_grad():
+        full = model(x)
+        _, cache = model(x[:, :-1], return_intermediates = True)
+        cached, _ = model(x, cache = cache, return_intermediates = True)
+
+    assert torch.allclose(full[:, -1:], cached[:, -1:], atol = 1e-5)
