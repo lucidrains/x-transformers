@@ -5808,3 +5808,122 @@ def test_value_activation(silu_values, value_activation):
         cached, _ = model(x, cache = cache, return_intermediates = True)
 
     assert torch.allclose(full[:, -1:], cached[:, -1:], atol = 1e-5)
+
+def test_qk_deltas_before_rope():
+    torch.manual_seed(0)
+
+    # issue #319: only_cross with cross_attn_dim_head and rotary_pos_emb
+
+    attn = AttentionLayers(
+        dim = 64,
+        depth = 1,
+        heads = 8,
+        cross_attn_dim_head = 8,
+        cross_attend = True,
+        only_cross = True,
+        ff_dropout = 0.1,
+        rotary_pos_emb = True,
+        ff_mult = 8
+    )
+
+    attn.eval()
+
+    x = torch.zeros(2, 6, 64)
+    context = torch.zeros(2, 8, 64)
+    context_pos = torch.arange(8)
+
+    q_delta = torch.randn(2, 6, 64, requires_grad = True)
+    k_delta = torch.randn(2, 8, 64, requires_grad = True)
+
+    out, inter = attn(
+        x,
+        context = context,
+        context_pos = context_pos,
+        cross_attn_q_deltas = q_delta,
+        cross_attn_k_deltas = k_delta,
+        return_hiddens = True
+    )
+
+    assert out.shape == (2, 6, 64)
+    out.sum().backward()
+    assert torch.isfinite(q_delta.grad).all() and torch.isfinite(k_delta.grad).all()
+
+    # verify deltas are added before RoPE and are distinct per head
+
+    q_freqs, _ = attn.rotary_pos_emb(torch.arange(6))
+    k_freqs, _ = attn.rotary_pos_emb(context_pos)
+
+    q_heads = apply_rotary_pos_emb(rearrange(q_delta.detach(), 'b n (h d) -> b h n d', h = 8), q_freqs)
+    k_heads = apply_rotary_pos_emb(rearrange(k_delta.detach(), 'b n (h d) -> b h n d', h = 8), k_freqs)
+    expected_logits = einsum(q_heads, k_heads, 'b h i d, b h j d -> b h i j') * (8 ** -0.5)
+
+    assert torch.allclose(inter.attn_intermediates[0].pre_softmax_attn, expected_logits, atol = 1e-5)
+
+    # multi-layer self + cross attention with stacked 4D deltas, per-layer tuple, and kv cache
+
+    model = TransformerWrapper(
+        num_tokens = 64,
+        max_seq_len = 32,
+        attn_layers = Decoder(
+            dim = 32,
+            depth = 2,
+            heads = 4,
+            cross_attend = True,
+            rotary_pos_emb = True
+        )
+    )
+    model.eval()
+
+    tokens = torch.randint(0, 64, (2, 10))
+    ctx = torch.randn(2, 12, 32)
+    ctx_pos = torch.arange(12)
+
+    sa_q = torch.randn(2, 2, 10, 4 * 64)
+    sa_k = (torch.randn(2, 10, 4 * 64), None)
+    ca_q = torch.randn(2, 2, 10, 4 * 64)
+    ca_k = torch.randn(2, 2, 12, 4 * 64)
+
+    with torch.no_grad():
+        full_out = model(
+            tokens,
+            context = ctx,
+            context_pos = ctx_pos,
+            self_attn_q_deltas = sa_q,
+            self_attn_k_deltas = sa_k,
+            cross_attn_q_deltas = ca_q,
+            cross_attn_k_deltas = ca_k
+        )
+
+        _, cache = model(
+            tokens[:, :-1],
+            context = ctx,
+            context_pos = ctx_pos,
+            self_attn_q_deltas = sa_q[:, :, :-1],
+            self_attn_k_deltas = (sa_k[0][:, :-1], None),
+            cross_attn_q_deltas = ca_q[:, :, :-1],
+            cross_attn_k_deltas = ca_k,
+            return_intermediates = True
+        )
+
+        cached_out = model(
+            tokens,
+            context = ctx,
+            context_pos = ctx_pos,
+            cache = cache,
+            self_attn_q_deltas = sa_q,
+            self_attn_k_deltas = sa_k,
+            cross_attn_q_deltas = ca_q,
+            cross_attn_k_deltas = ca_k
+        )
+
+    assert torch.allclose(full_out[:, -1:], cached_out[:, -1:], atol = 1e-5)
+
+    # validation errors for missing cross-attn layers or mismatched tuple length
+
+    enc = Encoder(dim = 32, depth = 2, heads = 4)
+    x_enc = torch.randn(2, 10, 32)
+    with pytest.raises(AssertionError):
+        enc(x_enc, cross_attn_q_deltas = torch.randn(2, 10, 4 * 64))
+
+    with pytest.raises(AssertionError):
+        enc(x_enc, self_attn_q_deltas = (torch.randn(2, 10, 4 * 64),))

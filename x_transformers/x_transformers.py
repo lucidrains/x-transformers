@@ -3483,7 +3483,10 @@ class AttentionLayers(Module):
         attn_seq_cond_scale_groups = attn_kwargs.pop('seq_cond_scale_groups', None)
         ff_seq_cond_scale_groups = ff_kwargs.pop('seq_cond_scale_groups', None)
 
-        dim_head = attn_kwargs.get('dim_head', DEFAULT_DIM_HEAD)
+        default_dim_head = cross_attn_kwargs.get('dim_head', DEFAULT_DIM_HEAD) if (only_cross and cross_attend) else DEFAULT_DIM_HEAD
+        if isinstance(default_dim_head, tuple):
+            default_dim_head = first(default_dim_head)
+        dim_head = attn_kwargs.get('dim_head', default_dim_head)
         data_dependent_alibi = attn_kwargs.get('data_dependent_alibi', False)
         flash_pack_seq = attn_kwargs.get('flash_pack_seq', False)
         assert len(kwargs) == 0, f'unrecognized kwargs passed in {kwargs.keys()}'
@@ -4157,6 +4160,10 @@ class AttentionLayers(Module):
         repeat_blocks: RepeatBlocks | None = None,
         self_attn_kv_residuals: Tensor | None = None,
         cross_attn_kv_residuals: Tensor | None = None,
+        self_attn_q_deltas: Tensor | tuple[Tensor | None, ...] | list[Tensor | None] | None = None,
+        self_attn_k_deltas: Tensor | tuple[Tensor | None, ...] | list[Tensor | None] | None = None,
+        cross_attn_q_deltas: Tensor | tuple[Tensor | None, ...] | list[Tensor | None] | None = None,
+        cross_attn_k_deltas: Tensor | tuple[Tensor | None, ...] | list[Tensor | None] | None = None,
         flash_pack_seq_kwargs = None,
         flash_pack_seq_context_kwargs = None,
         causal = None,
@@ -4178,14 +4185,24 @@ class AttentionLayers(Module):
             if exists(mems):
                 mems = [pad_or_truncate_at_dim(mem, self.residual_dim) for mem in mems]
 
-        # expand per cross attention layer values - broadcast if not a tuple / list
+        # expand per attention layer values - broadcast if not a tuple / list (or 4D stacked tensor)
         # keyed by layer index so reordering and layer dropout cannot misalign them
 
-        def expand_cross_attn_values(values, name = 'values'):
-            values = tuple(values) if isinstance(values, (list, tuple)) else (values,) * self.num_cross_attn_layers
-            assert len(values) == self.num_cross_attn_layers, f'expected {self.num_cross_attn_layers} cross attention {name}, received {len(values)}'
+        def expand_layer_values(values, target_layer_type, name = 'values', allow_stacked_tensor = False, require_layers = False):
+            num_layers = self.num_attn_layers if target_layer_type == 'a' else self.num_cross_attn_layers
+            if require_layers:
+                assert num_layers > 0, f'expected at least 1 {name} layer, received 0'
 
-            return dict(zip((ind for ind, layer_type in enumerate(self.layer_types) if layer_type == 'c'), values))
+            if allow_stacked_tensor and is_tensor(values) and values.ndim == 4:
+                values = tuple(values)
+            else:
+                values = tuple(values) if isinstance(values, (list, tuple)) else (values,) * num_layers
+
+            assert len(values) == num_layers, f'expected {num_layers} {name}, received {len(values)}'
+            return dict(zip((ind for ind, layer_type in enumerate(self.layer_types) if layer_type == target_layer_type), values))
+
+        def expand_cross_attn_values(values, name = 'values', allow_stacked_tensor = False, require_layers = False):
+            return expand_layer_values(values, 'c', f'cross attention {name}', allow_stacked_tensor = allow_stacked_tensor, require_layers = require_layers)
 
         contexts = expand_cross_attn_values(context, 'contexts') if exists(context) else None
         context_masks = expand_cross_attn_values(context_mask, 'context masks') if exists(context_mask) else None
@@ -4197,6 +4214,11 @@ class AttentionLayers(Module):
         cross_attn_masks = expand_cross_attn_values(cross_attn_mask, 'masks')
         cross_attn_attn_masks = expand_cross_attn_values(cross_attn_attn_mask, 'attn masks')
         flash_pack_seq_context_kwargs_by_layer = expand_cross_attn_values(flash_pack_seq_context_kwargs, 'flash pack seq context kwargs') if exists(flash_pack_seq_context_kwargs) else None
+
+        self_attn_q_deltas_by_layer = expand_layer_values(self_attn_q_deltas, 'a', 'self attention q deltas', allow_stacked_tensor = True, require_layers = True) if exists(self_attn_q_deltas) else dict()
+        self_attn_k_deltas_by_layer = expand_layer_values(self_attn_k_deltas, 'a', 'self attention k deltas', allow_stacked_tensor = True, require_layers = True) if exists(self_attn_k_deltas) else dict()
+        cross_attn_q_deltas_by_layer = expand_cross_attn_values(cross_attn_q_deltas, 'q deltas', allow_stacked_tensor = True, require_layers = True) if exists(cross_attn_q_deltas) else dict()
+        cross_attn_k_deltas_by_layer = expand_cross_attn_values(cross_attn_k_deltas, 'k deltas', allow_stacked_tensor = True, require_layers = True) if exists(cross_attn_k_deltas) else dict()
 
         return_hiddens |= return_gumbel_log_probs
 
@@ -4315,12 +4337,22 @@ class AttentionLayers(Module):
             assert self.causal and not exists(attn_mask)
 
             prev_cache_length = cache.cache_length
+            orig_seq_len = x.shape[1]
 
             if exists(contexts):
                 contexts = {ind: t[:, :0] for ind, t in contexts.items()}
 
+            if exists(cross_attn_k_deltas_by_layer):
+                cross_attn_k_deltas_by_layer = dict()
+
             if cache_age > 0:
                 x = x[:, -cache_age:] # for spec decoding, may be greater than 1
+
+                if orig_seq_len > cache_age:
+                    for deltas_by_layer in (self_attn_q_deltas_by_layer, self_attn_k_deltas_by_layer, cross_attn_q_deltas_by_layer):
+                        for ind, delta in deltas_by_layer.items():
+                            if exists(delta) and delta.ndim >= 2 and delta.shape[-2] == orig_seq_len:
+                                deltas_by_layer[ind] = delta[..., -cache_age:, :]
 
                 if exists(deep_embeds_and_ids):
                     deep_embeds, token_ids = deep_embeds_and_ids
@@ -4528,7 +4560,9 @@ class AttentionLayers(Module):
             # forward depending on layer type
 
             if layer_type == 'a':
-                out, inter = block(x_slice, mask = mask, context_mask = self_attn_kv_mask, attn_mask = attn_mask, rel_pos = self.rel_pos, pos = pos, rotary_pos_emb = rotary_pos_emb, polar_pos_emb = polar_pos_emb, additional_key_values = next(iter_self_attn_kv, None), additional_key_value_mask = additional_kv_mask, prev_attn = prev_attn, cache = next(iter_attn_cache, None), cache_pos = prev_cache_length if exists(cache) else None, mem = layer_mem, mem_mask = layer_mem_mask, attn_bias = attn_bias, kv_input_residual = next(self_attn_kv_residuals_iter, None), value_residual = maybe_self_attn_value_residual, cond_scale_offset = layer_cond_scale_offset, flash_pack_seq_kwargs = flash_pack_seq_kwargs, return_intermediates = True, causal = causal)
+                layer_ind = layers_execute_order[ind]
+
+                out, inter = block(x_slice, mask = mask, context_mask = self_attn_kv_mask, attn_mask = attn_mask, rel_pos = self.rel_pos, pos = pos, rotary_pos_emb = rotary_pos_emb, polar_pos_emb = polar_pos_emb, additional_key_values = next(iter_self_attn_kv, None), additional_key_value_mask = additional_kv_mask, prev_attn = prev_attn, cache = next(iter_attn_cache, None), cache_pos = prev_cache_length if exists(cache) else None, mem = layer_mem, mem_mask = layer_mem_mask, attn_bias = attn_bias, kv_input_residual = next(self_attn_kv_residuals_iter, None), value_residual = maybe_self_attn_value_residual, cond_scale_offset = layer_cond_scale_offset, q_delta = self_attn_q_deltas_by_layer.get(layer_ind), k_delta = self_attn_k_deltas_by_layer.get(layer_ind), flash_pack_seq_kwargs = flash_pack_seq_kwargs, return_intermediates = True, causal = causal)
             elif layer_type == 'c':
                 layer_ind = layers_execute_order[ind]
 
@@ -4547,7 +4581,7 @@ class AttentionLayers(Module):
                 if exists(mask):
                     layer_mask = mask if not exists(layer_mask) else mask & layer_mask
 
-                out, inter = block(x_slice, context = layer_context, mask = layer_mask, context_mask = layer_context_mask, attn_mask = layer_attn_mask, prev_attn = prev_cross_attn, cache = next(iter_attn_cache, None), kv_input_residual = next(cross_attn_kv_residuals_iter, None), value_residual = maybe_cross_attn_value_residual, **cross_attn_rotary_pos_embs.get(layer_ind, dict()), flash_pack_seq_kwargs = layer_flash_pack_seq_kwargs, return_intermediates = True)
+                out, inter = block(x_slice, context = layer_context, mask = layer_mask, context_mask = layer_context_mask, attn_mask = layer_attn_mask, prev_attn = prev_cross_attn, cache = next(iter_attn_cache, None), kv_input_residual = next(cross_attn_kv_residuals_iter, None), value_residual = maybe_cross_attn_value_residual, q_delta = cross_attn_q_deltas_by_layer.get(layer_ind), k_delta = cross_attn_k_deltas_by_layer.get(layer_ind), **cross_attn_rotary_pos_embs.get(layer_ind, dict()), flash_pack_seq_kwargs = layer_flash_pack_seq_kwargs, return_intermediates = True)
             elif layer_type == 'f':
                 deep_embed = next(deep_embeds_iter, None)
                 deep_embed = pad_or_truncate_at_dim(deep_embed, layer_dim) if exists(deep_embed) else None
