@@ -5,11 +5,13 @@ from functools import lru_cache
 
 import torch
 from torch import Tensor
+from einops import einsum, rearrange, repeat
 
 from torch_einops_utils.shape import shape, exists, default
 
 from x_transformers.attend.flash_utils import (
     COG_MODE_NONE,
+    COG_MODE_PER_HEAD,
     CogSignedSpec,
     FusableMLPSpec,
     PreparedCogSigned,
@@ -18,7 +20,11 @@ from x_transformers.attend.flash_utils import (
     ceil_div,
     check_flash_shapes,
     compute_sink_grad,
+    detach_optional,
     dummy_buffers,
+    eval_jvp_via_vjp,
+    eval_vjp,
+    needs_higher_order,
     normalize_attn_bias,
     normalize_flash_mask,
     normalize_sink,
@@ -26,8 +32,12 @@ from x_transformers.attend.flash_utils import (
     prepare_cog_signed,
     prepare_pos_emb,
     project_qk_layer1,
+    raw_kernel_context,
     restore_grad,
     round_up_multiple,
+    split_cog_sign_mag,
+    unwrap_optional_primal,
+    unwrap_primal,
     validate_flash_qkv,
     zero_output_with_grad,
 )
@@ -55,6 +65,8 @@ def msl_bool(flag: bool) -> str:
 
 def ensure_aligned(tensor: Tensor) -> Tensor:
     tensor = tensor.contiguous()
+    if torch._C._functorch.is_functorch_wrapped_tensor(tensor):
+        return tensor
     return tensor if (tensor.data_ptr() % 16) == 0 else tensor.clone()
 
 def can_use_mps_learned_distance(
@@ -996,10 +1008,227 @@ kernel void pairwise_mlp_deep_bwd(
 def compile_mps_pairwise_lib(dtype: torch.dtype, act0_fixed: int | None):
     return torch.mps.compile_shader(build_mps_pairwise_source(dtype, act0_fixed))
 
+# MPS-local differentiable chunked/tiled helpers for JVP and higher-order AD
+
+def _mps_ld_expand_heads(t: Tensor, heads: int, gqa_mod_layout: bool) -> Tensor:
+    kv_heads = t.shape[1]
+    if kv_heads == heads:
+        return t
+    pattern = 'b hkv n d -> b (g hkv) n d' if gqa_mod_layout else 'b hkv n d -> b (hkv g) n d'
+    return repeat(t, pattern, g = heads // kv_heads)
+
+def _mps_ld_eval_tile(
+    qc: Tensor,
+    kc: Tensor,
+    w_flat: Tensor,
+    b_flat: Tensor,
+    spec: FusableMLPSpec,
+    rest_layout: tuple[tuple[int, int, int, int, int], ...]
+) -> Tensor:
+    from x_transformers.attend.learned_distance_mlp import ACTIVATION_ID_TO_FN
+
+    h_mlp = w_flat.shape[0]
+    wf = w_flat.float()
+    bf = b_flat.float()
+    h = ACTIVATION_ID_TO_FN[spec.act_ids[0]](qc.unsqueeze(-2) - kc.unsqueeze(-3))
+
+    for in_dim, out_dim, w_off, b_off, act_id in rest_layout:
+        w_slice = wf[:, w_off : w_off + in_dim * out_dim].reshape(h_mlp, in_dim, out_dim)
+        b_slice = bf[:, b_off : b_off + out_dim].reshape(h_mlp, out_dim)
+        if spec.per_head:
+            h = einsum(h, w_slice, 'b h i j m, h m o -> b h i j o') + b_slice.view(1, h_mlp, 1, 1, out_dim)
+        else:
+            h = torch.matmul(h, w_slice[0]) + b_slice[0]
+        if act_id >= 0:
+            h = ACTIVATION_ID_TO_FN[act_id](h)
+
+    return h.squeeze(-1)
+
+def _mps_ld_pairwise_chunked(
+    q_proj: Tensor,
+    k_proj: Tensor,
+    w_flat: Tensor,
+    b_flat: Tensor,
+    spec: FusableMLPSpec,
+    rest_layout: tuple[tuple[int, int, int, int, int], ...],
+    gqa_mod_layout: bool,
+    q_bucket: int = 32
+) -> Tensor:
+    batch, heads, m, _ = shape(q_proj, 'b h m c')
+    n = k_proj.shape[-2]
+    if m == 0 or n == 0:
+        return zero_output_with_grad((batch, heads, m, n), torch.float32, q_proj.device, q_proj, k_proj, w_flat, b_flat)
+
+    sign_scale = -1.0 if spec.negate else 1.0
+    qf = q_proj.float()
+    kf = _mps_ld_expand_heads(k_proj.float(), heads, gqa_mod_layout)
+
+    chunks = []
+    for q_start in range(0, m, q_bucket):
+        q_end = min(m, q_start + q_bucket)
+        chunk = _mps_ld_eval_tile(qf[:, :, q_start:q_end], kf, w_flat, b_flat, spec, rest_layout)
+        chunks.append(chunk * sign_scale if spec.negate else chunk)
+
+    return torch.cat(chunks, dim = -2) if len(chunks) > 1 else chunks[0]
+
+def _mps_ld_tile_mask(
+    q_start: int, q_end: int, k_start: int, k_end: int,
+    q_len: int, k_len: int, causal: bool, window_size: int,
+    mask_u8: Tensor | None, is_full_mask: bool, device: torch.device
+) -> Tensor | None:
+    causal_offset = k_len - q_len
+    qi = torch.arange(q_start, q_end, device = device).unsqueeze(1)
+    kj = torch.arange(k_start, k_end, device = device).unsqueeze(0)
+
+    valid = None
+    if causal:
+        valid = kj <= (qi + causal_offset)
+    if window_size > 0:
+        w = kj >= (qi + causal_offset - window_size + 1)
+        valid = w if not exists(valid) else (valid & w)
+    if exists(valid):
+        valid = valid.unsqueeze(0).unsqueeze(0)
+
+    if exists(mask_u8):
+        if is_full_mask:
+            q_sl = slice(q_start, q_end) if mask_u8.shape[2] > 1 else slice(None)
+            m_tile = mask_u8[:, :, q_sl, k_start:k_end] != 0
+        else:
+            m_tile = rearrange(mask_u8[:, k_start:k_end] != 0, 'b j -> b 1 1 j')
+        valid = m_tile if not exists(valid) else (valid & m_tile)
+
+    return valid
+
+def _mps_ld_flash_tiled(
+    q_proj: Tensor,
+    k_proj: Tensor,
+    v: Tensor,
+    w_flat: Tensor,
+    b_flat: Tensor,
+    sink_logits: Tensor | None,
+    attn_bias: Tensor | None,
+    rel_w: Tensor | None,
+    rel_bank: Tensor | None,
+    mask_u8: Tensor | None,
+    is_full_mask: bool,
+    causal: bool,
+    eff_scale: float,
+    softclamp_value: float,
+    window_size: int,
+    gqa_mod_layout: bool,
+    pos: PreparedPosEmb,
+    spec: FusableMLPSpec,
+    rest_layout: tuple[tuple[int, int, int, int, int], ...],
+    cog_mode: int,
+    cog_mask_bool: Tensor | None,
+    q_bucket: int = 32,
+    k_bucket: int = 32
+) -> Tensor:
+    out_dtype = q_proj.dtype
+    batch, heads, q_len, _ = shape(q_proj, 'b h n c')
+    k_len = k_proj.shape[-2]
+    dim_v = v.shape[-1]
+    device = q_proj.device
+    causal_offset = k_len - q_len
+
+    qf = q_proj.float()
+    kf = _mps_ld_expand_heads(k_proj.float(), heads, gqa_mod_layout)
+    vf = _mps_ld_expand_heads(v.float(), heads, gqa_mod_layout)
+
+    bias_4d = None
+    if exists(attn_bias):
+        bf = attn_bias.float()
+        if bf.ndim == 2:
+            bias_4d = rearrange(bf, 'i j -> 1 1 i j')
+        elif bf.ndim == 3:
+            bias_4d = rearrange(bf, 'h i j -> 1 h i j')
+        else:
+            bias_4d = bf
+
+    has_cog = cog_mode != COG_MODE_NONE
+    cog_mask_4d = rearrange(cog_mask_bool, 'h -> 1 h 1 1') if cog_mode == COG_MODE_PER_HEAD else None
+
+    has_sink = exists(sink_logits)
+    if has_sink:
+        sf = sink_logits.float()
+        s4 = rearrange(sf, 'h -> 1 h 1 1') if sf.ndim == 1 else rearrange(sf, 'b h i -> b h i 1')
+        sink_eff = split_cog_sign_mag(s4, cog_mask_4d)[1] if has_cog else s4
+
+    out_chunks = []
+    for q_start in range(0, q_len, q_bucket):
+        q_end = min(q_len, q_start + q_bucket)
+        qc = qf[:, :, q_start:q_end]
+        ql = q_end - q_start
+
+        if has_sink:
+            s_slice = sink_eff[:, :, q_start:q_end] if sink_eff.shape[2] > 1 else sink_eff.expand(batch, heads, ql, 1)
+            with raw_kernel_context():
+                m_val = unwrap_primal(s_slice).clone()
+            l_val = torch.exp(s_slice - m_val)
+        else:
+            m_val = qf.new_full((batch, heads, ql, 1), float('-inf'))
+            l_val = torch.zeros((batch, heads, ql, 1), device = device, dtype = torch.float32)
+
+        acc = torch.zeros((batch, heads, ql, dim_v), device = device, dtype = torch.float32)
+
+        k_lo = max(0, q_start + causal_offset - window_size + 1) if window_size > 0 else 0
+        k_hi = min(k_len, q_end - 1 + causal_offset + 1) if causal else k_len
+
+        for k_start in range(k_lo, k_hi, k_bucket):
+            k_end = min(k_hi, k_start + k_bucket)
+            kc = kf[:, :, k_start:k_end]
+            vc = vf[:, :, k_start:k_end]
+
+            sim = _mps_ld_eval_tile(qc, kc, w_flat, b_flat, spec, rest_layout) * eff_scale
+
+            if exists(bias_4d):
+                q_sl = slice(q_start, q_end) if bias_4d.shape[2] > 1 else slice(None)
+                sim = sim + bias_4d[:, :, q_sl, k_start:k_end]
+
+            if pos.has_rel_proj and exists(rel_w) and exists(rel_bank):
+                qi = torch.arange(q_start, q_end, device = device).unsqueeze(1)
+                kj = torch.arange(k_start, k_end, device = device).unsqueeze(0)
+                dist = qi + causal_offset - kj
+                r_valid = (kj >= pos.prefix_kv) & (dist >= 0) & (dist < pos.rel_max_dist)
+                curves = einsum(rel_w[:, :, q_start:q_end].float(), rel_bank.float(), 'b h i r, r d -> b h i d')
+                idx = repeat(dist.clamp(0, pos.rel_max_dist - 1), 'i j -> b h i j', b = batch, h = heads)
+                sim = sim + curves.gather(-1, idx).masked_fill(~r_valid, 0.0)
+
+            if softclamp_value > 0.:
+                sim = torch.tanh(sim / softclamp_value) * softclamp_value
+
+            if has_cog:
+                sim_sign, sim_mag = split_cog_sign_mag(sim, cog_mask_4d)
+            else:
+                sim_sign, sim_mag = None, sim
+
+            valid = _mps_ld_tile_mask(q_start, q_end, k_start, k_end, q_len, k_len, causal, window_size, mask_u8, is_full_mask, device)
+            if exists(valid):
+                sim_mag = sim_mag.masked_fill(~valid, float('-inf'))
+
+            with raw_kernel_context():
+                tile_max = unwrap_primal(sim_mag).amax(dim = -1, keepdim = True)
+                new_m = torch.maximum(m_val, tile_max)
+                new_m_safe = torch.where(torch.isneginf(new_m), 0.0, new_m)
+                alpha = torch.where(torch.isneginf(m_val), 0.0, torch.exp(m_val - new_m_safe))
+
+            p = torch.exp(sim_mag - new_m_safe)
+            if exists(valid):
+                p = p.masked_fill(~valid, 0.0)
+
+            l_val = l_val * alpha + p.sum(dim = -1, keepdim = True)
+            p_eff = (p * sim_sign) if has_cog else p
+            acc = acc * alpha + einsum(p_eff, vc, 'b h i j, b h j d -> b h i d')
+            m_val = new_m
+
+        l_safe = torch.where(l_val == 0.0, 1.0, l_val)
+        out_chunks.append((acc / l_safe).to(out_dtype))
+
+    return torch.cat(out_chunks, dim = -2)
+
 class MPSLearnedDistancePairwise(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx,
         q_proj: Tensor,
         k_proj: Tensor,
         w_flat: Tensor,
@@ -1007,154 +1236,192 @@ class MPSLearnedDistancePairwise(torch.autograd.Function):
         spec: FusableMLPSpec,
         rest_layout: tuple[tuple[int, int, int, int, int], ...],
         gqa_mod_layout: bool
-    ) -> Tensor:
-        q_proj = ensure_aligned(q_proj)
-        k_proj = ensure_aligned(k_proj)
-        w_flat = w_flat.float().contiguous()
-        b_flat = b_flat.float().contiguous()
+    ):
+        with raw_kernel_context():
+            q_raw = ensure_aligned(unwrap_primal(q_proj))
+            k_raw = ensure_aligned(unwrap_primal(k_proj))
+            w_raw = unwrap_primal(w_flat).float().contiguous()
+            b_raw = unwrap_primal(b_flat).float().contiguous()
 
-        batch, heads, m, h1 = shape(q_proj, 'b h m c')
-        _, k_heads, n, _ = shape(k_proj, 'b hk n c', b = batch, c = h1)
-        out = torch.empty((batch, heads, m, n), device = q_proj.device, dtype = torch.float32)
+            batch, heads, m, h1 = shape(q_raw, 'b h m c')
+            _, k_heads, n, _ = shape(k_raw, 'b hk n c', b = batch, c = h1)
+            out = torch.empty((batch, heads, m, n), device = q_raw.device, dtype = torch.float32)
 
-        sign_scale = -1.0 if spec.negate else 1.0
-        meta_tensor = None
+            sign_scale = -1.0 if spec.negate else 1.0
+            meta_tensor = None
 
-        if m > 0 and n > 0:
+            if m > 0 and n > 0:
+                if spec.depth == 2:
+                    lib = compile_mps_pairwise_lib(q_raw.dtype, spec.act_ids[0])
+                    lib.pairwise_mlp2_fwd(
+                        q_raw, k_raw, w_raw, b_raw, out,
+                        (m, n, heads, k_heads),
+                        (h1, spec.act_ids[0], int(spec.per_head), int(gqa_mod_layout)),
+                        (sign_scale, 0.0, 0.0, 0.0),
+                        threads = (ceil_div(m, 32) * 128, ceil_div(n, 16), batch * heads),
+                        group_size = (128, 1, 1)
+                    )
+                else:
+                    lib = compile_mps_pairwise_lib(q_raw.dtype, None)
+                    meta_tensor = build_mlp_meta_tensor(spec.act_ids[0], rest_layout, q_raw.device)
+                    max_h = max(spec.hidden_dims)
+                    total_w = w_raw.shape[-1]
+                    total_b = b_raw.shape[-1]
+                    num_tiles = m * ceil_div(n, 8)
+                    max_slots = max(1, min(num_tiles, (8 * 1024 * 1024) // max(1, batch * heads * 2 * 8 * max_h * 4)))
+                    num_slots = max(1, min(num_tiles, max_slots, 64))
+                    scratch = torch.empty((batch * heads * num_slots, 2, 8, max_h), device = q_raw.device, dtype = torch.float32)
+
+                    lib.pairwise_mlp_deep_fwd(
+                        q_raw, k_raw, w_raw, b_raw, meta_tensor, out, scratch,
+                        (m, n, heads, k_heads),
+                        (h1, spec.depth, max_h, total_w),
+                        (total_b, num_slots, int(spec.per_head), int(gqa_mod_layout)),
+                        (sign_scale, 0.0, 0.0, 0.0),
+                        threads = (num_slots * 32, 1, batch * heads),
+                        group_size = (32, 1, 1)
+                    )
+
+            return out, detach_optional(meta_tensor)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        q_proj, k_proj, w_flat, b_flat, spec, rest_layout, gqa_mod_layout = inputs
+        out, meta_tensor = output
+        if exists(meta_tensor):
+            ctx.mark_non_differentiable(meta_tensor)
+        saved = (q_proj, k_proj, w_flat, b_flat, meta_tensor, out)
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
+        ctx.meta = (spec, rest_layout, gqa_mod_layout)
+
+    @staticmethod
+    def jvp(ctx, tq, tk, tw, tb, *_):
+        q_proj, k_proj, w_flat, b_flat, _, out = ctx.saved_for_forward
+        spec, rest_layout, gqa_mod_layout = ctx.meta
+
+        def fn(q_i, k_i, w_i, b_i):
+            return _mps_ld_pairwise_chunked(q_i, k_i, w_i, b_i, spec, rest_layout, gqa_mod_layout)
+
+        t_out = eval_jvp_via_vjp(fn, (q_proj, k_proj, w_flat, b_flat), (tq, tk, tw, tb), out)
+        return t_out, None
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor, _):
+        q_proj, k_proj, w_flat, b_flat, meta_tensor, _ = ctx.saved_tensors
+        spec, rest_layout, gqa_mod_layout = ctx.meta
+        need_dq, need_dk, need_dw, need_db = ctx.needs_input_grad[:4]
+
+        if needs_higher_order(q_proj, k_proj, w_flat, b_flat, grad_out):
+            def fn(q_i, k_i, w_i, b_i):
+                return _mps_ld_pairwise_chunked(q_i, k_i, w_i, b_i, spec, rest_layout, gqa_mod_layout)
+
+            dq, dk, dw, db = eval_vjp(
+                fn,
+                (q_proj, k_proj, w_flat, b_flat),
+                grad_out.float(),
+                (need_dq, need_dk, need_dw, need_db)
+            )
+            return dq, dk, dw, db, None, None, None
+
+        with raw_kernel_context():
+            q_raw = ensure_aligned(unwrap_primal(q_proj))
+            k_raw = ensure_aligned(unwrap_primal(k_proj))
+            w_raw = unwrap_primal(w_flat).float().contiguous()
+            b_raw = unwrap_primal(b_flat).float().contiguous()
+            grad_out_f32 = unwrap_primal(grad_out).float().contiguous()
+
+            batch, heads, m, h1 = shape(q_raw, 'b h m c')
+            _, k_heads, n, _ = shape(k_raw, 'b hk n c')
+            sign_scale = -1.0 if spec.negate else 1.0
+
+            if m == 0 or n == 0:
+                dq = torch.zeros_like(q_raw) if need_dq else None
+                dk = torch.zeros_like(k_raw) if need_dk else None
+                dw = torch.zeros_like(w_raw) if need_dw else None
+                db = torch.zeros_like(b_raw) if need_db else None
+                return dq, dk, dw, db, None, None, None
+
+            dq = dk = dw = db = None
+
             if spec.depth == 2:
-                lib = compile_mps_pairwise_lib(q_proj.dtype, spec.act_ids[0])
-                lib.pairwise_mlp2_fwd(
-                    q_proj, k_proj, w_flat, b_flat, out,
-                    (m, n, heads, k_heads),
-                    (h1, spec.act_ids[0], int(spec.per_head), int(gqa_mod_layout)),
-                    (sign_scale, 0.0, 0.0, 0.0),
-                    threads = (ceil_div(m, 32) * 128, ceil_div(n, 16), batch * heads),
-                    group_size = (128, 1, 1)
-                )
-            else:
-                lib = compile_mps_pairwise_lib(q_proj.dtype, None)
-                meta_tensor = build_mlp_meta_tensor(spec.act_ids[0], rest_layout, q_proj.device)
-                max_h = max(spec.hidden_dims)
-                total_w = w_flat.shape[-1]
-                total_b = b_flat.shape[-1]
-                num_tiles = m * ceil_div(n, 8)
-                max_slots = max(1, min(num_tiles, (8 * 1024 * 1024) // max(1, batch * heads * 2 * 8 * max_h * 4)))
-                num_slots = max(1, min(num_tiles, max_slots, 64))
-                scratch = torch.empty((batch * heads * num_slots, 2, 8, max_h), device = q_proj.device, dtype = torch.float32)
+                lib = compile_mps_pairwise_lib(q_raw.dtype, spec.act_ids[0])
+                if need_dq or need_dw:
+                    num_q_tiles = ceil_div(m, 16)
+                    dq_f32 = torch.empty((batch, heads, m, h1), device = q_raw.device, dtype = torch.float32) if need_dq else q_raw.new_empty(1, dtype = torch.float32)
+                    dw_part = torch.empty((batch, heads, num_q_tiles, h1), device = q_raw.device, dtype = torch.float32) if need_dw else q_raw.new_empty(1, dtype = torch.float32)
 
-                lib.pairwise_mlp_deep_fwd(
-                    q_proj, k_proj, w_flat, b_flat, meta_tensor, out, scratch,
+                    lib.pairwise_mlp2_bwd_dq_dw(
+                        grad_out_f32, q_raw, k_raw, w_raw, dq_f32, dw_part,
+                        (m, n, heads, k_heads),
+                        (h1, spec.act_ids[0], int(spec.per_head), int(gqa_mod_layout)),
+                        (num_q_tiles, int(need_dq), int(need_dw), 0),
+                        (sign_scale, 0.0, 0.0, 0.0),
+                        threads = (num_q_tiles * 128, ceil_div(h1, 8), batch * heads),
+                        group_size = (128, 1, 1)
+                    )
+                    if need_dq:
+                        dq = dq_f32.to(q_raw.dtype)
+                    if need_dw:
+                        dw = dw_part.sum(dim = (0, 2)) if spec.per_head else dw_part.sum(dim = (0, 1, 2), keepdim = False).unsqueeze(0)
+
+                if need_db:
+                    db_raw = (grad_out_f32 * sign_scale).sum(dim = (0, 2, 3)) if spec.per_head else (grad_out_f32 * sign_scale).sum().reshape(1)
+                    db = db_raw.reshape_as(b_raw)
+
+                if need_dk:
+                    dk_f32 = torch.empty((batch, k_heads, n, h1), device = k_raw.device, dtype = torch.float32)
+                    lib.pairwise_mlp2_bwd_dk(
+                        grad_out_f32, q_raw, k_raw, w_raw, dk_f32,
+                        (m, n, heads, k_heads),
+                        (h1, spec.act_ids[0], int(spec.per_head), int(gqa_mod_layout)),
+                        (sign_scale, 0.0, 0.0, 0.0),
+                        threads = (ceil_div(n, 16) * 128, ceil_div(h1, 8), batch * k_heads),
+                        group_size = (128, 1, 1)
+                    )
+                    dk = dk_f32.to(k_raw.dtype)
+            else:
+                lib = compile_mps_pairwise_lib(q_raw.dtype, None)
+                if not exists(meta_tensor):
+                    meta_tensor = build_mlp_meta_tensor(spec.act_ids[0], rest_layout, q_raw.device)
+                max_h = max(spec.hidden_dims)
+                total_w = w_raw.shape[-1]
+                total_b = b_raw.shape[-1]
+                planes_per_sg = 2 * (spec.depth - 1) + 3
+
+                bytes_per_sg = (planes_per_sg * 8 * max_h + (total_w if need_dw else 0) + (total_b if need_db else 0)) * 4
+                max_slots_mem = max(1, (32 * 1024 * 1024) // max(1, batch * heads * bytes_per_sg))
+                num_slots = max(1, min(m, max_slots_mem, 32))
+                num_sg_slots = num_slots
+
+                dq_f32 = torch.zeros((batch, heads, m, h1), device = q_raw.device, dtype = torch.float32) if need_dq else q_raw.new_empty(1, dtype = torch.float32)
+                dk_f32 = torch.zeros((batch, k_heads, n, h1), device = k_raw.device, dtype = torch.float32) if need_dk else k_raw.new_empty(1, dtype = torch.float32)
+                dw_part = torch.zeros((batch, heads, num_sg_slots, total_w), device = q_raw.device, dtype = torch.float32) if need_dw else q_raw.new_empty(1, dtype = torch.float32)
+                db_part = torch.zeros((batch, heads, num_sg_slots, total_b), device = q_raw.device, dtype = torch.float32) if need_db else q_raw.new_empty(1, dtype = torch.float32)
+                scratch = torch.empty((batch * heads * num_sg_slots, planes_per_sg, 8, max_h), device = q_raw.device, dtype = torch.float32)
+
+                lib.pairwise_mlp_deep_bwd(
+                    grad_out_f32, q_raw, k_raw, w_raw, b_raw, meta_tensor,
+                    dq_f32, dk_f32, dw_part, db_part, scratch,
                     (m, n, heads, k_heads),
                     (h1, spec.depth, max_h, total_w),
                     (total_b, num_slots, int(spec.per_head), int(gqa_mod_layout)),
+                    (int(need_dq), int(need_dk), int(need_dw), int(need_db)),
                     (sign_scale, 0.0, 0.0, 0.0),
                     threads = (num_slots * 32, 1, batch * heads),
                     group_size = (32, 1, 1)
                 )
 
-        ctx.save_for_backward(q_proj, k_proj, w_flat, b_flat, meta_tensor)
-        ctx.meta = (spec, rest_layout, gqa_mod_layout)
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_out: Tensor):
-        q_proj, k_proj, w_flat, b_flat, meta_tensor = ctx.saved_tensors
-        spec, rest_layout, gqa_mod_layout = ctx.meta
-        need_dq, need_dk, need_dw, need_db = ctx.needs_input_grad[:4]
-
-        batch, heads, m, h1 = shape(q_proj, 'b h m c')
-        _, k_heads, n, _ = shape(k_proj, 'b hk n c')
-        sign_scale = -1.0 if spec.negate else 1.0
-
-        if m == 0 or n == 0:
-            dq = torch.zeros_like(q_proj) if need_dq else None
-            dk = torch.zeros_like(k_proj) if need_dk else None
-            dw = torch.zeros_like(w_flat) if need_dw else None
-            db = torch.zeros_like(b_flat) if need_db else None
-            return dq, dk, dw, db, None, None, None
-
-        grad_out_f32 = grad_out.float().contiguous()
-        dq = dk = dw = db = None
-
-        if spec.depth == 2:
-            lib = compile_mps_pairwise_lib(q_proj.dtype, spec.act_ids[0])
-            if need_dq or need_dw:
-                num_q_tiles = ceil_div(m, 16)
-                dq_f32 = torch.empty((batch, heads, m, h1), device = q_proj.device, dtype = torch.float32) if need_dq else q_proj.new_empty(1, dtype = torch.float32)
-                dw_part = torch.empty((batch, heads, num_q_tiles, h1), device = q_proj.device, dtype = torch.float32) if need_dw else q_proj.new_empty(1, dtype = torch.float32)
-
-                lib.pairwise_mlp2_bwd_dq_dw(
-                    grad_out_f32, q_proj, k_proj, w_flat, dq_f32, dw_part,
-                    (m, n, heads, k_heads),
-                    (h1, spec.act_ids[0], int(spec.per_head), int(gqa_mod_layout)),
-                    (num_q_tiles, int(need_dq), int(need_dw), 0),
-                    (sign_scale, 0.0, 0.0, 0.0),
-                    threads = (num_q_tiles * 128, ceil_div(h1, 8), batch * heads),
-                    group_size = (128, 1, 1)
-                )
                 if need_dq:
-                    dq = dq_f32.to(q_proj.dtype)
+                    dq = dq_f32.to(q_raw.dtype)
+                if need_dk:
+                    dk = dk_f32.to(k_raw.dtype)
                 if need_dw:
-                    dw = dw_part.sum(dim = (0, 2)) if spec.per_head else dw_part.sum(dim = (0, 1, 2), keepdim = False).unsqueeze(0)
+                    dw = dw_part.sum(dim = (0, 2)) if spec.per_head else dw_part.sum(dim = (0, 1, 2)).unsqueeze(0)
+                if need_db:
+                    db = db_part.sum(dim = (0, 2)) if spec.per_head else db_part.sum(dim = (0, 1, 2)).unsqueeze(0)
 
-            if need_db:
-                db_raw = (grad_out_f32 * sign_scale).sum(dim = (0, 2, 3)) if spec.per_head else (grad_out_f32 * sign_scale).sum().reshape(1)
-                db = db_raw.reshape_as(b_flat)
-
-            if need_dk:
-                dk_f32 = torch.empty((batch, k_heads, n, h1), device = k_proj.device, dtype = torch.float32)
-                lib.pairwise_mlp2_bwd_dk(
-                    grad_out_f32, q_proj, k_proj, w_flat, dk_f32,
-                    (m, n, heads, k_heads),
-                    (h1, spec.act_ids[0], int(spec.per_head), int(gqa_mod_layout)),
-                    (sign_scale, 0.0, 0.0, 0.0),
-                    threads = (ceil_div(n, 16) * 128, ceil_div(h1, 8), batch * k_heads),
-                    group_size = (128, 1, 1)
-                )
-                dk = dk_f32.to(k_proj.dtype)
-        else:
-            lib = compile_mps_pairwise_lib(q_proj.dtype, None)
-            if not exists(meta_tensor):
-                meta_tensor = build_mlp_meta_tensor(spec.act_ids[0], rest_layout, q_proj.device)
-            max_h = max(spec.hidden_dims)
-            total_w = w_flat.shape[-1]
-            total_b = b_flat.shape[-1]
-            planes_per_sg = 2 * (spec.depth - 1) + 3
-
-            # bound scratch + partial buffers to <= 32 MB
-            bytes_per_sg = (planes_per_sg * 8 * max_h + (total_w if need_dw else 0) + (total_b if need_db else 0)) * 4
-            max_slots_mem = max(1, (32 * 1024 * 1024) // max(1, batch * heads * bytes_per_sg))
-            num_slots = max(1, min(m, max_slots_mem, 32))
-            num_sg_slots = num_slots
-
-            dq_f32 = torch.zeros((batch, heads, m, h1), device = q_proj.device, dtype = torch.float32) if need_dq else q_proj.new_empty(1, dtype = torch.float32)
-            dk_f32 = torch.zeros((batch, k_heads, n, h1), device = k_proj.device, dtype = torch.float32) if need_dk else k_proj.new_empty(1, dtype = torch.float32)
-            dw_part = torch.zeros((batch, heads, num_sg_slots, total_w), device = q_proj.device, dtype = torch.float32) if need_dw else q_proj.new_empty(1, dtype = torch.float32)
-            db_part = torch.zeros((batch, heads, num_sg_slots, total_b), device = q_proj.device, dtype = torch.float32) if need_db else q_proj.new_empty(1, dtype = torch.float32)
-            scratch = torch.empty((batch * heads * num_sg_slots, planes_per_sg, 8, max_h), device = q_proj.device, dtype = torch.float32)
-
-            lib.pairwise_mlp_deep_bwd(
-                grad_out_f32, q_proj, k_proj, w_flat, b_flat, meta_tensor,
-                dq_f32, dk_f32, dw_part, db_part, scratch,
-                (m, n, heads, k_heads),
-                (h1, spec.depth, max_h, total_w),
-                (total_b, num_slots, int(spec.per_head), int(gqa_mod_layout)),
-                (int(need_dq), int(need_dk), int(need_dw), int(need_db)),
-                (sign_scale, 0.0, 0.0, 0.0),
-                threads = (num_slots * 32, 1, batch * heads),
-                group_size = (32, 1, 1)
-            )
-
-            if need_dq:
-                dq = dq_f32.to(q_proj.dtype)
-            if need_dk:
-                dk = dk_f32.to(k_proj.dtype)
-            if need_dw:
-                dw = dw_part.sum(dim = (0, 2)) if spec.per_head else dw_part.sum(dim = (0, 1, 2)).unsqueeze(0)
-            if need_db:
-                db = db_part.sum(dim = (0, 2)) if spec.per_head else db_part.sum(dim = (0, 1, 2)).unsqueeze(0)
-
-        return dq, dk, dw, db, None, None, None
+            return dq, dk, dw, db, None, None, None
 
 def mps_learned_distance_pairwise(
     q: Tensor,
@@ -1167,7 +1434,7 @@ def mps_learned_distance_pairwise(
     orig_dtype = torch.promote_types(q.dtype, k.dtype)
     q_proj, k_proj = project_qk_layer1(q, k, spec, gqa_mod_layout = gqa_mod_layout)
     w_flat, b_flat, rest_layout = pack_mlp_rest(spec, q.device)
-    out = MPSLearnedDistancePairwise.apply(q_proj, k_proj, w_flat, b_flat, spec, rest_layout, gqa_mod_layout)
+    out = MPSLearnedDistancePairwise.apply(q_proj, k_proj, w_flat, b_flat, spec, rest_layout, gqa_mod_layout)[0]
     return out.to(orig_dtype)
 
 # flash attention (metal / mps)
@@ -2515,10 +2782,28 @@ def compile_mps_mlp_flash_kernels(spec: MPSMLPFlashSpec) -> MPSMLPFlashKernels:
     lib = torch.mps.compile_shader(build_mps_mlp_flash_source(spec, nsg, bi))
     return MPSMLPFlashKernels(lib = lib, nsg = nsg, threads = nsg * 32, block_outer = nsg * 8, block_inner = bi)
 
+def _make_mps_mlp_flash_spec(
+    dtype: torch.dtype, dim_v: int, spec: FusableMLPSpec,
+    causal: bool, window_size: int, mask_u8: Tensor | None, is_full_mask: bool,
+    has_bias: bool, softclamp_value: float, has_sink: bool, sink_per_query: bool,
+    gqa_mod_layout: bool, pos: PreparedPosEmb, cog: PreparedCogSigned
+) -> MPSMLPFlashSpec:
+    return MPSMLPFlashSpec(
+        dtype = dtype, dim_v = dim_v,
+        depth_is_2 = (spec.depth == 2),
+        act0 = spec.act_ids[0] if spec.depth == 2 else None,
+        causal = causal, has_window = window_size > 0,
+        has_key_mask = exists(mask_u8) and not is_full_mask,
+        has_full_mask = exists(mask_u8) and is_full_mask,
+        has_bias = has_bias, has_softclamp = softclamp_value > 0.,
+        has_sink = has_sink, sink_per_query = sink_per_query,
+        gqa_mod_layout = gqa_mod_layout, per_head = spec.per_head,
+        has_rel_proj = pos.has_rel_proj, rel_r = pos.rel_r, cog_mode = cog.cog_mode
+    )
+
 class MPSLearnedDistanceFlashAttention(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx,
         q_proj: Tensor,
         k_proj: Tensor,
         v: Tensor,
@@ -2543,240 +2828,312 @@ class MPSLearnedDistanceFlashAttention(torch.autograd.Function):
         window_size: int,
         gqa_mod_layout: bool,
         cog: PreparedCogSigned
-    ) -> Tensor:
-        q_proj = ensure_aligned(q_proj)
-        k_proj = ensure_aligned(k_proj)
-        v = ensure_aligned(v)
-        w_flat = w_flat.float().contiguous()
-        b_flat = b_flat.float().contiguous()
+    ):
+        with raw_kernel_context():
+            q_raw = ensure_aligned(unwrap_primal(q_proj))
+            k_raw = ensure_aligned(unwrap_primal(k_proj))
+            v_raw = ensure_aligned(unwrap_primal(v))
+            w_raw = unwrap_primal(w_flat).float().contiguous()
+            b_raw = unwrap_primal(b_flat).float().contiguous()
+            mask_raw = unwrap_optional_primal(mask_u8)
+            sink_raw = unwrap_optional_primal(sink_logits)
+            bias_in = unwrap_optional_primal(attn_bias)
 
-        batch, heads, q_len, h1 = shape(q_proj, 'b h n c')
-        _, k_heads, k_len, _ = shape(k_proj, 'b hk nk c')
-        _, kv_heads, _, dim_v = shape(v, 'b hkv nk dv')
+            batch, heads, q_len, h1 = shape(q_raw, 'b h n c')
+            _, k_heads, k_len, _ = shape(k_raw, 'b hk nk c')
+            _, kv_heads, _, dim_v = shape(v_raw, 'b hkv nk dv')
 
-        sink_f32, sink_per_query = normalize_sink(sink_logits, batch, heads, q_len, q_proj.device)
+            bias_f32 = normalize_attn_bias(bias_in, batch, heads, q_len, k_len, q_raw.device)[0] if exists(bias_in) else None
+            sink_f32, sink_per_query = normalize_sink(sink_raw, batch, heads, q_len, q_raw.device)
+            eff_scale = (-float(scale)) if spec.negate else float(scale)
+            inv_softclamp = (1.0 / softclamp_value) if softclamp_value > 0. else 0.0
+            rel_w_f32 = ensure_aligned(unwrap_primal(rel_w).float()) if (pos.has_rel_proj and exists(rel_w)) else pos.tensors[4]
+            rel_bank_f32 = ensure_aligned(unwrap_primal(rel_bank).float()) if (pos.has_rel_proj and exists(rel_bank)) else pos.tensors[5]
+
+            flash_spec = _make_mps_mlp_flash_spec(
+                q_raw.dtype, dim_v, spec, causal, window_size, mask_raw, is_full_mask,
+                exists(bias_f32), softclamp_value, exists(sink_f32), sink_per_query,
+                gqa_mod_layout, pos, cog
+            )
+            kernels = compile_mps_mlp_flash_kernels(flash_spec)
+
+            out = torch.empty((batch, heads, q_len, dim_v), device = q_raw.device, dtype = q_raw.dtype)
+            lse = torch.empty((batch, heads, q_len), device = q_raw.device, dtype = torch.float32)
+            dummy_u8, dummy_f32 = dummy_buffers(q_raw.device)
+            dummy_i32 = torch.empty(1, dtype = torch.int32, device = q_raw.device)
+
+            num_q_tiles = ceil_div(q_len, kernels.block_outer)
+            max_h = max(spec.hidden_dims)
+            total_w = w_raw.shape[-1]
+            total_b = b_raw.shape[-1]
+
+            meta_tensor = None
+            if spec.depth == 2:
+                num_slots = num_q_tiles
+                scratch = dummy_f32
+            else:
+                meta_tensor = build_mlp_meta_tensor(spec.act_ids[0], rest_layout, q_raw.device)
+                max_slots_mem = max(1, (16 * 1024 * 1024) // max(1, batch * heads * kernels.nsg * 2 * 8 * max_h * 4))
+                num_slots = max(1, min(num_q_tiles, max_slots_mem, 32))
+                scratch = torch.empty((batch * heads * num_slots * kernels.nsg, 2, 8, max_h), device = q_raw.device, dtype = torch.float32)
+
+            kernels.lib.mlp_flash_fwd(
+                q_raw, k_raw, v_raw, w_raw, b_raw,
+                default(meta_tensor, dummy_i32),
+                default(mask_raw, dummy_u8),
+                default(bias_f32, dummy_f32),
+                default(sink_f32, dummy_f32),
+                out, lse, scratch,
+                (q_len, k_len, heads, kv_heads),
+                (k_heads, h1, spec.depth, max_h),
+                (total_w, total_b, num_slots, spec.act_ids[0]),
+                (int(window_size), *mask_strides),
+                (*bias_strides, 0),
+                (eff_scale, float(softclamp_value), inv_softclamp, 0.0),
+                default(rel_w_f32, dummy_f32),
+                default(rel_bank_f32, dummy_f32),
+                (pos.rel_max_dist, pos.prefix_kv, 0, 0),
+                default(cog.mask_u8, dummy_u8),
+                threads = (num_slots * kernels.threads, heads, batch),
+                group_size = (kernels.threads, 1, 1)
+            )
+
+            return (
+                out, lse.detach(), detach_optional(meta_tensor), detach_optional(sink_f32),
+                detach_optional(bias_f32), detach_optional(rel_w_f32), detach_optional(rel_bank_f32)
+            )
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (
+            q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank,
+            mask_u8, is_full_mask, mask_strides, bias_strides, bias_is_broadcast, bias_meta,
+            pos, spec, rest_layout, causal, scale, softclamp_value, window_size, gqa_mod_layout, cog
+        ) = inputs
+        out, lse, meta_tensor, sink_f32, bias_f32, rel_w_f32, rel_bank_f32 = output
+        ctx.mark_non_differentiable(*filter(exists, (lse, meta_tensor, sink_f32, bias_f32, rel_w_f32, rel_bank_f32)))
+
+        dim_v = v.shape[-1]
+        sink_per_query = exists(sink_logits) and sink_logits.ndim == 3
         eff_scale = (-float(scale)) if spec.negate else float(scale)
-        inv_softclamp = (1.0 / softclamp_value) if softclamp_value > 0. else 0.0
-        rel_w_f32, rel_bank_f32 = pos.tensors[4], pos.tensors[5]
-
-        flash_spec = MPSMLPFlashSpec(
-            dtype = q_proj.dtype,
-            dim_v = dim_v,
-            depth_is_2 = (spec.depth == 2),
-            act0 = spec.act_ids[0] if spec.depth == 2 else None,
-            causal = causal,
-            has_window = window_size > 0,
-            has_key_mask = exists(mask_u8) and not is_full_mask,
-            has_full_mask = exists(mask_u8) and is_full_mask,
-            has_bias = exists(attn_bias),
-            has_softclamp = softclamp_value > 0.,
-            has_sink = exists(sink_f32),
-            sink_per_query = sink_per_query,
-            gqa_mod_layout = gqa_mod_layout,
-            per_head = spec.per_head,
-            has_rel_proj = pos.has_rel_proj,
-            rel_r = pos.rel_r,
-            cog_mode = cog.cog_mode,
+        flash_spec = _make_mps_mlp_flash_spec(
+            q_proj.dtype, dim_v, spec, causal, window_size, mask_u8, is_full_mask,
+            exists(attn_bias), softclamp_value, exists(sink_logits), sink_per_query,
+            gqa_mod_layout, pos, cog
         )
-        kernels = compile_mps_mlp_flash_kernels(flash_spec)
-
-        out = torch.empty((batch, heads, q_len, dim_v), device = q_proj.device, dtype = q_proj.dtype)
-        lse = torch.empty((batch, heads, q_len), device = q_proj.device, dtype = torch.float32)
-        dummy_u8, dummy_f32 = dummy_buffers(q_proj.device)
-        dummy_i32 = torch.empty(1, dtype = torch.int32, device = q_proj.device)
-
-        num_q_tiles = ceil_div(q_len, kernels.block_outer)
-        max_h = max(spec.hidden_dims)
-        total_w = w_flat.shape[-1]
-        total_b = b_flat.shape[-1]
-
-        meta_tensor = None
-        if spec.depth == 2:
-            num_slots = num_q_tiles
-            scratch = dummy_f32
-        else:
-            meta_tensor = build_mlp_meta_tensor(spec.act_ids[0], rest_layout, q_proj.device)
-            max_slots_mem = max(1, (16 * 1024 * 1024) // max(1, batch * heads * kernels.nsg * 2 * 8 * max_h * 4))
-            num_slots = max(1, min(num_q_tiles, max_slots_mem, 32))
-            scratch = torch.empty((batch * heads * num_slots * kernels.nsg, 2, 8, max_h), device = q_proj.device, dtype = torch.float32)
-
-        kernels.lib.mlp_flash_fwd(
-            q_proj, k_proj, v, w_flat, b_flat,
-            default(meta_tensor, dummy_i32),
-            default(mask_u8, dummy_u8),
-            default(attn_bias, dummy_f32),
-            default(sink_f32, dummy_f32),
-            out, lse, scratch,
-            (q_len, k_len, heads, kv_heads),
-            (k_heads, h1, spec.depth, max_h),
-            (total_w, total_b, num_slots, spec.act_ids[0]),
-            (int(window_size), *mask_strides),
-            (*bias_strides, 0),
-            (eff_scale, float(softclamp_value), inv_softclamp, 0.0),
-            default(rel_w_f32, dummy_f32),
-            default(rel_bank_f32, dummy_f32),
-            (pos.rel_max_dist, pos.prefix_kv, 0, 0),
-            default(cog.mask_u8, dummy_u8),
-            threads = (num_slots * kernels.threads, heads, batch),
-            group_size = (kernels.threads, 1, 1)
+        saved = (
+            q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank,
+            meta_tensor, out, lse, mask_u8, bias_f32, sink_f32, rel_w_f32, rel_bank_f32, cog.mask_u8
         )
-
-        ctx.save_for_backward(q_proj, k_proj, v, w_flat, b_flat, meta_tensor, out, lse, mask_u8, attn_bias, sink_f32, rel_w_f32, rel_bank_f32, cog.mask_u8)
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
         ctx.meta = (
             flash_spec, spec, rest_layout, eff_scale, float(softclamp_value), int(window_size),
             mask_strides, bias_strides, bias_is_broadcast, bias_meta,
-            sink_logits.dtype if exists(sink_logits) else None, sink_per_query, pos, cog.mask_bool
+            sink_logits.dtype if exists(sink_logits) else None, sink_per_query, pos, cog.mask_bool,
+            is_full_mask, causal, gqa_mod_layout
         )
-        return out
 
     @staticmethod
-    def backward(ctx, grad_out: Tensor):
-        q_proj, k_proj, v, w_flat, b_flat, meta_tensor, out, lse, mask_u8, attn_bias, sink_f32, rel_w_f32, rel_bank_f32, cog_u8 = ctx.saved_tensors
+    def jvp(ctx, tq, tk, tv, tw, tb, tsink, tbias, trw, trb, *_):
+        (
+            q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank,
+            _, out, _, mask_u8, _, _, _, _, _
+        ) = ctx.saved_for_forward
         (
             flash_spec, spec, rest_layout, eff_scale, softclamp_value, window_size,
-            mask_strides, bias_strides, bias_is_broadcast, bias_meta, sink_dtype, sink_per_query, pos, cog_mask_bool
+            _, _, _, _, _, _, pos, cog_mask_bool, is_full_mask, causal, gqa_mod_layout
+        ) = ctx.meta
+
+        def tiled_fn(q_i, k_i, v_i, w_i, b_i, s_i, ab_i, rw_i, rb_i):
+            return _mps_ld_flash_tiled(
+                q_i, k_i, v_i, w_i, b_i, s_i, ab_i, rw_i, rb_i,
+                mask_u8, is_full_mask, causal, eff_scale, softclamp_value, window_size,
+                gqa_mod_layout, pos, spec, rest_layout, flash_spec.cog_mode, cog_mask_bool
+            )
+
+        t_out = eval_jvp_via_vjp(
+            tiled_fn,
+            (q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank),
+            (tq, tk, tv, tw, tb, tsink, tbias, trw, trb),
+            out
+        )
+        return (t_out,) + (None,) * 6
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor, *_):
+        (
+            q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank,
+            meta_tensor, out, lse, mask_u8, bias_f32, sink_f32, rel_w_f32, rel_bank_f32, cog_u8
+        ) = ctx.saved_tensors
+        (
+            flash_spec, spec, rest_layout, eff_scale, softclamp_value, window_size,
+            mask_strides, bias_strides, bias_is_broadcast, bias_meta, sink_dtype, sink_per_query,
+            pos, cog_mask_bool, is_full_mask, causal, gqa_mod_layout
         ) = ctx.meta
 
         need_dq, need_dk, need_dv, need_dw, need_db, need_sink, need_dbias, need_drel_w, need_drel_bank = ctx.needs_input_grad[:9]
         need_drel_w = bool(pos.has_rel_proj and need_drel_w)
         need_drel_bank = bool(pos.has_rel_proj and need_drel_bank)
-        grad_out = ensure_aligned(grad_out.to(q_proj.dtype))
 
-        batch, heads, q_len, h1 = shape(q_proj, 'b h n c')
-        _, k_heads, k_len, _ = shape(k_proj, 'b hk nk c')
-        _, kv_heads, _, dim_v = shape(v, 'b hkv nk dv')
+        if needs_higher_order(q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank, grad_out):
+            def tiled_fn(q_i, k_i, v_i, w_i, b_i, s_i, ab_i, rw_i, rb_i):
+                return _mps_ld_flash_tiled(
+                    q_i, k_i, v_i, w_i, b_i, s_i, ab_i, rw_i, rb_i,
+                    mask_u8, is_full_mask, causal, eff_scale, softclamp_value, window_size,
+                    gqa_mod_layout, pos, spec, rest_layout, flash_spec.cog_mode, cog_mask_bool
+                )
 
-        kernels = compile_mps_mlp_flash_kernels(flash_spec)
-        dummy_u8, dummy_f32 = dummy_buffers(q_proj.device)
-        dummy_i32 = torch.empty(1, dtype = torch.int32, device = q_proj.device)
-        inv_softclamp = (1.0 / softclamp_value) if softclamp_value > 0. else 0.0
+            grads = eval_vjp(
+                tiled_fn,
+                (q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank),
+                grad_out.to(q_proj.dtype),
+                (need_dq, need_dk, need_dv, need_dw, need_db, need_sink, need_dbias, need_drel_w, need_drel_bank)
+            )
+            return (*grads,) + (None,) * 15
 
-        delta_vec = torch.empty((batch, heads, q_len), device = q_proj.device, dtype = torch.float32)
-        kernels.lib.mlp_flash_bwd_delta(
-            out, grad_out, delta_vec, (q_len, heads, 0, 0),
-            threads = (q_len * 32, heads, batch),
-            group_size = (32, 1, 1)
-        )
+        with raw_kernel_context():
+            q_raw = ensure_aligned(unwrap_primal(q_proj))
+            k_raw = ensure_aligned(unwrap_primal(k_proj))
+            v_raw = ensure_aligned(unwrap_primal(v))
+            w_raw = unwrap_primal(w_flat).float().contiguous()
+            b_raw = unwrap_primal(b_flat).float().contiguous()
+            out_raw = ensure_aligned(unwrap_primal(out))
+            grad_out_raw = ensure_aligned(unwrap_primal(grad_out).to(q_raw.dtype))
 
-        max_h = max(spec.hidden_dims)
-        total_w = w_flat.shape[-1]
-        total_b = b_flat.shape[-1]
-        planes_per_sg = 2 * (spec.depth - 1) + 3
+            batch, heads, q_len, h1 = shape(q_raw, 'b h n c')
+            _, k_heads, k_len, _ = shape(k_raw, 'b hk nk c')
+            _, kv_heads, _, dim_v = shape(v_raw, 'b hkv nk dv')
 
-        dq = dk = dv = dw = db = grad_sink = grad_bias = grad_rel_w = grad_rel_bank = None
+            kernels = compile_mps_mlp_flash_kernels(flash_spec)
+            dummy_u8, dummy_f32 = dummy_buffers(q_raw.device)
+            dummy_i32 = torch.empty(1, dtype = torch.int32, device = q_raw.device)
+            inv_softclamp = (1.0 / softclamp_value) if softclamp_value > 0. else 0.0
 
-        # dQ + dW + dB + dBias + dRelProj
-        if need_dq or need_dw or need_db or need_dbias or need_drel_w or need_drel_bank:
-            num_q_tiles = ceil_div(q_len, kernels.block_outer)
-            per_sg_bytes = (
-                (0 if spec.depth == 2 else planes_per_sg * 8 * max_h)
-                + (total_w if need_dw else 0)
-                + (total_b if need_db else 0)
-            ) * 4
-            if per_sg_bytes > 0:
-                max_slots_mem = max(1, (32 * 1024 * 1024) // max(1, batch * heads * kernels.nsg * per_sg_bytes))
-                num_slots = max(1, min(num_q_tiles, max_slots_mem, 16 if spec.depth > 2 else 32))
-            else:
-                num_slots = num_q_tiles
-
-            num_sg_slots = num_slots * kernels.nsg
-            dq_f32 = torch.zeros((batch, heads, q_len, h1), device = q_proj.device, dtype = torch.float32) if need_dq else dummy_f32
-            dw_part = torch.zeros((batch, heads, num_sg_slots, total_w), device = q_proj.device, dtype = torch.float32) if need_dw else dummy_f32
-            db_part = torch.zeros((batch, heads, num_sg_slots, total_b), device = q_proj.device, dtype = torch.float32) if need_db else dummy_f32
-            dbias_f32 = torch.zeros_like(attn_bias) if (exists(attn_bias) and need_dbias) else dummy_f32
-            d_rel_w_f32 = torch.zeros((batch, heads, q_len, pos.rel_r), device = q_proj.device, dtype = torch.float32) if need_drel_w else dummy_f32
-            d_rel_bank_f32 = torch.zeros((pos.rel_r, pos.rel_max_dist), device = q_proj.device, dtype = torch.float32) if need_drel_bank else dummy_f32
-            scratch = (
-                dummy_f32 if spec.depth == 2 else
-                torch.empty((batch * heads * num_sg_slots, planes_per_sg, 8, max_h), device = q_proj.device, dtype = torch.float32)
+            delta_vec = torch.empty((batch, heads, q_len), device = q_raw.device, dtype = torch.float32)
+            kernels.lib.mlp_flash_bwd_delta(
+                out_raw, grad_out_raw, delta_vec, (q_len, heads, 0, 0),
+                threads = (q_len * 32, heads, batch),
+                group_size = (32, 1, 1)
             )
 
-            flags = (
-                int(need_dq)
-                | (int(need_dw) << 1)
-                | (int(need_db) << 2)
-                | (int(need_dbias) << 3)
-                | (int(bias_is_broadcast) << 4)
-                | (int(need_drel_w) << 5)
-                | (int(need_drel_bank) << 6)
-            )
-            kernels.lib.mlp_flash_bwd_dq(
-                q_proj, k_proj, v, grad_out, lse, delta_vec, w_flat, b_flat,
-                default(meta_tensor, dummy_i32),
-                default(mask_u8, dummy_u8),
-                default(attn_bias, dummy_f32),
-                dq_f32, dw_part, db_part, dbias_f32, scratch,
-                (q_len, k_len, heads, kv_heads),
-                (k_heads, h1, spec.depth, max_h),
-                (total_w, total_b, num_slots, spec.act_ids[0]),
-                (window_size, *mask_strides),
-                (*bias_strides, flags),
-                (eff_scale, softclamp_value, inv_softclamp, 0.0),
-                default(rel_w_f32, dummy_f32),
-                default(rel_bank_f32, dummy_f32),
-                d_rel_w_f32, d_rel_bank_f32,
-                (pos.rel_max_dist, pos.prefix_kv, 0, 0),
-                default(cog_u8, dummy_u8),
-                threads = (num_slots * kernels.threads, heads, batch),
-                group_size = (kernels.threads, 1, 1)
-            )
+            max_h = max(spec.hidden_dims)
+            total_w = w_raw.shape[-1]
+            total_b = b_raw.shape[-1]
+            planes_per_sg = 2 * (spec.depth - 1) + 3
 
-            if need_dq:
-                dq = dq_f32.to(q_proj.dtype)
-            if need_dw:
-                dw = dw_part.sum(dim = (0, 2)) if spec.per_head else dw_part.sum(dim = (0, 1, 2)).unsqueeze(0)
-            if need_db:
-                db = db_part.sum(dim = (0, 2)) if spec.per_head else db_part.sum(dim = (0, 1, 2)).unsqueeze(0)
-            if exists(attn_bias) and need_dbias:
-                grad_bias = restore_grad(dbias_f32, bias_meta)
-            if need_drel_w:
-                grad_rel_w = restore_grad(d_rel_w_f32, pos.rel_w_meta)
-            if need_drel_bank:
-                grad_rel_bank = restore_grad(d_rel_bank_f32, pos.rel_bank_meta)
+            dq = dk = dv = dw = db = grad_sink = grad_bias = grad_rel_w = grad_rel_bank = None
 
-        # dK + dV
-        if need_dk or need_dv:
-            num_k_tiles = ceil_div(k_len, kernels.block_outer)
-            if spec.depth == 2:
-                num_slots_k = num_k_tiles
-                scratch_k = dummy_f32
-            else:
-                max_slots_k = max(1, (32 * 1024 * 1024) // max(1, batch * kv_heads * kernels.nsg * planes_per_sg * 8 * max_h * 4))
-                num_slots_k = max(1, min(num_k_tiles, max_slots_k, 16))
-                scratch_k = torch.empty((batch * kv_heads * num_slots_k * kernels.nsg, planes_per_sg, 8, max_h), device = q_proj.device, dtype = torch.float32)
+            if need_dq or need_dw or need_db or need_dbias or need_drel_w or need_drel_bank:
+                num_q_tiles = ceil_div(q_len, kernels.block_outer)
+                per_sg_bytes = (
+                    (0 if spec.depth == 2 else planes_per_sg * 8 * max_h)
+                    + (total_w if need_dw else 0)
+                    + (total_b if need_db else 0)
+                ) * 4
+                if per_sg_bytes > 0:
+                    max_slots_mem = max(1, (32 * 1024 * 1024) // max(1, batch * heads * kernels.nsg * per_sg_bytes))
+                    num_slots = max(1, min(num_q_tiles, max_slots_mem, 16 if spec.depth > 2 else 32))
+                else:
+                    num_slots = num_q_tiles
 
-            dk_f32 = torch.zeros((batch, k_heads, k_len, h1), device = k_proj.device, dtype = torch.float32) if need_dk else dummy_f32
-            dv_out = torch.empty_like(v) if need_dv else v.new_empty(1)
+                num_sg_slots = num_slots * kernels.nsg
+                dq_f32 = torch.zeros((batch, heads, q_len, h1), device = q_raw.device, dtype = torch.float32) if need_dq else dummy_f32
+                dw_part = torch.zeros((batch, heads, num_sg_slots, total_w), device = q_raw.device, dtype = torch.float32) if need_dw else dummy_f32
+                db_part = torch.zeros((batch, heads, num_sg_slots, total_b), device = q_raw.device, dtype = torch.float32) if need_db else dummy_f32
+                dbias_f32 = torch.zeros_like(bias_f32) if (exists(bias_f32) and need_dbias) else dummy_f32
+                d_rel_w_f32 = torch.zeros((batch, heads, q_len, pos.rel_r), device = q_raw.device, dtype = torch.float32) if need_drel_w else dummy_f32
+                d_rel_bank_f32 = torch.zeros((pos.rel_r, pos.rel_max_dist), device = q_raw.device, dtype = torch.float32) if need_drel_bank else dummy_f32
+                scratch = (
+                    dummy_f32 if spec.depth == 2 else
+                    torch.empty((batch * heads * num_sg_slots, planes_per_sg, 8, max_h), device = q_raw.device, dtype = torch.float32)
+                )
 
-            k_flags = int(need_dk) | (int(need_dv) << 1)
-            kernels.lib.mlp_flash_bwd_dkv(
-                q_proj, k_proj, v, grad_out, lse, delta_vec, w_flat, b_flat,
-                default(meta_tensor, dummy_i32),
-                default(mask_u8, dummy_u8),
-                default(attn_bias, dummy_f32),
-                dk_f32, dv_out, scratch_k,
-                (q_len, k_len, heads, kv_heads),
-                (k_heads, h1, spec.depth, max_h),
-                (total_w, total_b, num_slots_k, spec.act_ids[0]),
-                (window_size, *mask_strides),
-                (*bias_strides, k_flags),
-                (eff_scale, softclamp_value, inv_softclamp, 0.0),
-                default(rel_w_f32, dummy_f32),
-                default(rel_bank_f32, dummy_f32),
-                (pos.rel_max_dist, pos.prefix_kv, 0, 0),
-                default(cog_u8, dummy_u8),
-                threads = (num_slots_k * kernels.threads, kv_heads, batch),
-                group_size = (kernels.threads, 1, 1)
-            )
-            if need_dk:
-                dk = dk_f32.to(k_proj.dtype)
-            if need_dv:
-                dv = dv_out
+                flags = (
+                    int(need_dq)
+                    | (int(need_dw) << 1)
+                    | (int(need_db) << 2)
+                    | (int(need_dbias) << 3)
+                    | (int(bias_is_broadcast) << 4)
+                    | (int(need_drel_w) << 5)
+                    | (int(need_drel_bank) << 6)
+                )
+                kernels.lib.mlp_flash_bwd_dq(
+                    q_raw, k_raw, v_raw, grad_out_raw, lse, delta_vec, w_raw, b_raw,
+                    default(meta_tensor, dummy_i32),
+                    default(mask_u8, dummy_u8),
+                    default(bias_f32, dummy_f32),
+                    dq_f32, dw_part, db_part, dbias_f32, scratch,
+                    (q_len, k_len, heads, kv_heads),
+                    (k_heads, h1, spec.depth, max_h),
+                    (total_w, total_b, num_slots, spec.act_ids[0]),
+                    (window_size, *mask_strides),
+                    (*bias_strides, flags),
+                    (eff_scale, softclamp_value, inv_softclamp, 0.0),
+                    default(rel_w_f32, dummy_f32),
+                    default(rel_bank_f32, dummy_f32),
+                    d_rel_w_f32, d_rel_bank_f32,
+                    (pos.rel_max_dist, pos.prefix_kv, 0, 0),
+                    default(cog_u8, dummy_u8),
+                    threads = (num_slots * kernels.threads, heads, batch),
+                    group_size = (kernels.threads, 1, 1)
+                )
 
-        if exists(sink_f32) and need_sink:
-            grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, sink_per_query, sink_dtype, flash_spec.cog_mode, cog_mask_bool)
+                if need_dq:
+                    dq = dq_f32.to(q_raw.dtype)
+                if need_dw:
+                    dw = dw_part.sum(dim = (0, 2)) if spec.per_head else dw_part.sum(dim = (0, 1, 2)).unsqueeze(0)
+                if need_db:
+                    db = db_part.sum(dim = (0, 2)) if spec.per_head else db_part.sum(dim = (0, 1, 2)).unsqueeze(0)
+                if exists(bias_f32) and need_dbias:
+                    grad_bias = restore_grad(dbias_f32, bias_meta)
+                if need_drel_w:
+                    grad_rel_w = restore_grad(d_rel_w_f32, pos.rel_w_meta)
+                if need_drel_bank:
+                    grad_rel_bank = restore_grad(d_rel_bank_f32, pos.rel_bank_meta)
 
-        return (dq, dk, dv, dw, db, grad_sink, grad_bias, grad_rel_w, grad_rel_bank) + (None,) * 15
+            if need_dk or need_dv:
+                num_k_tiles = ceil_div(k_len, kernels.block_outer)
+                if spec.depth == 2:
+                    num_slots_k = num_k_tiles
+                    scratch_k = dummy_f32
+                else:
+                    max_slots_k = max(1, (32 * 1024 * 1024) // max(1, batch * kv_heads * kernels.nsg * planes_per_sg * 8 * max_h * 4))
+                    num_slots_k = max(1, min(num_k_tiles, max_slots_k, 16))
+                    scratch_k = torch.empty((batch * kv_heads * num_slots_k * kernels.nsg, planes_per_sg, 8, max_h), device = q_raw.device, dtype = torch.float32)
+
+                dk_f32 = torch.zeros((batch, k_heads, k_len, h1), device = k_raw.device, dtype = torch.float32) if need_dk else dummy_f32
+                dv_out = torch.empty_like(v_raw) if need_dv else v_raw.new_empty(1)
+
+                k_flags = int(need_dk) | (int(need_dv) << 1)
+                kernels.lib.mlp_flash_bwd_dkv(
+                    q_raw, k_raw, v_raw, grad_out_raw, lse, delta_vec, w_raw, b_raw,
+                    default(meta_tensor, dummy_i32),
+                    default(mask_u8, dummy_u8),
+                    default(bias_f32, dummy_f32),
+                    dk_f32, dv_out, scratch_k,
+                    (q_len, k_len, heads, kv_heads),
+                    (k_heads, h1, spec.depth, max_h),
+                    (total_w, total_b, num_slots_k, spec.act_ids[0]),
+                    (window_size, *mask_strides),
+                    (*bias_strides, k_flags),
+                    (eff_scale, softclamp_value, inv_softclamp, 0.0),
+                    default(rel_w_f32, dummy_f32),
+                    default(rel_bank_f32, dummy_f32),
+                    (pos.rel_max_dist, pos.prefix_kv, 0, 0),
+                    default(cog_u8, dummy_u8),
+                    threads = (num_slots_k * kernels.threads, kv_heads, batch),
+                    group_size = (kernels.threads, 1, 1)
+                )
+                if need_dk:
+                    dk = dk_f32.to(k_raw.dtype)
+                if need_dv:
+                    dv = dv_out
+
+            if exists(sink_f32) and need_sink:
+                grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, sink_per_query, sink_dtype, flash_spec.cog_mode, cog_mask_bool)
+
+            return (dq, dk, dv, dw, db, grad_sink, grad_bias, grad_rel_w, grad_rel_bank) + (None,) * 15
 
 def mps_learned_distance_flash_attention(
     q: Tensor,
@@ -2819,9 +3176,10 @@ def mps_learned_distance_flash_attention(
     mask_u8, is_full_mask, mask_strides, _ = normalize_flash_mask(
         key_mask, attn_mask, batch, heads, q_len, k_len, q.device, causal = causal, window_size = window
     )
-    bias_f32, bias_strides, bias_is_broadcast, bias_meta = normalize_attn_bias(
-        attn_bias, batch, heads, q_len, k_len, q.device
-    )
+    with raw_kernel_context():
+        _, bias_strides, bias_is_broadcast, bias_meta = normalize_attn_bias(
+            unwrap_optional_primal(attn_bias), batch, heads, q_len, k_len, q.device
+        )
 
     if q_len == 0 or k_len == 0:
         return zero_output_with_grad((batch, heads, q_len, dim_v), q.dtype, q.device, q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank)
@@ -2834,7 +3192,7 @@ def mps_learned_distance_flash_attention(
     cog = prepare_cog_signed(cog_signed, heads, q.device, finalize = ensure_aligned)
 
     return MPSLearnedDistanceFlashAttention.apply(
-        q_proj, k_proj, v, w_flat, b_flat, sink_logits, bias_f32, rel_w, rel_bank,
+        q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank,
         mask_u8, is_full_mask, mask_strides, bias_strides, bias_is_broadcast, bias_meta, pos,
         spec, rest_layout, causal, attn_scale, softclamp, window, gqa_mod_layout, cog
-    )
+    )[0]

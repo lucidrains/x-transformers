@@ -2134,8 +2134,10 @@ def test_accept_layer_intermediates():
     assert embeds.shape == (3, 16, 64)
 
 @param('use_loss_weight', (False, True))
+@param('schedule', ('linear', 'cosine'))
 def test_simple_mdlm(
-    use_loss_weight
+    use_loss_weight,
+    schedule
 ):
     from x_transformers.nonautoregressive_wrapper import NonAutoregressiveWrapper
 
@@ -2152,12 +2154,14 @@ def test_simple_mdlm(
     nar = NonAutoregressiveWrapper(
         model,
         mask_id = 128,
+        schedule = schedule,
         use_simple_mdlm_loss_weight = use_loss_weight
     )
 
-    seq = torch.randint(0, 128, (1, 32))
+    seq = torch.randint(0, 128, (2, 32))
 
     loss = nar(seq)
+    assert torch.isfinite(loss.loss) and loss.loss.item() > 0
     loss.loss.backward()
 
 def test_nar_custom_schedule():

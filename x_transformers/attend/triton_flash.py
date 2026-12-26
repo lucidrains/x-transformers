@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from torch import Tensor
@@ -25,13 +25,18 @@ from x_transformers.attend.flash_utils import (
     DIST_MODE_ANTIPODAL_MINKOWSKI,
     default_score_scale,
     is_minkowski_score_mode,
+    add_optional,
     apply_pos_emb_fallback,
     ceil_div,
     check_flash_shapes,
     check_lucid_shapes,
     compute_sink_grad,
+    detach_optional,
     dummy_buffers,
+    eval_jvp_via_vjp,
+    eval_vjp,
     needs_autograd,
+    needs_higher_order,
     next_pow2_ge16,
     normalize_attn_bias,
     normalize_flash_mask,
@@ -42,10 +47,13 @@ from x_transformers.attend.flash_utils import (
     prepare_lucid_decode,
     prepare_pos_emb,
     prepare_score_mode,
+    raw_kernel_context,
     restore_curv_grad,
     restore_grad,
     tensor_meta,
     unpack_polar_pair,
+    unwrap_optional_primal,
+    unwrap_primal,
     validate_flash_qkv,
     zero_output_with_grad
 )
@@ -2242,6 +2250,7 @@ if HAS_TRITON:
         DK_PAD: tl.constexpr, DV_PAD: tl.constexpr,
         BT: tl.constexpr,
         UPPER: tl.constexpr, HAS_BETA: tl.constexpr, HAS_KEY_MASK: tl.constexpr,
+        SCALE_RHS: tl.constexpr = True,
     ):
         chunk_id = tl.program_id(0)
         head_kv = tl.program_id(1)
@@ -2270,7 +2279,7 @@ if HAS_TRITON:
 
             if HAS_BETA:
                 beta_i = tl.load(Beta_ptr + head_off + offs_r, mask = r_in, other = 1.0).to(tl.float32)
-                if not UPPER:
+                if (not UPPER) and SCALE_RHS:
                     rhs = rhs * beta_i[:, None]
             else:
                 beta_i = tl.full([BT], 1.0, dtype = tl.float32)
@@ -2604,64 +2613,84 @@ def launch_flash_forward(
     mask_u8: Tensor | None, bias_f32: Tensor | None, sink_logits: Tensor | None,
     config: FlashConfig, rng_seed: int
 ):
-    q, k, v = (t.contiguous() for t in (q, k, v))
-    batch, heads, q_len, dim_qk = shape(q, 'b h n d')
-    _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
+    with raw_kernel_context():
+        q, k, v = (unwrap_primal(t).contiguous() for t in (q, k, v))
+        mask_u8, bias_f32, sink_logits = (unwrap_optional_primal(t) for t in (mask_u8, bias_f32, sink_logits))
+        batch, heads, q_len, dim_qk = shape(q, 'b h n d')
+        _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
 
-    sink_f32, sink_per_query = normalize_sink(sink_logits, batch, heads, q_len, q.device)
-    dim_qk_pad, dim_v_pad = next_pow2_ge16(dim_qk), next_pow2_ge16(dim_v)
-    block_m, block_n, num_warps, num_stages = select_flash_tiles(dim_qk_pad, dim_v_pad, q.dtype, config.pos.has_pope)
+        sink_f32, sink_per_query = normalize_sink(sink_logits, batch, heads, q_len, q.device)
+        dim_qk_pad, dim_v_pad = next_pow2_ge16(dim_qk), next_pow2_ge16(dim_v)
+        block_m, block_n, num_warps, num_stages = select_flash_tiles(dim_qk_pad, dim_v_pad, q.dtype, config.pos.has_pope)
 
-    out = torch.empty((batch, heads, q_len, dim_v), dtype = q.dtype, device = q.device)
-    lse = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
-    dummy_u8, dummy_f32 = dummy_buffers(q.device)
+        out = torch.empty((batch, heads, q_len, dim_v), dtype = q.dtype, device = q.device)
+        lse = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
+        dummy_u8, dummy_f32 = dummy_buffers(q.device)
 
-    _flash_fwd_kernel[(ceil_div(q_len, block_m), heads, batch)](
-        q, k, v, out, lse,
-        default(mask_u8, dummy_u8), default(bias_f32, dummy_f32), default(sink_f32, dummy_f32),
-        *pos_emb_buffers(config.pos.tensors, dummy_f32), default(config.score.curv_f32, dummy_f32), default(config.cog.mask_u8, dummy_u8),
-        q_len, k_len, heads, kv_heads, *config.runtime_args(rng_seed), *config.pos_runtime_args(), float(config.score.curv_scalar),
-        D_QK = dim_qk, D_V = dim_v, D_QK_PAD = dim_qk_pad, D_V_PAD = dim_v_pad,
-        BLOCK_M = block_m, BLOCK_N = block_n,
-        HAS_SINK = exists(sink_f32), SINK_PER_QUERY = sink_per_query,
-        **config.kernel_flags(exists(mask_u8), exists(bias_f32)),
-        **config.pos_kernel_flags(),
-        **config.score_kernel_flags(),
-        num_warps = num_warps, num_stages = num_stages
-    )
-
-    return q, k, v, out, lse, sink_f32, sink_per_query
-
-class TritonFlashAttention(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx, q, k, v, attn_bias, sink_logits, pope_bias, rel_w, rel_bank, curv_in,
-        mask_u8, bias_f32, config: FlashConfig
-    ):
-        rng_seed = sample_rng_seed(config.dropout_p)
-        q, k, v, out, lse, sink_f32, sink_per_query = launch_flash_forward(
-            q, k, v, mask_u8, bias_f32, sink_logits, config, rng_seed
+        _flash_fwd_kernel[(ceil_div(q_len, block_m), heads, batch)](
+            q, k, v, out, lse,
+            default(mask_u8, dummy_u8), default(bias_f32, dummy_f32), default(sink_f32, dummy_f32),
+            *pos_emb_buffers(config.pos.tensors, dummy_f32), default(config.score.curv_f32, dummy_f32), default(config.cog.mask_u8, dummy_u8),
+            q_len, k_len, heads, kv_heads, *config.runtime_args(rng_seed), *config.pos_runtime_args(), float(config.score.curv_scalar),
+            D_QK = dim_qk, D_V = dim_v, D_QK_PAD = dim_qk_pad, D_V_PAD = dim_v_pad,
+            BLOCK_M = block_m, BLOCK_N = block_n,
+            HAS_SINK = exists(sink_f32), SINK_PER_QUERY = sink_per_query,
+            **config.kernel_flags(exists(mask_u8), exists(bias_f32)),
+            **config.pos_kernel_flags(),
+            **config.score_kernel_flags(),
+            num_warps = num_warps, num_stages = num_stages
         )
 
-        ctx.save_for_backward(q, k, v, out, lse, mask_u8, bias_f32, sink_f32, config.score.curv_f32, config.cog.mask_u8, *config.pos.tensors)
-        ctx.meta = SavedFlashMeta(
-            config = config,
-            rng_seed = rng_seed,
-            sink_per_query = sink_per_query,
-            sink_dtype = sink_logits.dtype if exists(sink_logits) else None
-        )
-        return out
+        return q, k, v, out, lse, sink_f32, sink_per_query
 
-    @staticmethod
-    def backward(ctx, grad_out):
-        q, k, v, out, lse, mask_u8, bias_f32, sink_f32, curv_f32, cog_u8, *pos_tensors = ctx.saved_tensors
-        meta: SavedFlashMeta = ctx.meta
+def _sync_triton_flash_inputs(
+    attn_bias: Tensor | None,
+    pope_bias: Tensor | None,
+    rel_w: Tensor | None,
+    rel_bank: Tensor | None,
+    curv_in: Tensor | None,
+    bias_f32: Tensor | None,
+    config: FlashConfig,
+    batch: int, heads: int, q_len: int, k_len: int, device: torch.device
+) -> tuple[Tensor | None, tuple[Tensor | None, ...], Tensor | None]:
+    with raw_kernel_context():
+        synced_bias = normalize_attn_bias(unwrap_primal(attn_bias), batch, heads, q_len, k_len, device)[0] if exists(attn_bias) else bias_f32
+        pos = config.pos
+        pos_list = list(pos.tensors)
+        if pos.has_pope_bias and exists(pope_bias):
+            b_raw = unwrap_primal(pope_bias)
+            pos_list[1] = (rearrange(b_raw, 'h 1 d -> h d') if b_raw.ndim == 3 else b_raw).float().contiguous()
+        if pos.has_rel_proj:
+            if exists(rel_w):
+                pos_list[4] = rearrange(unwrap_primal(rel_w), 'b h n r -> b h r n').float().contiguous()
+            if exists(rel_bank):
+                pos_list[5] = unwrap_primal(rel_bank).float().contiguous()
+        score = config.score
+        synced_curv = unwrap_primal(curv_in).float().reshape(-1).contiguous() if (
+            is_minkowski_score_mode(score.score_mode) and score.curv_is_tensor and exists(curv_in)
+        ) else score.curv_f32
+        return synced_bias, tuple(pos_list), synced_curv
+
+def _run_triton_flash_bwd(
+    q: Tensor, k: Tensor, v: Tensor, out: Tensor, lse: Tensor, grad_out: Tensor,
+    mask_u8: Tensor | None, bias_f32: Tensor | None, sink_f32: Tensor | None,
+    curv_f32: Tensor | None, cog_u8: Tensor | None, pos_tensors: tuple[Tensor | None, ...],
+    meta: SavedFlashMeta,
+    need_flags: tuple[bool, bool, bool, bool, bool, bool, bool, bool, bool]
+) -> tuple[Tensor | None, ...]:
+    with raw_kernel_context():
+        q, k, v, out, lse, grad_out = (unwrap_primal(t).contiguous() for t in (q, k, v, out, lse, grad_out))
+        grad_out = grad_out.to(q.dtype)
+        mask_u8, bias_f32, sink_f32, curv_f32, cog_u8 = (
+            unwrap_optional_primal(t) for t in (mask_u8, bias_f32, sink_f32, curv_f32, cog_u8)
+        )
+        pos_tensors = tuple(unwrap_optional_primal(t) for t in pos_tensors)
+
         config = meta.config
         pos = config.pos
         score = config.score
         rel_w_f32, rel_bank_f32 = pos_tensors[4], pos_tensors[5]
 
-        grad_out = grad_out.contiguous().to(q.dtype)
         batch, heads, q_len, dim_qk = shape(q, 'b h n d')
         _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
 
@@ -2672,7 +2701,7 @@ class TritonFlashAttention(torch.autograd.Function):
 
         dummy_u8, dummy_f32 = dummy_buffers(q.device)
         mask_buf, bias_buf, curv_buf, cog_buf = default(mask_u8, dummy_u8), default(bias_f32, dummy_f32), default(curv_f32, dummy_f32), default(cog_u8, dummy_u8)
-        pos_ptrs = pos_emb_buffers(tuple(pos_tensors), dummy_f32)
+        pos_ptrs = pos_emb_buffers(pos_tensors, dummy_f32)
 
         delta_vec = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
         _flash_bwd_delta_kernel[(ceil_div(q_len, 32), heads, batch)](
@@ -2680,7 +2709,7 @@ class TritonFlashAttention(torch.autograd.Function):
             D_V = dim_v, D_V_PAD = dim_v_pad, BLOCK_M = 32, num_warps = 4
         )
 
-        need_q, need_k, need_v, need_bias_in, need_sink_in, need_pope_in, need_rw_in, need_rb_in, need_curv_in = ctx.needs_input_grad[:9]
+        need_q, need_k, need_v, need_bias_in, need_sink_in, need_pope_in, need_rw_in, need_rb_in, need_curv_in = need_flags
         need_bias = exists(bias_f32) and need_bias_in
         need_sink = exists(sink_f32) and need_sink_in
         need_pope_bias = pos.has_pope_bias and need_pope_in
@@ -2743,10 +2772,312 @@ class TritonFlashAttention(torch.autograd.Function):
         if need_sink:
             grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, meta.sink_per_query, meta.sink_dtype, config.cog.cog_mode, config.cog.mask_bool)
 
-        return (
-            grad_q, grad_k, grad_v, grad_bias, grad_sink, grad_pope_bias, grad_rel_w, grad_rel_bank, grad_curv,
-            None, None, None
+        return grad_q, grad_k, grad_v, grad_bias, grad_sink, grad_pope_bias, grad_rel_w, grad_rel_bank, grad_curv
+
+class TritonFlashAttentionJVP(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        q, k, v, attn_bias, sink_logits, rel_w, rel_bank,
+        t_q, t_k, t_v, t_bias, t_sink, t_rw, t_rb,
+        out, lse, mask_u8, bias_f32, sink_f32, cog_u8, pos_tensors, meta: SavedFlashMeta
+    ):
+        from x_transformers.attend.triton_flash_ad import launch_triton_flash_jvp
+
+        t_out, mu_vec = launch_triton_flash_jvp(
+            q, k, v, out, lse, mask_u8, bias_f32, sink_f32, cog_u8, pos_tensors,
+            t_q, t_k, t_v, t_bias, t_sink, t_rw, t_rb,
+            meta.config, meta.rng_seed, meta.sink_per_query
         )
+        return t_out, mu_vec.detach()
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (
+            q, k, v, attn_bias, sink_logits, rel_w, rel_bank,
+            t_q, t_k, t_v, t_bias, t_sink, t_rw, t_rb,
+            out, lse, mask_u8, bias_f32, sink_f32, cog_u8, pos_tensors, meta
+        ) = inputs
+        t_out, mu_vec = output
+        ctx.mark_non_differentiable(mu_vec)
+        ctx.save_for_backward(
+            q, k, v, attn_bias, sink_logits, rel_w, rel_bank,
+            t_q, t_k, t_v, t_bias, t_sink, t_rw, t_rb,
+            out, lse, mask_u8, bias_f32, sink_f32, cog_u8, t_out, mu_vec, *pos_tensors
+        )
+        ctx.meta = meta
+
+    @staticmethod
+    def backward(ctx, grad_t_out, _):
+        from x_transformers.attend.triton_flash_ad import launch_triton_flash_hvp
+
+        (
+            q, k, v, attn_bias, sink_logits, rel_w, rel_bank,
+            t_q, t_k, t_v, t_bias, t_sink, t_rw, t_rb,
+            out, lse, mask_u8, bias_f32, sink_f32, cog_u8, t_out, mu_vec, *pos_tensors
+        ) = ctx.saved_tensors
+        meta: SavedFlashMeta = ctx.meta
+        need_p = ctx.needs_input_grad[:7]
+        need_t = ctx.needs_input_grad[7:14]
+
+        h_grads = launch_triton_flash_hvp(
+            q, k, v, out, lse, grad_t_out, mask_u8, bias_f32, sink_f32, cog_u8, tuple(pos_tensors),
+            t_q, t_k, t_v, t_bias, t_sink, t_rw, t_rb,
+            t_out, mu_vec, meta.config, meta.rng_seed, meta.sink_per_query, meta.sink_dtype,
+            need_p
+        )
+        v_flags = (
+            need_t[0] and exists(t_q),
+            need_t[1] and exists(t_k),
+            need_t[2] and exists(t_v),
+            need_t[3] and exists(t_bias),
+            need_t[4] and exists(t_sink),
+            False,
+            need_t[5] and exists(t_rw),
+            need_t[6] and exists(t_rb),
+            False
+        )
+        vq, vk, vv, vbias, vsink, _, vrw, vrb, _ = _run_triton_flash_bwd(
+            q, k, v, out, lse, grad_t_out, mask_u8, bias_f32, sink_f32, None, cog_u8, tuple(pos_tensors),
+            meta, v_flags
+        )
+        return (*h_grads, vq, vk, vv, vbias, vsink, vrw, vrb, None, None, None, None, None, None, None, None)
+
+class TritonFlashAttentionBwd(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        q, k, v, attn_bias, sink_logits, rel_w, rel_bank, grad_out,
+        out, lse, mask_u8, bias_f32, sink_f32, cog_u8, pos_tensors, meta: SavedFlashMeta, need_flags
+    ):
+        need_q, need_k, need_v, need_bias, need_sink, need_rw, need_rb = need_flags
+        gq, gk, gv, gbias, gsink, _, grw, grb, _ = _run_triton_flash_bwd(
+            q, k, v, out, lse, grad_out, mask_u8, bias_f32, sink_f32, None, cog_u8, pos_tensors,
+            meta, (need_q, need_k, need_v, need_bias, need_sink, False, need_rw, need_rb, False)
+        )
+        return gq, gk, gv, gbias, gsink, grw, grb
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (
+            q, k, v, attn_bias, sink_logits, rel_w, rel_bank, grad_out,
+            out, lse, mask_u8, bias_f32, sink_f32, cog_u8, pos_tensors, meta, need_flags
+        ) = inputs
+        saved = (
+            q, k, v, attn_bias, sink_logits, rel_w, rel_bank, grad_out,
+            out, lse, mask_u8, bias_f32, sink_f32, cog_u8, *pos_tensors
+        )
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
+        ctx.meta = meta
+        ctx.need_flags = need_flags
+
+    @staticmethod
+    def backward(ctx, ddq, ddk, ddv, ddbias, ddsink, ddrw, ddrb):
+        from x_transformers.attend.triton_flash_ad import launch_triton_flash_hvp, launch_triton_flash_jvp
+
+        (
+            q, k, v, attn_bias, sink_logits, rel_w, rel_bank, grad_out,
+            out, lse, mask_u8, bias_f32, sink_f32, cog_u8, *pos_tensors
+        ) = ctx.saved_tensors
+        meta: SavedFlashMeta = ctx.meta
+        need_p = ctx.needs_input_grad[:7]
+        need_g = ctx.needs_input_grad[7]
+
+        t_out, mu_vec = launch_triton_flash_jvp(
+            q, k, v, out, lse, mask_u8, bias_f32, sink_f32, cog_u8, tuple(pos_tensors),
+            ddq, ddk, ddv, ddbias, ddsink, ddrw, ddrb,
+            meta.config, meta.rng_seed, meta.sink_per_query
+        )
+        h_grads = launch_triton_flash_hvp(
+            q, k, v, out, lse, grad_out, mask_u8, bias_f32, sink_f32, cog_u8, tuple(pos_tensors),
+            ddq, ddk, ddv, ddbias, ddsink, ddrw, ddrb,
+            t_out, mu_vec, meta.config, meta.rng_seed, meta.sink_per_query, meta.sink_dtype,
+            need_p
+        )
+        grad_g = t_out.to(grad_out.dtype) if need_g else None
+        return (*h_grads, grad_g, None, None, None, None, None, None, None, None, None)
+
+    @staticmethod
+    def jvp(ctx, tq, tk, tv, tbias, tsink, trw, trb, tg, *_):
+        from x_transformers.attend.triton_flash_ad import launch_triton_flash_hvp, launch_triton_flash_jvp
+
+        (
+            q, k, v, attn_bias, sink_logits, rel_w, rel_bank, grad_out,
+            out, lse, mask_u8, bias_f32, sink_f32, cog_u8, *pos_tensors
+        ) = ctx.saved_for_forward
+        meta: SavedFlashMeta = ctx.meta
+        need_flags = ctx.need_flags
+
+        h_grads = [None] * 7
+        if any(exists(t) for t in (tq, tk, tv, tbias, tsink, trw, trb)):
+            t_out, mu_vec = launch_triton_flash_jvp(
+                q, k, v, out, lse, mask_u8, bias_f32, sink_f32, cog_u8, tuple(pos_tensors),
+                tq, tk, tv, tbias, tsink, trw, trb,
+                meta.config, meta.rng_seed, meta.sink_per_query
+            )
+            h_grads = list(launch_triton_flash_hvp(
+                q, k, v, out, lse, grad_out, mask_u8, bias_f32, sink_f32, cog_u8, tuple(pos_tensors),
+                tq, tk, tv, tbias, tsink, trw, trb,
+                t_out, mu_vec, meta.config, meta.rng_seed, meta.sink_per_query, meta.sink_dtype,
+                need_flags
+            ))
+
+        if exists(tg):
+            need_q, need_k, need_v, need_bias, need_sink, need_rw, need_rb = need_flags
+            vq, vk, vv, vbias, vsink, _, vrw, vrb, _ = _run_triton_flash_bwd(
+                q, k, v, out, lse, tg, mask_u8, bias_f32, sink_f32, None, cog_u8, tuple(pos_tensors),
+                meta, (need_q, need_k, need_v, need_bias, need_sink, False, need_rw, need_rb, False)
+            )
+            h_grads = [add_optional(h, v) for h, v in zip(h_grads, (vq, vk, vv, vbias, vsink, vrw, vrb))]
+
+        return tuple(h_grads)
+
+class TritonFlashAttention(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        q, k, v, attn_bias, sink_logits, pope_bias, rel_w, rel_bank, curv_in,
+        mask_u8, bias_f32, config: FlashConfig, rng_seed: int
+    ):
+        batch, heads, q_len, _ = shape(q, 'b h n d')
+        k_len = k.shape[-2]
+        synced_bias, pos_t, synced_curv = _sync_triton_flash_inputs(
+            attn_bias, pope_bias, rel_w, rel_bank, curv_in, bias_f32, config,
+            batch, heads, q_len, k_len, q.device
+        )
+        cfg_run = replace(
+            config,
+            pos = replace(config.pos, tensors = pos_t),
+            score = replace(config.score, curv_f32 = synced_curv)
+        )
+        _, _, _, out, lse, sink_f32, _ = launch_flash_forward(
+            q, k, v, mask_u8, synced_bias, sink_logits, cfg_run, rng_seed
+        )
+        return out, lse.detach(), detach_optional(synced_bias), detach_optional(sink_f32)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        q, k, v, attn_bias, sink_logits, pope_bias, rel_w, rel_bank, curv_in, mask_u8, bias_f32, config, rng_seed = inputs
+        out, lse, synced_bias, sink_f32 = output
+        ctx.mark_non_differentiable(*filter(exists, (lse, synced_bias, sink_f32)))
+
+        sink_per_query = exists(sink_logits) and sink_logits.ndim == 3
+        saved = (
+            q, k, v, attn_bias, sink_logits, pope_bias, rel_w, rel_bank, curv_in,
+            out, lse, mask_u8, synced_bias, sink_f32, config.score.curv_f32, config.cog.mask_u8, *config.pos.tensors
+        )
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
+        ctx.meta = SavedFlashMeta(
+            config = config,
+            rng_seed = rng_seed,
+            sink_per_query = sink_per_query,
+            sink_dtype = sink_logits.dtype if exists(sink_logits) else None
+        )
+
+    @staticmethod
+    def jvp(ctx, tq, tk, tv, tbias, tsink, tpope, trw, trb, tcurv, *_):
+        from x_transformers.attend.triton_flash_ad import (
+            can_use_triton_flash_ad_kernel,
+            launch_triton_flash_jvp,
+            triton_flash_tiled_forward,
+        )
+
+        (
+            q, k, v, attn_bias, sink_logits, pope_bias, rel_w, rel_bank, curv_in,
+            out, lse, mask_u8, bias_f32, sink_f32, curv_f32, cog_u8, *pos_tensors
+        ) = ctx.saved_for_forward
+        meta: SavedFlashMeta = ctx.meta
+        config = meta.config
+        batch, heads, q_len, _ = shape(q, 'b h n d')
+        k_len = k.shape[-2]
+
+        if can_use_triton_flash_ad_kernel(config):
+            synced_bias, pos_t, _ = _sync_triton_flash_inputs(
+                attn_bias, pope_bias, rel_w, rel_bank, curv_in, bias_f32, config,
+                batch, heads, q_len, k_len, q.device
+            )
+            if not needs_higher_order(q, k, v, attn_bias, sink_logits, rel_w, rel_bank, tq, tk, tv, tbias, tsink, trw, trb):
+                t_out, _ = launch_triton_flash_jvp(
+                    q, k, v, out, lse, mask_u8, synced_bias, sink_f32, cog_u8, pos_t,
+                    tq, tk, tv, tbias, tsink, trw, trb,
+                    config, meta.rng_seed, meta.sink_per_query
+                )
+                return t_out, None, None, None
+
+            t_out = TritonFlashAttentionJVP.apply(
+                q, k, v, attn_bias, sink_logits, rel_w, rel_bank,
+                tq, tk, tv, tbias, tsink, trw, trb,
+                out, lse, mask_u8, synced_bias, sink_f32, cog_u8, pos_t, meta
+            )[0]
+            return t_out, None, None, None
+
+        def tiled_fn(q_i, k_i, v_i, ab_i, s_i, pb_i, rw_i, rb_i, c_i):
+            return triton_flash_tiled_forward(
+                q_i, k_i, v_i, ab_i, s_i, pb_i, rw_i, rb_i, c_i,
+                mask_u8, tuple(pos_tensors), config, meta.rng_seed
+            )
+
+        t_out = eval_jvp_via_vjp(
+            tiled_fn,
+            (q, k, v, attn_bias, sink_logits, pope_bias, rel_w, rel_bank, curv_in),
+            (tq, tk, tv, tbias, tsink, tpope, trw, trb, tcurv),
+            out
+        )
+        return t_out, None, None, None
+
+    @staticmethod
+    def backward(ctx, grad_out, *_):
+        from x_transformers.attend.triton_flash_ad import (
+            can_use_triton_flash_ad_kernel,
+            triton_flash_tiled_forward,
+        )
+
+        (
+            q, k, v, attn_bias, sink_logits, pope_bias, rel_w, rel_bank, curv_in,
+            out, lse, mask_u8, bias_f32, sink_f32, curv_f32, cog_u8, *pos_tensors
+        ) = ctx.saved_tensors
+        meta: SavedFlashMeta = ctx.meta
+        config = meta.config
+        batch, heads, q_len, _ = shape(q, 'b h n d')
+        k_len = k.shape[-2]
+
+        need_q, need_k, need_v, need_bias_in, need_sink_in, need_pope_in, need_rw_in, need_rb_in, need_curv_in = ctx.needs_input_grad[:9]
+
+        if not needs_higher_order(q, k, v, attn_bias, sink_logits, pope_bias, rel_w, rel_bank, curv_in, grad_out):
+            synced_bias, pos_t, synced_curv = _sync_triton_flash_inputs(
+                attn_bias, pope_bias, rel_w, rel_bank, curv_in, bias_f32, config,
+                batch, heads, q_len, k_len, q.device
+            )
+            grads = _run_triton_flash_bwd(
+                q, k, v, out, lse, grad_out, mask_u8, synced_bias, sink_f32, synced_curv, cog_u8, pos_t,
+                meta, (need_q, need_k, need_v, need_bias_in, need_sink_in, need_pope_in, need_rw_in, need_rb_in, need_curv_in)
+            )
+            return (*grads, None, None, None, None)
+
+        if can_use_triton_flash_ad_kernel(config):
+            synced_bias, pos_t, _ = _sync_triton_flash_inputs(
+                attn_bias, pope_bias, rel_w, rel_bank, curv_in, bias_f32, config,
+                batch, heads, q_len, k_len, q.device
+            )
+            need_flags = (need_q, need_k, need_v, need_bias_in, need_sink_in, need_rw_in, need_rb_in)
+            gq, gk, gv, gbias, gsink, grw, grb = TritonFlashAttentionBwd.apply(
+                q, k, v, attn_bias, sink_logits, rel_w, rel_bank, grad_out,
+                out, lse, mask_u8, synced_bias, sink_f32, cog_u8, pos_t, meta, need_flags
+            )
+            return gq, gk, gv, gbias, gsink, None, grw, grb, None, None, None, None, None
+
+        def tiled_fn(q_i, k_i, v_i, ab_i, s_i, pb_i, rw_i, rb_i, c_i):
+            return triton_flash_tiled_forward(
+                q_i, k_i, v_i, ab_i, s_i, pb_i, rw_i, rb_i, c_i,
+                mask_u8, tuple(pos_tensors), config, meta.rng_seed
+            )
+
+        grads = eval_vjp(
+            tiled_fn,
+            (q, k, v, attn_bias, sink_logits, pope_bias, rel_w, rel_bank, curv_in),
+            grad_out.to(q.dtype),
+            (need_q, need_k, need_v, need_bias_in, need_sink_in, need_pope_in, need_rw_in, need_rb_in, need_curv_in)
+        )
+        return (*grads, None, None, None, None)
 
 # talking heads autograd & launchers
 
@@ -2756,71 +3087,103 @@ def launch_talking_heads_forward(
     pre_talking_heads: Tensor | None, post_talking_heads: Tensor | None, pre_scale_post_talking_heads: Tensor | None,
     config: FlashConfig, rng_seed: int
 ):
-    q, k, v = (t.contiguous() for t in (q, k, v))
-    batch, heads, q_len, dim_qk = shape(q, 'b h n d')
-    _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
-    assert 1 <= heads <= 64, f'triton_flash_attention with talking heads supports heads <= 64, got {heads}'
+    with raw_kernel_context():
+        q, k, v = (unwrap_primal(t).contiguous() for t in (q, k, v))
+        mask_u8, bias_f32, sink_logits = (unwrap_optional_primal(t) for t in (mask_u8, bias_f32, sink_logits))
+        pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads = (
+            unwrap_optional_primal(w) for w in (pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads)
+        )
+        batch, heads, q_len, dim_qk = shape(q, 'b h n d')
+        _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
+        assert 1 <= heads <= 64, f'triton_flash_attention with talking heads supports heads <= 64, got {heads}'
 
-    h_pad, bo, bi, r_chunk = select_talking_tiles(heads)
-    sink_f32, sink_per_query = normalize_sink(sink_logits, batch, heads, q_len, q.device)
-    pre_w, post_w, ps_w = (
-        normalize_talking_heads(w, heads, q.device, pad_to = h_pad)
-        for w in (pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads)
-    )
+        h_pad, bo, bi, r_chunk = select_talking_tiles(heads)
+        sink_f32, sink_per_query = normalize_sink(sink_logits, batch, heads, q_len, q.device)
+        pre_w, post_w, ps_w = (
+            normalize_talking_heads(w, heads, q.device, pad_to = h_pad)
+            for w in (pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads)
+        )
 
-    num_q_blocks = ceil_div(q_len, bo)
-    lse = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
-    out_f32 = torch.zeros((batch, heads, q_len, dim_v), dtype = torch.float32, device = q.device)
-    s_buf = torch.empty((batch * num_q_blocks, h_pad, bo * bi), dtype = torch.float32, device = q.device)
-    dummy_u8, dummy_f32 = dummy_buffers(q.device)
-    curv_buf = default(config.score.curv_f32, dummy_f32)
-    cog_buf = default(config.cog.mask_u8, dummy_u8)
-    curv_scalar = float(config.score.curv_scalar)
+        num_q_blocks = ceil_div(q_len, bo)
+        lse = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
+        out_f32 = torch.zeros((batch, heads, q_len, dim_v), dtype = torch.float32, device = q.device)
+        s_buf = torch.empty((batch * num_q_blocks, h_pad, bo * bi), dtype = torch.float32, device = q.device)
+        dummy_u8, dummy_f32 = dummy_buffers(q.device)
+        curv_buf = default(config.score.curv_f32, dummy_f32)
+        cog_buf = default(config.cog.mask_u8, dummy_u8)
+        curv_scalar = float(config.score.curv_scalar)
 
-    need_stat_buf = (bo // r_chunk) > 1
-    run_max_buf = torch.empty((batch * num_q_blocks, h_pad, bo), dtype = torch.float32, device = q.device) if need_stat_buf else dummy_f32
-    run_sum_buf = torch.empty((batch * num_q_blocks, h_pad, bo), dtype = torch.float32, device = q.device) if need_stat_buf else dummy_f32
-    grid = (num_q_blocks, batch)
+        need_stat_buf = (bo // r_chunk) > 1
+        run_max_buf = torch.empty((batch * num_q_blocks, h_pad, bo), dtype = torch.float32, device = q.device) if need_stat_buf else dummy_f32
+        run_sum_buf = torch.empty((batch * num_q_blocks, h_pad, bo), dtype = torch.float32, device = q.device) if need_stat_buf else dummy_f32
+        grid = (num_q_blocks, batch)
 
-    _talking_fwd_lse_kernel[grid](
-        q, k, lse, s_buf,
-        default(pre_w, dummy_f32), default(mask_u8, dummy_u8), default(bias_f32, dummy_f32), default(sink_f32, dummy_f32), curv_buf, cog_buf,
-        run_max_buf, run_sum_buf,
-        q_len, k_len, kv_heads, *config.runtime_args(rng_seed, include_dropout = False), curv_scalar,
-        H_Q = heads, H_PAD = h_pad, D_QK = dim_qk, D_QK_PAD = next_pow2_ge16(dim_qk),
-        BO = bo, BI = bi, R_CHUNK = r_chunk,
-        HAS_SINK = exists(sink_f32), SINK_PER_QUERY = sink_per_query, HAS_PRE = exists(pre_w),
-        **config.kernel_flags(exists(mask_u8), exists(bias_f32), include_dropout = False),
-        **config.score_kernel_flags(),
-        num_warps = 4, num_stages = 1
-    )
+        _talking_fwd_lse_kernel[grid](
+            q, k, lse, s_buf,
+            default(pre_w, dummy_f32), default(mask_u8, dummy_u8), default(bias_f32, dummy_f32), default(sink_f32, dummy_f32), curv_buf, cog_buf,
+            run_max_buf, run_sum_buf,
+            q_len, k_len, kv_heads, *config.runtime_args(rng_seed, include_dropout = False), curv_scalar,
+            H_Q = heads, H_PAD = h_pad, D_QK = dim_qk, D_QK_PAD = next_pow2_ge16(dim_qk),
+            BO = bo, BI = bi, R_CHUNK = r_chunk,
+            HAS_SINK = exists(sink_f32), SINK_PER_QUERY = sink_per_query, HAS_PRE = exists(pre_w),
+            **config.kernel_flags(exists(mask_u8), exists(bias_f32), include_dropout = False),
+            **config.score_kernel_flags(),
+            num_warps = 4, num_stages = 1
+        )
 
-    _talking_fwd_out_kernel[grid](
-        q, k, v, lse, out_f32, s_buf,
-        default(pre_w, dummy_f32), default(post_w, dummy_f32), default(ps_w, dummy_f32),
-        default(mask_u8, dummy_u8), default(bias_f32, dummy_f32), curv_buf, cog_buf,
-        q_len, k_len, kv_heads, *config.runtime_args(rng_seed), curv_scalar,
-        **talking_kernel_kwargs(heads, h_pad, dim_qk, dim_v, bo, bi, r_chunk, exists(pre_w), exists(post_w), exists(ps_w), config, exists(mask_u8), exists(bias_f32))
-    )
+        _talking_fwd_out_kernel[grid](
+            q, k, v, lse, out_f32, s_buf,
+            default(pre_w, dummy_f32), default(post_w, dummy_f32), default(ps_w, dummy_f32),
+            default(mask_u8, dummy_u8), default(bias_f32, dummy_f32), curv_buf, cog_buf,
+            q_len, k_len, kv_heads, *config.runtime_args(rng_seed), curv_scalar,
+            **talking_kernel_kwargs(heads, h_pad, dim_qk, dim_v, bo, bi, r_chunk, exists(pre_w), exists(post_w), exists(ps_w), config, exists(mask_u8), exists(bias_f32))
+        )
 
-    return q, k, v, cast_tensor(out_f32, dtype = q.dtype), lse, sink_f32, sink_per_query, pre_w, post_w, ps_w
+        return q, k, v, cast_tensor(out_f32, dtype = q.dtype), lse, sink_f32, sink_per_query, pre_w, post_w, ps_w
 
 class TritonTalkingHeadsFlashAttention(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, q, k, v,
+        q, k, v,
         attn_bias, sink_logits,
         pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads, curv_in,
-        mask_u8, bias_f32, config: FlashConfig
+        mask_u8, bias_f32, config: FlashConfig, rng_seed: int
     ):
-        rng_seed = sample_rng_seed(config.dropout_p)
-        q, k, v, out, lse, sink_f32, sink_per_query, pre_w, post_w, ps_w = launch_talking_heads_forward(
-            q, k, v, mask_u8, bias_f32, sink_logits,
+        batch, heads, q_len, _ = shape(q, 'b h n d')
+        k_len = k.shape[-2]
+        synced_bias, _, synced_curv = _sync_triton_flash_inputs(
+            attn_bias, None, None, None, curv_in, bias_f32, config,
+            batch, heads, q_len, k_len, q.device
+        )
+        cfg_run = replace(config, score = replace(config.score, curv_f32 = synced_curv))
+        _, _, _, out, lse, sink_f32, _, pre_w, post_w, ps_w = launch_talking_heads_forward(
+            q, k, v, mask_u8, synced_bias, sink_logits,
             pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads,
-            config, rng_seed
+            cfg_run, rng_seed
+        )
+        return (
+            out, lse.detach(), detach_optional(synced_bias), detach_optional(sink_f32),
+            detach_optional(pre_w), detach_optional(post_w), detach_optional(ps_w)
         )
 
-        ctx.save_for_backward(q, k, v, out, lse, mask_u8, bias_f32, sink_f32, pre_w, post_w, ps_w, config.score.curv_f32, config.cog.mask_u8)
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (
+            q, k, v, attn_bias, sink_logits,
+            pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads, curv_in,
+            mask_u8, bias_f32, config, rng_seed
+        ) = inputs
+        out, lse, synced_bias, sink_f32, pre_w, post_w, ps_w = output
+        ctx.mark_non_differentiable(*filter(exists, (lse, synced_bias, sink_f32, pre_w, post_w, ps_w)))
+
+        sink_per_query = exists(sink_logits) and sink_logits.ndim == 3
+        saved = (
+            q, k, v, attn_bias, sink_logits,
+            pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads, curv_in,
+            out, lse, mask_u8, synced_bias, sink_f32, pre_w, post_w, ps_w, config.score.curv_f32, config.cog.mask_u8
+        )
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
         ctx.meta = SavedFlashMeta(
             config = config,
             rng_seed = rng_seed,
@@ -2830,97 +3193,147 @@ class TritonTalkingHeadsFlashAttention(torch.autograd.Function):
             post_meta = tensor_meta(post_talking_heads),
             ps_meta = tensor_meta(pre_scale_post_talking_heads)
         )
-        return out
 
     @staticmethod
-    def backward(ctx, grad_out):
-        q, k, v, out, lse, mask_u8, bias_f32, sink_f32, pre_w, post_w, ps_w, curv_f32, cog_u8 = ctx.saved_tensors
+    def jvp(ctx, tq, tk, tv, tbias, tsink, tpre, tpost, tps, tcurv, *_):
+        from x_transformers.attend.triton_flash_ad import triton_talking_heads_tiled_forward
+
+        (
+            q, k, v, attn_bias, sink_logits, pre_in, post_in, ps_in, curv_in,
+            out, _, mask_u8, _, _, _, _, _, _, _
+        ) = ctx.saved_for_forward
+        meta: SavedFlashMeta = ctx.meta
+
+        def tiled_fn(q_i, k_i, v_i, ab_i, s_i, pre_i, post_i, ps_i, c_i):
+            return triton_talking_heads_tiled_forward(
+                q_i, k_i, v_i, ab_i, s_i, pre_i, post_i, ps_i, c_i,
+                mask_u8, meta.config, meta.rng_seed
+            )
+
+        t_out = eval_jvp_via_vjp(
+            tiled_fn,
+            (q, k, v, attn_bias, sink_logits, pre_in, post_in, ps_in, curv_in),
+            (tq, tk, tv, tbias, tsink, tpre, tpost, tps, tcurv),
+            out
+        )
+        return (t_out,) + (None,) * 6
+
+    @staticmethod
+    def backward(ctx, grad_out, *_):
+        from x_transformers.attend.triton_flash_ad import triton_talking_heads_tiled_forward
+
+        (
+            q, k, v, attn_bias, sink_logits, pre_in, post_in, ps_in, curv_in,
+            out, lse, mask_u8, bias_f32, sink_f32, pre_w, post_w, ps_w, curv_f32, cog_u8
+        ) = ctx.saved_tensors
         meta: SavedFlashMeta = ctx.meta
         config = meta.config
         score = config.score
 
-        grad_out = grad_out.contiguous().to(q.dtype)
-        batch, heads, q_len, dim_qk = shape(q, 'b h n d')
-        _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
-
-        h_pad, bo, bi, r_chunk = select_talking_tiles(heads)
-        num_q_blocks, num_k_blocks = ceil_div(q_len, bo), ceil_div(k_len, bo)
-
-        dummy_u8, dummy_f32 = dummy_buffers(q.device)
-        mask_buf, bias_buf, curv_buf, cog_buf = default(mask_u8, dummy_u8), default(bias_f32, dummy_f32), default(curv_f32, dummy_f32), default(cog_u8, dummy_u8)
-        weights = (default(pre_w, dummy_f32), default(post_w, dummy_f32), default(ps_w, dummy_f32))
-        has_pre, has_post, has_ps = exists(pre_w), exists(post_w), exists(ps_w)
-
-        runtime = (*config.runtime_args(meta.rng_seed), float(score.curv_scalar))
-        shared_kw = talking_kernel_kwargs(
-            heads, h_pad, dim_qk, dim_v, bo, bi, r_chunk,
-            has_pre, has_post, has_ps, config, exists(mask_u8), exists(bias_f32)
-        )
-
         need_q, need_k, need_v, need_bias_in, need_sink_in, need_pre_in, need_post_in, need_ps_in, need_curv_in = ctx.needs_input_grad[:9]
-        need_bias = exists(bias_f32) and need_bias_in
-        need_sink = exists(sink_f32) and need_sink_in
-        need_pre, need_post, need_ps = has_pre and need_pre_in, has_post and need_post_in, has_ps and need_ps_in
-        need_curv = is_minkowski_score_mode(score.score_mode) and score.curv_is_tensor and need_curv_in
 
-        grad_q = grad_k = grad_v = grad_bias = grad_sink = grad_pre = grad_post = grad_ps = grad_curv = None
+        if needs_higher_order(q, k, v, attn_bias, sink_logits, pre_in, post_in, ps_in, curv_in, grad_out):
+            def tiled_fn(q_i, k_i, v_i, ab_i, s_i, pre_i, post_i, ps_i, c_i):
+                return triton_talking_heads_tiled_forward(
+                    q_i, k_i, v_i, ab_i, s_i, pre_i, post_i, ps_i, c_i,
+                    mask_u8, config, meta.rng_seed
+                )
 
-        max_blocks = max(num_q_blocks, num_k_blocks)
-        s_buf = torch.empty((batch * max_blocks, h_pad, bo * bi), dtype = torch.float32, device = q.device)
-        dp_buf = torch.empty((batch * max_blocks, h_pad, bo * bi), dtype = torch.float32, device = q.device)
+            grads = eval_vjp(
+                tiled_fn,
+                (q, k, v, attn_bias, sink_logits, pre_in, post_in, ps_in, curv_in),
+                grad_out.to(q.dtype),
+                (need_q, need_k, need_v, need_bias_in, need_sink_in, need_pre_in, need_post_in, need_ps_in, need_curv_in)
+            )
+            return (*grads, None, None, None, None)
 
-        if has_post or has_ps:
-            delta_vec = torch.zeros((batch, heads, q_len), dtype = torch.float32, device = q.device)
-            post_partials = torch.empty((batch * num_q_blocks, h_pad, h_pad), dtype = torch.float32, device = q.device) if need_post else dummy_f32
-            ps_partials = torch.empty((batch * num_q_blocks, h_pad, h_pad), dtype = torch.float32, device = q.device) if need_ps else dummy_f32
+        with raw_kernel_context():
+            q, k, v, out = (unwrap_primal(t).contiguous() for t in (q, k, v, out))
+            grad_out = unwrap_primal(grad_out).contiguous().to(q.dtype)
+            batch, heads, q_len, dim_qk = shape(q, 'b h n d')
+            _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
 
-            _talking_bwd_delta_dw_kernel[(num_q_blocks, batch)](
-                q, k, v, grad_out, lse, delta_vec, s_buf, dp_buf, *weights, post_partials, ps_partials, mask_buf, bias_buf, curv_buf, cog_buf,
-                q_len, k_len, kv_heads, *runtime,
-                DO_DW_POST = need_post, DO_DW_PS = need_ps, **shared_kw
+            synced_bias, _, synced_curv = _sync_triton_flash_inputs(
+                attn_bias, None, None, None, curv_in, bias_f32, config,
+                batch, heads, q_len, k_len, q.device
+            )
+            h_pad, bo, bi, r_chunk = select_talking_tiles(heads)
+            num_q_blocks, num_k_blocks = ceil_div(q_len, bo), ceil_div(k_len, bo)
+
+            dummy_u8, dummy_f32 = dummy_buffers(q.device)
+            mask_buf, bias_buf, curv_buf, cog_buf = default(mask_u8, dummy_u8), default(synced_bias, dummy_f32), default(synced_curv, dummy_f32), default(cog_u8, dummy_u8)
+            weights = (default(pre_w, dummy_f32), default(post_w, dummy_f32), default(ps_w, dummy_f32))
+            has_pre, has_post, has_ps = exists(pre_w), exists(post_w), exists(ps_w)
+
+            runtime = (*config.runtime_args(meta.rng_seed), float(score.curv_scalar))
+            shared_kw = talking_kernel_kwargs(
+                heads, h_pad, dim_qk, dim_v, bo, bi, r_chunk,
+                has_pre, has_post, has_ps, config, exists(mask_u8), exists(synced_bias)
             )
 
-            grad_post = reduce_talking_heads_grad(post_partials, heads, meta.post_meta) if need_post else None
-            grad_ps = reduce_talking_heads_grad(ps_partials, heads, meta.ps_meta) if need_ps else None
-        else:
-            delta_vec = (out.float() * grad_out.float()).sum(dim = -1).contiguous()
+            need_bias = exists(synced_bias) and need_bias_in
+            need_sink = exists(sink_f32) and need_sink_in
+            need_pre, need_post, need_ps = has_pre and need_pre_in, has_post and need_post_in, has_ps and need_ps_in
+            need_curv = is_minkowski_score_mode(score.score_mode) and score.curv_is_tensor and need_curv_in
 
-        if need_q or need_pre or need_bias or need_curv:
-            dq_f32 = torch.zeros((batch, heads, q_len, dim_qk), dtype = torch.float32, device = q.device) if need_q else dummy_f32
-            pre_partials = torch.empty((batch * num_q_blocks, h_pad, h_pad), dtype = torch.float32, device = q.device) if need_pre else dummy_f32
-            grad_bias_f32 = torch.zeros_like(bias_f32) if need_bias else dummy_f32
-            curv_partials = torch.zeros((batch * num_q_blocks, heads), dtype = torch.float32, device = q.device) if need_curv else dummy_f32
+            grad_q = grad_k = grad_v = grad_bias = grad_sink = grad_pre = grad_post = grad_ps = grad_curv = None
 
-            _talking_bwd_dq_kernel[(num_q_blocks, batch)](
-                q, k, v, grad_out, lse, delta_vec, dq_f32, grad_bias_f32, s_buf, dp_buf, *weights, pre_partials, curv_partials,
-                mask_buf, bias_buf, curv_buf, cog_buf,
-                q_len, k_len, kv_heads, *runtime,
-                HAS_BIAS_GRAD = need_bias, BIAS_IS_BROADCAST = config.bias_is_broadcast,
-                DO_DQ = need_q, DO_DW_PRE = need_pre, DO_DCURV = need_curv, **shared_kw
-            )
+            max_blocks = max(num_q_blocks, num_k_blocks)
+            s_buf = torch.empty((batch * max_blocks, h_pad, bo * bi), dtype = torch.float32, device = q.device)
+            dp_buf = torch.empty((batch * max_blocks, h_pad, bo * bi), dtype = torch.float32, device = q.device)
 
-            grad_q = cast_tensor(dq_f32, dtype = q.dtype) if need_q else None
-            grad_pre = reduce_talking_heads_grad(pre_partials, heads, meta.pre_meta) if need_pre else None
-            grad_bias = restore_grad(grad_bias_f32, config.bias_meta) if need_bias else None
-            grad_curv = restore_curv_grad(curv_partials, score.curv_per_head, score.curv_meta) if need_curv else None
+            if has_post or has_ps:
+                delta_vec = torch.zeros((batch, heads, q_len), dtype = torch.float32, device = q.device)
+                post_partials = torch.empty((batch * num_q_blocks, h_pad, h_pad), dtype = torch.float32, device = q.device) if need_post else dummy_f32
+                ps_partials = torch.empty((batch * num_q_blocks, h_pad, h_pad), dtype = torch.float32, device = q.device) if need_ps else dummy_f32
 
-        if need_k or need_v:
-            dk_f32 = torch.zeros((batch, kv_heads, k_len, dim_qk), dtype = torch.float32, device = q.device) if need_k else dummy_f32
-            dv_f32 = torch.zeros((batch, kv_heads, k_len, dim_v), dtype = torch.float32, device = q.device) if need_v else dummy_f32
+                _talking_bwd_delta_dw_kernel[(num_q_blocks, batch)](
+                    q, k, v, grad_out, lse, delta_vec, s_buf, dp_buf, *weights, post_partials, ps_partials, mask_buf, bias_buf, curv_buf, cog_buf,
+                    q_len, k_len, kv_heads, *runtime,
+                    DO_DW_POST = need_post, DO_DW_PS = need_ps, **shared_kw
+                )
 
-            _talking_bwd_dkv_kernel[(num_k_blocks, batch)](
-                q, k, v, grad_out, lse, delta_vec, dk_f32, dv_f32, s_buf, dp_buf, *weights, mask_buf, bias_buf, curv_buf, cog_buf,
-                q_len, k_len, kv_heads, *runtime,
-                DO_DK = need_k, DO_DV = need_v, **shared_kw
-            )
+                grad_post = reduce_talking_heads_grad(post_partials, heads, meta.post_meta) if need_post else None
+                grad_ps = reduce_talking_heads_grad(ps_partials, heads, meta.ps_meta) if need_ps else None
+            else:
+                delta_vec = (out.float() * grad_out.float()).sum(dim = -1).contiguous()
 
-            grad_k = cast_tensor(dk_f32, dtype = k.dtype) if need_k else None
-            grad_v = cast_tensor(dv_f32, dtype = v.dtype) if need_v else None
+            if need_q or need_pre or need_bias or need_curv:
+                dq_f32 = torch.zeros((batch, heads, q_len, dim_qk), dtype = torch.float32, device = q.device) if need_q else dummy_f32
+                pre_partials = torch.empty((batch * num_q_blocks, h_pad, h_pad), dtype = torch.float32, device = q.device) if need_pre else dummy_f32
+                grad_bias_f32 = torch.zeros_like(synced_bias) if need_bias else dummy_f32
+                curv_partials = torch.zeros((batch * num_q_blocks, heads), dtype = torch.float32, device = q.device) if need_curv else dummy_f32
 
-        if need_sink:
-            grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, meta.sink_per_query, meta.sink_dtype, config.cog.cog_mode, config.cog.mask_bool)
+                _talking_bwd_dq_kernel[(num_q_blocks, batch)](
+                    q, k, v, grad_out, lse, delta_vec, dq_f32, grad_bias_f32, s_buf, dp_buf, *weights, pre_partials, curv_partials,
+                    mask_buf, bias_buf, curv_buf, cog_buf,
+                    q_len, k_len, kv_heads, *runtime,
+                    HAS_BIAS_GRAD = need_bias, BIAS_IS_BROADCAST = config.bias_is_broadcast,
+                    DO_DQ = need_q, DO_DW_PRE = need_pre, DO_DCURV = need_curv, **shared_kw
+                )
 
-        return grad_q, grad_k, grad_v, grad_bias, grad_sink, grad_pre, grad_post, grad_ps, grad_curv, None, None, None
+                grad_q = cast_tensor(dq_f32, dtype = q.dtype) if need_q else None
+                grad_pre = reduce_talking_heads_grad(pre_partials, heads, meta.pre_meta) if need_pre else None
+                grad_bias = restore_grad(grad_bias_f32, config.bias_meta) if need_bias else None
+                grad_curv = restore_curv_grad(curv_partials, score.curv_per_head, score.curv_meta) if need_curv else None
+
+            if need_k or need_v:
+                dk_f32 = torch.zeros((batch, kv_heads, k_len, dim_qk), dtype = torch.float32, device = q.device) if need_k else dummy_f32
+                dv_f32 = torch.zeros((batch, kv_heads, k_len, dim_v), dtype = torch.float32, device = q.device) if need_v else dummy_f32
+
+                _talking_bwd_dkv_kernel[(num_k_blocks, batch)](
+                    q, k, v, grad_out, lse, delta_vec, dk_f32, dv_f32, s_buf, dp_buf, *weights, mask_buf, bias_buf, curv_buf, cog_buf,
+                    q_len, k_len, kv_heads, *runtime,
+                    DO_DK = need_k, DO_DV = need_v, **shared_kw
+                )
+
+                grad_k = cast_tensor(dk_f32, dtype = k.dtype) if need_k else None
+                grad_v = cast_tensor(dv_f32, dtype = v.dtype) if need_v else None
+
+            if need_sink:
+                grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, meta.sink_per_query, meta.sink_dtype, config.cog.cog_mode, config.cog.mask_bool)
+
+            return grad_q, grad_k, grad_v, grad_bias, grad_sink, grad_pre, grad_post, grad_ps, grad_curv, None, None, None, None
 
 def build_flash_config(
     key_mask: Tensor | None,
@@ -2945,9 +3358,10 @@ def build_flash_config(
     mask_u8, is_full_mask, mask_strides, row_alive = normalize_flash_mask(
         key_mask, attn_mask, batch, heads, q_len, k_len, device, causal = causal, window_size = window_size
     )
-    bias_f32, bias_strides, bias_is_broadcast, bias_meta = normalize_attn_bias(
-        attn_bias, batch, heads, q_len, k_len, device
-    )
+    with raw_kernel_context():
+        bias_f32, bias_strides, bias_is_broadcast, bias_meta = normalize_attn_bias(
+            unwrap_optional_primal(attn_bias), batch, heads, q_len, k_len, device
+        )
     config = FlashConfig(
         is_full_mask = is_full_mask,
         mask_strides = mask_strides,
@@ -3065,8 +3479,8 @@ def triton_flash_attention(
             out = TritonTalkingHeadsFlashAttention.apply(
                 q, k, v, attn_bias, sink_logits,
                 pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads, curv_in,
-                mask_u8, bias_f32, config
-            )
+                mask_u8, bias_f32, config, sample_rng_seed(config.dropout_p)
+            )[0]
 
         if exists(row_alive) and (exists(post_talking_heads) or exists(pre_scale_post_talking_heads)):
             out = out * row_alive
@@ -3090,8 +3504,8 @@ def triton_flash_attention(
 
     return TritonFlashAttention.apply(
         q, k, v, attn_bias, sink_logits, pope_bias_in, rel_w_in, rel_bank_in, curv_in,
-        mask_u8, bias_f32, config
-    )
+        mask_u8, bias_f32, config, sample_rng_seed(config.dropout_p)
+    )[0]
 
 # lucid autograd & launchers
 
@@ -3099,60 +3513,59 @@ def launch_lucid_precond_forward(
     k: Tensor, v: Tensor, beta: Tensor | None, key_mask: Tensor | None,
     scale: float, chunk_size: int | None, eps: float
 ):
-    k, v = k.contiguous(), v.contiguous()
-    batch, kv_heads, seq_len, dim_k = shape(k, 'b hkv n d')
-    dim_v = size(v, 'b hkv n [dv]', b = batch, hkv = kv_heads, n = seq_len)
-    has_beta = exists(beta)
-
-    if has_beta:
-        assert beta.device == k.device
-        shape(beta, 'b hkv n', b = batch, hkv = kv_heads, n = seq_len)
-
-    dummy_u8, dummy_f32 = dummy_buffers(k.device)
-    beta_buf = beta.float().contiguous() if has_beta else dummy_f32
-    key_mask_u8 = normalize_flash_mask(key_mask, None, batch, 1, 1, seq_len, k.device)[0]
-
-    chunk_len = seq_len if (not exists(chunk_size) or chunk_size >= seq_len) else int(chunk_size)
-    assert chunk_len > 0
-
-    dk_pad, dv_pad = next_pow2_ge16(dim_k), next_pow2_ge16(dim_v)
-    k_norm = torch.empty((batch, kv_heads, seq_len, dim_k), dtype = torch.float32, device = k.device)
-    inv_rms = torch.empty((batch, kv_heads, seq_len), dtype = torch.float32, device = k.device)
-    precond_f32 = torch.empty((batch, kv_heads, seq_len, dim_v), dtype = torch.float32, device = k.device)
-
-    _lucid_rmsnorm_k_kernel[(ceil_div(seq_len, 32), kv_heads, batch)](
-        k, k_norm, inv_rms, seq_len, kv_heads, float(eps),
-        D_K = dim_k, DK_PAD = dk_pad, BLOCK_N = 32, num_warps = 4
-    )
-
-    _lucid_tril_solve_kernel[(ceil_div(seq_len, chunk_len), kv_heads, batch)](
-        k_norm, v, beta_buf, default(key_mask_u8, dummy_u8), precond_f32,
-        seq_len, kv_heads, chunk_len,
-        float(scale) * LOG2E, (float(dim_k) * float(scale)) * LOG2E,
-        D_K = dim_k, D_V = dim_v, DK_PAD = dk_pad, DV_PAD = dv_pad, BT = 16,
-        UPPER = False, HAS_BETA = has_beta, HAS_KEY_MASK = exists(key_mask_u8),
-        num_warps = 4, num_stages = 1
-    )
-
-    return k_norm, inv_rms, precond_f32, v, beta_buf, key_mask_u8, chunk_len
-
-class TritonLucidPrecondition(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, k, v, beta, key_mask, scale, chunk_size, eps):
-        k_norm, inv_rms, precond_f32, v_contig, beta_buf, key_mask_u8, chunk_len = launch_lucid_precond_forward(
-            k, v, beta, key_mask, scale, chunk_size, eps
-        )
+    with raw_kernel_context():
+        k, v = unwrap_primal(k).contiguous(), unwrap_primal(v).contiguous()
+        beta = unwrap_optional_primal(beta)
+        key_mask = unwrap_optional_primal(key_mask)
+        batch, kv_heads, seq_len, dim_k = shape(k, 'b hkv n d')
+        dim_v = size(v, 'b hkv n [dv]', b = batch, hkv = kv_heads, n = seq_len)
         has_beta = exists(beta)
-        ctx.save_for_backward(k_norm, inv_rms, precond_f32, v_contig if has_beta else None, beta_buf, key_mask_u8)
-        ctx.meta = (float(scale), chunk_len, has_beta, v.dtype, beta.dtype if has_beta else k.dtype)
-        return cast_tensor(precond_f32, dtype = v.dtype)
 
-    @staticmethod
-    def backward(ctx, grad_precond):
-        k_norm, inv_rms, precond_f32, v_saved, beta_buf, key_mask_u8 = ctx.saved_tensors
-        scale, chunk_len, has_beta, v_dtype, beta_dtype = ctx.meta
+        if has_beta:
+            assert beta.device == k.device
+            shape(beta, 'b hkv n', b = batch, hkv = kv_heads, n = seq_len)
 
-        grad_precond = grad_precond.contiguous().to(v_dtype)
+        dummy_u8, dummy_f32 = dummy_buffers(k.device)
+        beta_buf = beta.float().contiguous() if has_beta else dummy_f32
+        key_mask_u8 = normalize_flash_mask(key_mask, None, batch, 1, 1, seq_len, k.device)[0]
+
+        chunk_len = seq_len if (not exists(chunk_size) or chunk_size >= seq_len) else int(chunk_size)
+        assert chunk_len > 0
+
+        dk_pad, dv_pad = next_pow2_ge16(dim_k), next_pow2_ge16(dim_v)
+        k_norm = torch.empty((batch, kv_heads, seq_len, dim_k), dtype = torch.float32, device = k.device)
+        inv_rms = torch.empty((batch, kv_heads, seq_len), dtype = torch.float32, device = k.device)
+        precond_f32 = torch.empty((batch, kv_heads, seq_len, dim_v), dtype = torch.float32, device = k.device)
+
+        _lucid_rmsnorm_k_kernel[(ceil_div(seq_len, 32), kv_heads, batch)](
+            k, k_norm, inv_rms, seq_len, kv_heads, float(eps),
+            D_K = dim_k, DK_PAD = dk_pad, BLOCK_N = 32, num_warps = 4
+        )
+
+        _lucid_tril_solve_kernel[(ceil_div(seq_len, chunk_len), kv_heads, batch)](
+            k_norm, v, beta_buf, default(key_mask_u8, dummy_u8), precond_f32,
+            seq_len, kv_heads, chunk_len,
+            float(scale) * LOG2E, (float(dim_k) * float(scale)) * LOG2E,
+            D_K = dim_k, D_V = dim_v, DK_PAD = dk_pad, DV_PAD = dv_pad, BT = 16,
+            UPPER = False, HAS_BETA = has_beta, HAS_KEY_MASK = exists(key_mask_u8),
+            num_warps = 4, num_stages = 1
+        )
+
+        return k_norm, inv_rms, precond_f32, v, beta_buf, key_mask_u8, chunk_len
+
+def _run_triton_lucid_bwd(
+    k_norm: Tensor, inv_rms: Tensor, precond_f32: Tensor,
+    v_saved: Tensor | None, beta_buf: Tensor, key_mask_u8: Tensor | None,
+    grad_precond: Tensor, has_beta: bool, scale: float, chunk_len: int,
+    v_dtype: torch.dtype, beta_dtype: torch.dtype,
+    need_k: bool, need_v: bool, need_beta: bool
+):
+    with raw_kernel_context():
+        k_norm, inv_rms, precond_f32, beta_buf, grad_precond = (
+            unwrap_primal(t).contiguous() for t in (k_norm, inv_rms, precond_f32, beta_buf, grad_precond)
+        )
+        v_saved, key_mask_u8 = unwrap_optional_primal(v_saved), unwrap_optional_primal(key_mask_u8)
+        grad_precond = grad_precond.to(v_dtype)
         batch, kv_heads, seq_len, dim_k = shape(k_norm, 'b hkv n dk')
         dim_v = size(precond_f32, 'b hkv n [dv]')
 
@@ -3170,18 +3583,17 @@ class TritonLucidPrecondition(torch.autograd.Function):
             num_warps = 4, num_stages = 1
         )
 
-        need_k, need_v, need_beta_in = ctx.needs_input_grad[:3]
-        need_beta = has_beta and need_beta_in
+        do_beta = has_beta and need_beta
         grad_v_out = (
             cast_tensor(grad_v_tilde_f32 * rearrange(beta_buf, 'b h n -> b h n 1') if has_beta else grad_v_tilde_f32, dtype = v_dtype)
             if need_v else None
         )
 
-        if not (need_k or need_beta):
-            return None, grad_v_out, None, None, None, None, None
+        if not (need_k or do_beta):
+            return None, grad_v_out, None, grad_v_tilde_f32
 
         grad_k_buf = torch.empty((batch, kv_heads, seq_len, dim_k), dtype = v_dtype, device = precond_f32.device) if need_k else dummy_f32
-        grad_beta_buf = torch.empty((batch, kv_heads, seq_len), dtype = torch.float32, device = precond_f32.device) if need_beta else dummy_f32
+        grad_beta_buf = torch.empty((batch, kv_heads, seq_len), dtype = torch.float32, device = precond_f32.device) if do_beta else dummy_f32
         blocks_per_chunk = ceil_div(chunk_len, bt)
 
         _lucid_bwd_dk_kernel[(ceil_div(seq_len, chunk_len) * blocks_per_chunk, kv_heads, batch)](
@@ -3191,12 +3603,195 @@ class TritonLucidPrecondition(torch.autograd.Function):
             scale, scale_log2, diag_shift_log2,
             D_K = dim_k, D_V = dim_v, DK_PAD = dk_pad, DV_PAD = dv_pad, BT = bt,
             HAS_BETA = has_beta, HAS_KEY_MASK = exists(key_mask_u8),
-            DO_DK = need_k, DO_DBETA = need_beta,
+            DO_DK = need_k, DO_DBETA = do_beta,
             num_warps = 4, num_stages = 1
         )
 
-        grad_beta_out = (grad_beta_buf + (grad_v_tilde_f32 * v_saved.float()).sum(dim = -1)).to(beta_dtype) if need_beta else None
-        return (grad_k_buf if need_k else None), grad_v_out, grad_beta_out, None, None, None, None
+        grad_beta_out = (grad_beta_buf + (grad_v_tilde_f32 * v_saved.float()).sum(dim = -1)).to(beta_dtype) if do_beta else None
+        return (grad_k_buf if need_k else None), grad_v_out, grad_beta_out, grad_v_tilde_f32
+
+class TritonLucidPreconditionJVP(torch.autograd.Function):
+    @staticmethod
+    def forward(k, v, beta, t_k, t_v, t_beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, meta):
+        from x_transformers.attend.triton_flash_ad import launch_triton_lucid_jvp
+
+        scale, chunk_len, has_beta, v_dtype, beta_dtype = meta
+        t_y, t_k_norm, alpha_k = launch_triton_lucid_jvp(
+            k_norm, inv_rms, precond_f32, v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+            t_k, t_v, t_beta, has_beta, scale, chunk_len
+        )
+        return cast_tensor(t_y, dtype = v_dtype), t_y.detach(), detach_optional(t_k_norm), detach_optional(alpha_k)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        k, v, beta, t_k, t_v, t_beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, meta = inputs
+        _, t_y_f32, t_k_norm, alpha_k = output
+        ctx.mark_non_differentiable(*filter(exists, (t_y_f32, t_k_norm, alpha_k)))
+        ctx.save_for_backward(k, v, beta, t_k, t_v, t_beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, t_y_f32, t_k_norm, alpha_k)
+        ctx.meta = meta
+
+    @staticmethod
+    def backward(ctx, grad_t_y, *_):
+        from x_transformers.attend.triton_flash_ad import launch_triton_lucid_hvp
+
+        k, v, beta, t_k, t_v, t_beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, t_y_f32, t_k_norm, alpha_k = ctx.saved_tensors
+        scale, chunk_len, has_beta, v_dtype, beta_dtype = ctx.meta
+        need_k, need_v, need_beta, need_tk, need_tv, need_tb = ctx.needs_input_grad[:6]
+
+        v_k, v_v, v_beta, grad_v_tilde_f32 = _run_triton_lucid_bwd(
+            k_norm, inv_rms, precond_f32, v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+            grad_t_y, has_beta, scale, chunk_len, v_dtype, beta_dtype,
+            need_tk and exists(t_k), need_tv and exists(t_v), need_tb and exists(t_beta)
+        )
+        h_k, h_v, h_beta = launch_triton_lucid_hvp(
+            k_norm, inv_rms, precond_f32, grad_v_tilde_f32,
+            v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+            t_k, t_v, t_beta, t_y_f32, t_k_norm, alpha_k,
+            has_beta, scale, chunk_len, v_dtype, beta_dtype,
+            need_k, need_v, need_beta
+        )
+        return h_k, h_v, h_beta, v_k, v_v, v_beta, None, None, None, None, None, None
+
+class TritonLucidPreconditionBwd(torch.autograd.Function):
+    @staticmethod
+    def forward(k, v, beta, grad_precond, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, meta, need_flags):
+        scale, chunk_len, has_beta, v_dtype, beta_dtype = meta
+        need_k, need_v, need_beta = need_flags
+        gk, gv, gb, grad_v_tilde_f32 = _run_triton_lucid_bwd(
+            k_norm, inv_rms, precond_f32, v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+            grad_precond, has_beta, scale, chunk_len, v_dtype, beta_dtype,
+            need_k, need_v, need_beta
+        )
+        return gk, gv, gb, grad_v_tilde_f32.detach()
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        k, v, beta, grad_precond, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, meta, need_flags = inputs
+        _, _, _, grad_v_tilde_f32 = output
+        ctx.mark_non_differentiable(grad_v_tilde_f32)
+        saved = (k, v, beta, grad_precond, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, grad_v_tilde_f32)
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
+        ctx.meta = meta
+        ctx.need_flags = need_flags
+
+    @staticmethod
+    def backward(ctx, ddk, ddv, ddb, _):
+        from x_transformers.attend.triton_flash_ad import launch_triton_lucid_hvp, launch_triton_lucid_jvp
+
+        k, v, beta, grad_precond, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, grad_v_tilde_f32 = ctx.saved_tensors
+        scale, chunk_len, has_beta, v_dtype, beta_dtype = ctx.meta
+        need_k, need_v, need_beta, need_g = ctx.needs_input_grad[:4]
+
+        t_y, t_k_norm, alpha_k = launch_triton_lucid_jvp(
+            k_norm, inv_rms, precond_f32, v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+            ddk, ddv, ddb, has_beta, scale, chunk_len
+        )
+        h_k, h_v, h_beta = launch_triton_lucid_hvp(
+            k_norm, inv_rms, precond_f32, grad_v_tilde_f32,
+            v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+            ddk, ddv, ddb, t_y, t_k_norm, alpha_k,
+            has_beta, scale, chunk_len, v_dtype, beta_dtype,
+            need_k, need_v, need_beta
+        )
+        grad_g = cast_tensor(t_y, dtype = grad_precond.dtype) if need_g else None
+        return h_k, h_v, h_beta, grad_g, None, None, None, None, None, None, None
+
+    @staticmethod
+    def jvp(ctx, tk, tv, tb, tg, *_):
+        from x_transformers.attend.triton_flash_ad import launch_triton_lucid_hvp, launch_triton_lucid_jvp
+
+        k, v, beta, grad_precond, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, grad_v_tilde_f32 = ctx.saved_for_forward
+        scale, chunk_len, has_beta, v_dtype, beta_dtype = ctx.meta
+        need_k, need_v, need_beta = ctx.need_flags
+
+        h_k = h_v = h_beta = None
+        if exists(tk) or exists(tv) or exists(tb):
+            t_y, t_k_norm, alpha_k = launch_triton_lucid_jvp(
+                k_norm, inv_rms, precond_f32, v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+                tk, tv, tb, has_beta, scale, chunk_len
+            )
+            h_k, h_v, h_beta = launch_triton_lucid_hvp(
+                k_norm, inv_rms, precond_f32, grad_v_tilde_f32,
+                v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+                tk, tv, tb, t_y, t_k_norm, alpha_k,
+                has_beta, scale, chunk_len, v_dtype, beta_dtype,
+                need_k, need_v, need_beta
+            )
+
+        if exists(tg):
+            v_grads = _run_triton_lucid_bwd(
+                k_norm, inv_rms, precond_f32, v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+                tg, has_beta, scale, chunk_len, v_dtype, beta_dtype,
+                need_k, need_v, need_beta
+            )[:3]
+            h_k, h_v, h_beta = (add_optional(h, v) for h, v in zip((h_k, h_v, h_beta), v_grads))
+
+        return h_k, h_v, h_beta, None
+
+class TritonLucidPrecondition(torch.autograd.Function):
+    @staticmethod
+    def forward(k, v, beta, key_mask, scale, chunk_size, eps):
+        k_norm, inv_rms, precond_f32, _, beta_buf, key_mask_u8, _ = launch_lucid_precond_forward(
+            k, v, beta, key_mask, scale, chunk_size, eps
+        )
+        return (
+            cast_tensor(precond_f32, dtype = v.dtype),
+            k_norm.detach(), inv_rms.detach(), precond_f32.detach(), beta_buf.detach(), detach_optional(key_mask_u8)
+        )
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        k, v, beta, key_mask, scale, chunk_size, eps = inputs
+        _, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8 = output
+        ctx.mark_non_differentiable(*filter(exists, (k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8)))
+
+        seq_len = k.shape[-2]
+        chunk_len = seq_len if (not exists(chunk_size) or chunk_size >= seq_len) else int(chunk_size)
+        has_beta = exists(beta)
+        saved = (k, v, beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8)
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
+        ctx.meta = (float(scale), chunk_len, has_beta, v.dtype, beta.dtype if has_beta else k.dtype)
+
+    @staticmethod
+    def jvp(ctx, t_k, t_v, t_beta, *_):
+        from x_transformers.attend.triton_flash_ad import launch_triton_lucid_jvp
+
+        k, v, beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8 = ctx.saved_for_forward
+        scale, chunk_len, has_beta, v_dtype, beta_dtype = ctx.meta
+
+        if not needs_higher_order(k, v, beta, t_k, t_v, t_beta):
+            t_y, _, _ = launch_triton_lucid_jvp(
+                k_norm, inv_rms, precond_f32, v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+                t_k, t_v, t_beta, has_beta, scale, chunk_len
+            )
+            return cast_tensor(t_y, dtype = v_dtype), None, None, None, None, None
+
+        t_out = TritonLucidPreconditionJVP.apply(
+            k, v, beta, t_k, t_v, t_beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, ctx.meta
+        )[0]
+        return t_out, None, None, None, None, None
+
+    @staticmethod
+    def backward(ctx, grad_precond, *_):
+        k, v, beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8 = ctx.saved_tensors
+        scale, chunk_len, has_beta, v_dtype, beta_dtype = ctx.meta
+        need_k, need_v, need_beta = ctx.needs_input_grad[:3]
+
+        if not needs_higher_order(k, v, beta, grad_precond):
+            gk, gv, gb, _ = _run_triton_lucid_bwd(
+                k_norm, inv_rms, precond_f32, v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+                grad_precond, has_beta, scale, chunk_len, v_dtype, beta_dtype,
+                need_k, need_v, need_beta
+            )
+            return gk, gv, gb, None, None, None, None
+
+        gk, gv, gb, _ = TritonLucidPreconditionBwd.apply(
+            k, v, beta, grad_precond, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8,
+            ctx.meta, (need_k, need_v, need_beta)
+        )
+        return gk, gv, gb, None, None, None, None
 
 def triton_lucid_precondition(
     k: Tensor,
@@ -3218,7 +3813,7 @@ def triton_lucid_precondition(
     if not needs_autograd(k, v, beta):
         return cast_tensor(launch_lucid_precond_forward(k, v, beta, key_mask, scale, chunk_size, eps)[2], dtype = v.dtype)
 
-    return TritonLucidPrecondition.apply(k, v, beta, key_mask, scale, chunk_size, float(eps))
+    return TritonLucidPrecondition.apply(k, v, beta, key_mask, scale, chunk_size, float(eps))[0]
 
 def triton_lucid_attention(
     q: Tensor,
@@ -3513,18 +4108,20 @@ def triton_distance_fwd(
     mode: int,
     eps: float
 ) -> Tensor:
-    batch, m, n = shape(dot, 'b m n')
-    out = torch.empty_like(dot)
-    block_m, block_n = 32, 64
-    grid = (ceil_div(m, block_m), ceil_div(n, block_n), batch)
+    with raw_kernel_context():
+        dot, x_sq, y_sq, u_x, u_y, curv = (unwrap_primal(t).contiguous() for t in (dot, x_sq, y_sq, u_x, u_y, curv))
+        batch, m, n = shape(dot, 'b m n')
+        out = torch.empty_like(dot)
+        block_m, block_n = 32, 64
+        grid = (ceil_div(m, block_m), ceil_div(n, block_n), batch)
 
-    _triton_distance_fwd_kernel[grid](
-        dot, x_sq, y_sq, u_x, u_y, curv, out,
-        m, n, float(eps),
-        MODE = mode, BLOCK_M = block_m, BLOCK_N = block_n
-    )
+        _triton_distance_fwd_kernel[grid](
+            dot, x_sq, y_sq, u_x, u_y, curv, out,
+            m, n, float(eps),
+            MODE = mode, BLOCK_M = block_m, BLOCK_N = block_n
+        )
 
-    return out
+        return out
 
 def triton_distance_bwd(
     grad_out: Tensor,
@@ -3538,19 +4135,23 @@ def triton_distance_bwd(
     eps: float,
     need_grad_c: bool
 ) -> tuple[Tensor, Tensor | None, Tensor | None]:
-    batch, m, n = shape(dot, 'b m n')
-    grad_dot = torch.empty_like(dot)
-    is_antipodal = mode in (DIST_MODE_ANTIPODAL_EUCLIDEAN, DIST_MODE_ANTIPODAL_MINKOWSKI)
-    grad_sq = torch.empty_like(dot) if is_antipodal else dot.new_empty(1)
-    block_m, block_n = 32, 64
-    tiles_m, tiles_n = ceil_div(m, block_m), ceil_div(n, block_n)
-    dc_partials = torch.empty((batch, tiles_m * tiles_n), device = dot.device, dtype = torch.float32) if need_grad_c else dot.new_empty(1)
+    with raw_kernel_context():
+        grad_out, dot, x_sq, y_sq, u_x, u_y, curv = (
+            unwrap_primal(t).contiguous() for t in (grad_out, dot, x_sq, y_sq, u_x, u_y, curv)
+        )
+        batch, m, n = shape(dot, 'b m n')
+        grad_dot = torch.empty_like(dot)
+        is_antipodal = mode in (DIST_MODE_ANTIPODAL_EUCLIDEAN, DIST_MODE_ANTIPODAL_MINKOWSKI)
+        grad_sq = torch.empty_like(dot) if is_antipodal else dot.new_empty(1)
+        block_m, block_n = 32, 64
+        tiles_m, tiles_n = ceil_div(m, block_m), ceil_div(n, block_n)
+        dc_partials = torch.empty((batch, tiles_m * tiles_n), device = dot.device, dtype = torch.float32) if need_grad_c else dot.new_empty(1)
 
-    _triton_distance_bwd_kernel[(tiles_m, tiles_n, batch)](
-        grad_out, dot, x_sq, y_sq, u_x, u_y, curv, grad_dot, grad_sq, dc_partials,
-        m, n, tiles_n, float(eps),
-        MODE = mode, NEED_GRAD_C = need_grad_c, BLOCK_M = block_m, BLOCK_N = block_n
-    )
+        _triton_distance_bwd_kernel[(tiles_m, tiles_n, batch)](
+            grad_out, dot, x_sq, y_sq, u_x, u_y, curv, grad_dot, grad_sq, dc_partials,
+            m, n, tiles_n, float(eps),
+            MODE = mode, NEED_GRAD_C = need_grad_c, BLOCK_M = block_m, BLOCK_N = block_n
+        )
 
-    grad_c = dc_partials.sum(dim = -1) if need_grad_c else None
-    return grad_dot, (grad_sq if is_antipodal else None), grad_c
+        grad_c = dc_partials.sum(dim = -1) if need_grad_c else None
+        return grad_dot, (grad_sq if is_antipodal else None), grad_c

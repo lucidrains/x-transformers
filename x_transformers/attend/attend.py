@@ -23,6 +23,8 @@ from x_transformers.attend.flash_utils import (
     POS_EMB_KEYS,
     default_score_scale,
     has_cog_signed,
+    has_forward_ad,
+    needs_autograd,
     resolve_cog_signed_spec,
     split_cog_sign_mag
 )
@@ -865,7 +867,12 @@ class Attend(Module):
 
         # auto-dispatched fused mps / triton flash
 
-        needs_grad = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
+        ad_tensors = (
+            q, k, v, attn_bias, resolved_sink, minkowski_curvature,
+            pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads
+        )
+        has_fwd_ad = has_forward_ad(*ad_tensors)
+        needs_ad = needs_autograd(*ad_tensors)
         has_fused_only = (
             self.has_talking_heads
             or self.softclamp_logits
@@ -886,8 +893,8 @@ class Attend(Module):
             minkowski_antipodal = minkowski_antipodal,
             learned_distance_mlp = learned_distance_mlp,
             pos_emb_kwargs = pos_emb_kwargs,
-            prefer_mps = needs_grad or exists(mask) or q_len > 1 or has_fused_only or self.l2_distance or q.shape[-1] != v.shape[-1],
-            allow_triton = has_fused_only or self.l2_distance or exists(mask)
+            prefer_mps = needs_ad or exists(mask) or q_len > 1 or has_fused_only or self.l2_distance or q.shape[-1] != v.shape[-1],
+            allow_triton = has_fused_only or self.l2_distance or exists(mask) or has_fwd_ad
         )
 
         if exists(backend):
@@ -1028,13 +1035,29 @@ class Attend(Module):
 
             out = rearrange(out, 'n h d -> 1 h n d')
         else:
-            with self.sdp_context_manager():
-                out = F.scaled_dot_product_attention(
-                    q, k, v,
-                    attn_mask = mask,
-                    dropout_p = self.dropout if self.training else 0.,
-                    is_causal = causal
-                )
+            if has_fwd_ad and device.type == 'mps':
+                # MPS SDPA does not support forward-mode AD; use math attention fallback
+                sim = einsum('b h i d, b h j d -> b h i j', q, k) * (q.shape[-1] ** -0.5)
+                if exists(mask):
+                    if mask.dtype == torch.bool:
+                        sim = sim.masked_fill(~mask, -torch.finfo(sim.dtype).max)
+                    else:
+                        sim = sim + mask
+                elif causal:
+                    causal_mask = self.create_causal_mask(q.shape[-2], k.shape[-2], device = device)
+                    sim = sim.masked_fill(causal_mask, -torch.finfo(sim.dtype).max)
+                attn = F.softmax(sim, dim = -1, dtype = torch.float32).to(q.dtype)
+                if self.training and self.dropout > 0.:
+                    attn = F.dropout(attn, p = self.dropout, training = True)
+                out = einsum('b h i j, b h j d -> b h i d', attn, v)
+            else:
+                with self.sdp_context_manager():
+                    out = F.scaled_dot_product_attention(
+                        q, k, v,
+                        attn_mask = mask,
+                        dropout_p = self.dropout if self.training else 0.,
+                        is_causal = causal
+                    )
 
         # for a row that is entirely masked out, should zero out the output of that row token
 
@@ -1131,7 +1154,7 @@ class Attend(Module):
             minkowski_antipodal = minkowski_antipodal,
             learned_distance_mlp = learned_distance_mlp,
             pos_emb_kwargs = pos_emb_kwargs,
-            allow_triton = has_fused_only or self.l2_distance or exists(mask)
+            allow_triton = has_fused_only or self.l2_distance or exists(mask) or has_forward_ad(q, k, v, attn_bias, resolved_sink, minkowski_curvature)
         )
 
         if use_flash and has_fused_only and not exists(self.flash_fn) and not exists(auto_backend):

@@ -12,6 +12,7 @@ from torch_einops_utils import safe_cat
 from torch_einops_utils.shape import shape, size, is_shape
 
 from x_transformers.attend.attend import Attend, Intermediates, exists, default, inspect_fn_params
+from x_transformers.attend.flash_utils import add_optional, needs_autograd, needs_higher_order
 from x_transformers.attend.mps_flash import (
     can_use_mps_lucid,
     mps_flash_attention,
@@ -90,8 +91,16 @@ def call_preconditioner(
 
 class ContiguousGrad(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: Tensor) -> Tensor:
-        return x
+    def forward(x: Tensor) -> Tensor:
+        return x.view_as(x)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        pass
+
+    @staticmethod
+    def jvp(ctx, grad_x: Tensor | None) -> Tensor | None:
+        return grad_x.view_as(grad_x) if exists(grad_x) else None
 
     @staticmethod
     def backward(ctx, grad: Tensor) -> Tensor:
@@ -100,7 +109,7 @@ class ContiguousGrad(torch.autograd.Function):
 def solve_triangular(a: Tensor, b: Tensor, *, upper: bool) -> Tensor:
     # mps solve_triangular misreads non-contiguous inputs and grads
     out = torch.linalg.solve_triangular(a.contiguous(), b.contiguous(), upper = upper, unitriangular = True)
-    return ContiguousGrad.apply(out) if (out.device.type == 'mps' and out.requires_grad) else out
+    return ContiguousGrad.apply(out) if (out.device.type == 'mps' and needs_autograd(out)) else out
 
 def block_tril_solve(
     norm_keys: Tensor,
@@ -137,76 +146,399 @@ def block_tril_solve(
 
     return out
 
+def _block_lucid_vjp(
+    keys_f32: Tensor,
+    precond: Tensor,
+    beta_f32: Tensor | None,
+    values_f32: Tensor | None,
+    grad_precond: Tensor,
+    scale: float,
+    block_size: int,
+    keys_dtype: torch.dtype,
+    values_dtype: torch.dtype,
+    beta_dtype: torch.dtype | None,
+    need_k: bool,
+    need_v: bool,
+    need_beta: bool
+):
+    has_beta = exists(beta_f32)
+    need_beta = has_beta and need_beta
+
+    grad_v_tilde = block_tril_solve(keys_f32, grad_precond.float(), beta_f32, scale, block_size, upper = True)
+    if need_v:
+        grad_v_f32 = grad_v_tilde * rearrange(beta_f32, 'b h n -> b h n 1') if has_beta else grad_v_tilde
+        grad_v_out = grad_v_f32.to(values_dtype)
+    else:
+        grad_v_out = None
+
+    if not (need_k or need_beta):
+        return None, grad_v_out, None, grad_v_tilde
+
+    seq_len = size(keys_f32, 'b h [n] d')
+    grad_k = torch.zeros_like(keys_f32) if need_k else None
+    grad_beta = (grad_v_tilde * values_f32).sum(dim = -1) if need_beta else None
+
+    for row_start in range(0, seq_len, block_size):
+        row_end = min(seq_len, row_start + block_size)
+        row_keys = keys_f32[..., row_start:row_end, :]
+        row_grad_v = grad_v_tilde[..., row_start:row_end, :]
+        row_beta = beta_f32[..., row_start:row_end] if has_beta else None
+
+        for col_start in range(0, row_start + 1, block_size):
+            col_end = min(seq_len, col_start + block_size)
+            col_keys = keys_f32[..., col_start:col_end, :]
+
+            grad_mat = -einsum(row_grad_v, precond[..., col_start:col_end, :], 'b h i d, b h j d -> b h i j')
+            if col_start == row_start:
+                grad_mat = grad_mat.tril(-1)
+
+            grad_exp = grad_mat * lucid_kernel(row_keys, col_keys, scale)
+
+            if need_beta:
+                grad_beta[..., row_start:row_end] += grad_exp.sum(dim = -1)
+
+            if not need_k:
+                continue
+
+            weighted = gate_by_beta(grad_exp, row_beta)
+            grad_k[..., row_start:row_end, :] += einsum(weighted, col_keys, 'b h i j, b h j d -> b h i d')
+            grad_k[..., col_start:col_end, :] += einsum(weighted, row_keys, 'b h i j, b h i d -> b h j d')
+
+    return (
+        (grad_k * scale).to(keys_dtype) if need_k else None,
+        grad_v_out,
+        grad_beta.to(beta_dtype) if need_beta else None,
+        grad_v_tilde
+    )
+
+def _unpack_block_lucid(norm_keys: Tensor, values: Tensor, beta: Tensor | None):
+    has_beta = exists(beta)
+    return (
+        norm_keys.float(),
+        beta.float() if has_beta else None,
+        values.float() if has_beta else None,
+        beta.dtype if has_beta else None
+    )
+
+def _sym_dot_tangent(a: Tensor, b: Tensor, ta: Tensor | None, tb: Tensor | None, like: Tensor) -> Tensor:
+    out = torch.zeros_like(like)
+    if exists(ta):
+        out = out + einsum(ta, b, 'b h i d, b h j d -> b h i j')
+    if exists(tb):
+        out = out + einsum(a, tb, 'b h i d, b h j d -> b h i j')
+    return out
+
+def _block_lucid_tl_mul(
+    keys_f32: Tensor,
+    tk_f32: Tensor | None,
+    beta_f32: Tensor | None,
+    tb_f32: Tensor | None,
+    x: Tensor,
+    scale: float,
+    block_size: int,
+    *,
+    transpose: bool = False
+) -> Tensor:
+    out = torch.zeros_like(x)
+    if not (exists(tk_f32) or exists(tb_f32)):
+        return out
+
+    has_beta = exists(beta_f32)
+    seq_len = size(keys_f32, 'b h [n] d')
+
+    for row_start in range(0, seq_len, block_size):
+        row_end = min(seq_len, row_start + block_size)
+        rk = keys_f32[..., row_start:row_end, :]
+        trk = tk_f32[..., row_start:row_end, :] if exists(tk_f32) else None
+        rb = beta_f32[..., row_start:row_end] if has_beta else None
+        trb = tb_f32[..., row_start:row_end] if exists(tb_f32) else None
+
+        for col_start in range(0, row_start + 1, block_size):
+            col_end = min(seq_len, col_start + block_size)
+            ck = keys_f32[..., col_start:col_end, :]
+            tck = tk_f32[..., col_start:col_end, :] if exists(tk_f32) else None
+
+            kern = lucid_kernel(rk, ck, scale)
+            if col_start == row_start:
+                kern = kern.tril(-1)
+
+            t_l = torch.zeros_like(kern)
+            if exists(trb):
+                t_l = t_l + rearrange(trb, 'b h i -> b h i 1') * kern
+            if exists(trk) or exists(tck):
+                t_kern = (_sym_dot_tangent(rk, ck, trk, tck, kern) * scale) * kern
+                t_l = t_l + (gate_by_beta(t_kern, rb) if exists(rb) else t_kern)
+
+            if transpose:
+                out[..., col_start:col_end, :] -= einsum(t_l, x[..., row_start:row_end, :], 'b h i j, b h i d -> b h j d')
+            else:
+                out[..., row_start:row_end, :] -= einsum(t_l, x[..., col_start:col_end, :], 'b h i j, b h j d -> b h i d')
+
+    return out
+
+def _block_lucid_jvp(
+    keys_f32: Tensor,
+    precond: Tensor,
+    beta_f32: Tensor | None,
+    values_f32: Tensor | None,
+    t_k: Tensor | None,
+    t_v: Tensor | None,
+    t_beta: Tensor | None,
+    scale: float,
+    block_size: int
+) -> Tensor:
+    has_beta = exists(beta_f32)
+    tk_f32 = t_k.float() if exists(t_k) else None
+    tv_f32 = t_v.float() if exists(t_v) else None
+    tb_f32 = t_beta.float() if (has_beta and exists(t_beta)) else None
+
+    rhs = _block_lucid_tl_mul(keys_f32, tk_f32, beta_f32, tb_f32, precond, scale, block_size, transpose = False)
+    if exists(tv_f32):
+        rhs = rhs + (tv_f32 * rearrange(beta_f32, 'b h n -> b h n 1') if has_beta else tv_f32)
+    if exists(tb_f32) and exists(values_f32):
+        rhs = rhs + values_f32 * rearrange(tb_f32, 'b h n -> b h n 1')
+
+    return block_tril_solve(keys_f32, rhs, beta_f32, scale, block_size, upper = False)
+
+def _block_lucid_hvp(
+    keys_f32: Tensor,
+    precond: Tensor,
+    beta_f32: Tensor | None,
+    values_f32: Tensor | None,
+    grad_v_tilde: Tensor,
+    t_k: Tensor | None,
+    t_v: Tensor | None,
+    t_beta: Tensor | None,
+    t_y: Tensor,
+    scale: float,
+    block_size: int,
+    keys_dtype: torch.dtype,
+    values_dtype: torch.dtype,
+    beta_dtype: torch.dtype | None,
+    need_k: bool,
+    need_v: bool,
+    need_beta: bool
+):
+    has_beta = exists(beta_f32)
+    need_beta = has_beta and need_beta
+    tk_f32 = t_k.float() if exists(t_k) else None
+    tv_f32 = t_v.float() if exists(t_v) else None
+    tb_f32 = t_beta.float() if (has_beta and exists(t_beta)) else None
+
+    w_rhs = _block_lucid_tl_mul(keys_f32, tk_f32, beta_f32, tb_f32, grad_v_tilde, scale, block_size, transpose = True)
+    t_u = block_tril_solve(keys_f32, w_rhs, beta_f32, scale, block_size, upper = True)
+
+    grad_v_out = None
+    if need_v:
+        gv = t_u * rearrange(beta_f32, 'b h n -> b h n 1') if has_beta else t_u
+        if exists(tb_f32):
+            gv = gv + grad_v_tilde * rearrange(tb_f32, 'b h n -> b h n 1')
+        grad_v_out = gv.to(values_dtype)
+
+    if not (need_k or need_beta):
+        return None, grad_v_out, None
+
+    seq_len = size(keys_f32, 'b h [n] d')
+    grad_k = torch.zeros_like(keys_f32) if need_k else None
+    grad_beta = None
+    if need_beta:
+        grad_beta = (t_u * values_f32).sum(dim = -1)
+        if exists(tv_f32):
+            grad_beta = grad_beta + (grad_v_tilde * tv_f32).sum(dim = -1)
+
+    for row_start in range(0, seq_len, block_size):
+        row_end = min(seq_len, row_start + block_size)
+        rk = keys_f32[..., row_start:row_end, :]
+        trk = tk_f32[..., row_start:row_end, :] if exists(tk_f32) else None
+        row_u = grad_v_tilde[..., row_start:row_end, :]
+        row_tu = t_u[..., row_start:row_end, :]
+        rb = beta_f32[..., row_start:row_end] if has_beta else None
+        trb = tb_f32[..., row_start:row_end] if exists(tb_f32) else None
+
+        for col_start in range(0, row_start + 1, block_size):
+            col_end = min(seq_len, col_start + block_size)
+            ck = keys_f32[..., col_start:col_end, :]
+            tck = tk_f32[..., col_start:col_end, :] if exists(tk_f32) else None
+            col_y = precond[..., col_start:col_end, :]
+            col_ty = t_y[..., col_start:col_end, :]
+
+            m_mat = -einsum(row_u, col_y, 'b h i d, b h j d -> b h i j')
+            tm_mat = -_sym_dot_tangent(row_u, col_y, row_tu, col_ty, m_mat)
+            if col_start == row_start:
+                m_mat = m_mat.tril(-1)
+                tm_mat = tm_mat.tril(-1)
+
+            kern = lucid_kernel(rk, ck, scale)
+            e_mat = m_mat * kern
+            delta_k = _sym_dot_tangent(rk, ck, trk, tck, kern)
+            te_mat = (tm_mat + m_mat * (delta_k * scale)) * kern
+
+            if need_beta:
+                grad_beta[..., row_start:row_end] += te_mat.sum(dim = -1)
+
+            if not need_k:
+                continue
+
+            w1 = gate_by_beta(e_mat, rb) if has_beta else e_mat
+            w2 = gate_by_beta(te_mat, rb) if has_beta else te_mat
+            if exists(trb):
+                w2 = w2 + gate_by_beta(e_mat, trb)
+
+            grad_k[..., row_start:row_end, :] += einsum(w2, ck, 'b h i j, b h j d -> b h i d')
+            grad_k[..., col_start:col_end, :] += einsum(w2, rk, 'b h i j, b h i d -> b h j d')
+            if exists(tck):
+                grad_k[..., row_start:row_end, :] += einsum(w1, tck, 'b h i j, b h j d -> b h i d')
+            if exists(trk):
+                grad_k[..., col_start:col_end, :] += einsum(w1, trk, 'b h i j, b h i d -> b h j d')
+
+    return (
+        (grad_k * scale).to(keys_dtype) if need_k else None,
+        grad_v_out,
+        grad_beta.to(beta_dtype) if need_beta else None
+    )
+
+class BlockLucidTrilSolveJVP(torch.autograd.Function):
+    @staticmethod
+    def forward(norm_keys, values, beta, precond, t_k, t_v, t_beta, scale, block_size):
+        keys_f32, beta_f32, values_f32, _ = _unpack_block_lucid(norm_keys, values, beta)
+        return _block_lucid_jvp(keys_f32, precond, beta_f32, values_f32, t_k, t_v, t_beta, scale, block_size).to(values.dtype)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        norm_keys, values, beta, precond, t_k, t_v, t_beta, scale, block_size = inputs
+        ctx.save_for_backward(norm_keys, values, beta, precond, t_k, t_v, t_beta, output)
+        ctx.meta = (scale, block_size)
+
+    @staticmethod
+    def backward(ctx, grad_t_y):
+        norm_keys, values, beta, precond, t_k, t_v, t_beta, t_y_out = ctx.saved_tensors
+        scale, block_size = ctx.meta
+        keys_f32, beta_f32, values_f32, beta_dtype = _unpack_block_lucid(norm_keys, values, beta)
+
+        need_k, need_v, need_beta, _, need_tk, need_tv, need_tbeta = ctx.needs_input_grad[:7]
+        v_k, v_v, v_beta, grad_v_tilde = _block_lucid_vjp(
+            keys_f32, precond, beta_f32, values_f32, grad_t_y,
+            scale, block_size, norm_keys.dtype, values.dtype, beta_dtype,
+            need_tk and exists(t_k), need_tv and exists(t_v), need_tbeta and exists(t_beta)
+        )
+        h_k, h_v, h_beta = _block_lucid_hvp(
+            keys_f32, precond, beta_f32, values_f32, grad_v_tilde,
+            t_k, t_v, t_beta, t_y_out.float(),
+            scale, block_size, norm_keys.dtype, values.dtype, beta_dtype,
+            need_k, need_v, need_beta
+        )
+        return h_k, h_v, h_beta, None, v_k, v_v, v_beta, None, None
+
+class BlockLucidTrilSolveBwd(torch.autograd.Function):
+    @staticmethod
+    def forward(norm_keys, values, beta, precond, grad_precond, scale, block_size, need_k, need_v, need_beta):
+        keys_f32, beta_f32, values_f32, beta_dtype = _unpack_block_lucid(norm_keys, values, beta)
+        gk, gv, gb, grad_v_tilde = _block_lucid_vjp(
+            keys_f32, precond, beta_f32, values_f32, grad_precond,
+            scale, block_size, norm_keys.dtype, values.dtype, beta_dtype,
+            need_k, need_v, need_beta
+        )
+        return gk, gv, gb, grad_v_tilde.detach()
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        norm_keys, values, beta, precond, grad_precond, scale, block_size, need_k, need_v, need_beta = inputs
+        _, _, _, grad_v_tilde = output
+        ctx.mark_non_differentiable(grad_v_tilde)
+        ctx.save_for_backward(norm_keys, values, beta, precond, grad_precond, grad_v_tilde)
+        ctx.save_for_forward(norm_keys, values, beta, precond, grad_precond, grad_v_tilde)
+        ctx.meta = (scale, block_size, need_k, need_v, need_beta)
+
+    @staticmethod
+    def backward(ctx, ddk, ddv, ddb, _):
+        norm_keys, values, beta, precond, grad_precond, grad_v_tilde = ctx.saved_tensors
+        scale, block_size, _, _, _ = ctx.meta
+        keys_f32, beta_f32, values_f32, beta_dtype = _unpack_block_lucid(norm_keys, values, beta)
+
+        t_y = _block_lucid_jvp(keys_f32, precond, beta_f32, values_f32, ddk, ddv, ddb, scale, block_size)
+        need_k, need_v, need_beta, _, need_g = ctx.needs_input_grad[:5]
+        h_k, h_v, h_beta = _block_lucid_hvp(
+            keys_f32, precond, beta_f32, values_f32, grad_v_tilde,
+            ddk, ddv, ddb, t_y,
+            scale, block_size, norm_keys.dtype, values.dtype, beta_dtype,
+            need_k, need_v, need_beta
+        )
+        grad_g = t_y.to(grad_precond.dtype) if need_g else None
+        return h_k, h_v, h_beta, None, grad_g, None, None, None, None, None
+
+    @staticmethod
+    def jvp(ctx, tk, tv, tb, _, tg, *__):
+        norm_keys, values, beta, precond, grad_precond, grad_v_tilde = ctx.saved_for_forward
+        scale, block_size, need_k, need_v, need_beta = ctx.meta
+        keys_f32, beta_f32, values_f32, beta_dtype = _unpack_block_lucid(norm_keys, values, beta)
+
+        h_k = h_v = h_beta = None
+        if exists(tk) or exists(tv) or exists(tb):
+            t_y = _block_lucid_jvp(keys_f32, precond, beta_f32, values_f32, tk, tv, tb, scale, block_size)
+            h_k, h_v, h_beta = _block_lucid_hvp(
+                keys_f32, precond, beta_f32, values_f32, grad_v_tilde,
+                tk, tv, tb, t_y,
+                scale, block_size, norm_keys.dtype, values.dtype, beta_dtype,
+                need_k, need_v, need_beta
+            )
+
+        if exists(tg):
+            v_grads = _block_lucid_vjp(
+                keys_f32, precond, beta_f32, values_f32, tg,
+                scale, block_size, norm_keys.dtype, values.dtype, beta_dtype,
+                need_k, need_v, need_beta
+            )[:3]
+            h_k, h_v, h_beta = (add_optional(h, v) for h, v in zip((h_k, h_v, h_beta), v_grads))
+
+        return h_k, h_v, h_beta, None
+
 class BlockLucidTrilSolve(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, norm_keys, values, beta, scale, block_size):
+    def forward(norm_keys, values, beta, scale, block_size):
         keys_f32 = norm_keys.float()
         values_f32 = values.float()
         beta_f32 = beta.float() if exists(beta) else None
 
         rhs_f32 = values_f32 * rearrange(beta_f32, 'b h n -> b h n 1') if exists(beta_f32) else values_f32
         precond = block_tril_solve(keys_f32, rhs_f32, beta_f32, scale, block_size, upper = False)
-
-        ctx.save_for_backward(keys_f32, precond, beta_f32, values_f32 if exists(beta_f32) else None)
-        ctx.meta = (scale, block_size, norm_keys.dtype, values.dtype, beta.dtype if exists(beta) else None)
-        return precond.to(values.dtype)
+        return precond.to(values.dtype), precond.detach()
 
     @staticmethod
-    def backward(ctx, grad_precond):
-        keys_f32, precond, beta_f32, values_f32 = ctx.saved_tensors
-        scale, block_size, keys_dtype, values_dtype, beta_dtype = ctx.meta
-        has_beta = exists(beta_f32)
+    def setup_context(ctx, inputs, output):
+        norm_keys, values, beta, scale, block_size = inputs
+        _, precond = output
+        ctx.mark_non_differentiable(precond)
+        ctx.save_for_backward(norm_keys, values, beta, precond)
+        ctx.save_for_forward(norm_keys, values, beta, precond)
+        ctx.meta = (scale, block_size)
 
-        grad_v_tilde = block_tril_solve(keys_f32, grad_precond.float(), beta_f32, scale, block_size, upper = True)
-        if ctx.needs_input_grad[1]:
-            grad_v_f32 = grad_v_tilde * rearrange(beta_f32, 'b h n -> b h n 1') if has_beta else grad_v_tilde
-            grad_v_out = grad_v_f32.to(values_dtype)
-        else:
-            grad_v_out = None
+    @staticmethod
+    def jvp(ctx, t_k, t_v, t_beta, *_):
+        norm_keys, values, beta, precond = ctx.saved_for_forward
+        scale, block_size = ctx.meta
+        if not needs_higher_order(norm_keys, values, beta, t_k, t_v, t_beta):
+            keys_f32, beta_f32, values_f32, _ = _unpack_block_lucid(norm_keys, values, beta)
+            return _block_lucid_jvp(keys_f32, precond, beta_f32, values_f32, t_k, t_v, t_beta, scale, block_size).to(values.dtype), None
+        return BlockLucidTrilSolveJVP.apply(norm_keys, values, beta, precond, t_k, t_v, t_beta, scale, block_size), None
 
-        need_k = ctx.needs_input_grad[0]
-        need_beta = has_beta and ctx.needs_input_grad[2]
+    @staticmethod
+    def backward(ctx, grad_precond, _):
+        norm_keys, values, beta, precond = ctx.saved_tensors
+        scale, block_size = ctx.meta
+        need_k, need_v, need_beta = ctx.needs_input_grad[:3]
+        if not needs_higher_order(norm_keys, values, beta, grad_precond):
+            keys_f32, beta_f32, values_f32, beta_dtype = _unpack_block_lucid(norm_keys, values, beta)
+            gk, gv, gb, _ = _block_lucid_vjp(
+                keys_f32, precond, beta_f32, values_f32, grad_precond,
+                scale, block_size, norm_keys.dtype, values.dtype, beta_dtype,
+                need_k, need_v, need_beta
+            )
+            return gk, gv, gb, None, None
 
-        if not (need_k or need_beta):
-            return None, grad_v_out, None, None, None
-
-        seq_len = size(keys_f32, 'b h [n] d')
-        grad_k = torch.zeros_like(keys_f32) if need_k else None
-        grad_beta = (grad_v_tilde * values_f32).sum(dim = -1) if need_beta else None
-
-        for row_start in range(0, seq_len, block_size):
-            row_end = min(seq_len, row_start + block_size)
-            row_keys = keys_f32[..., row_start:row_end, :]
-            row_grad_v = grad_v_tilde[..., row_start:row_end, :]
-            row_beta = beta_f32[..., row_start:row_end] if has_beta else None
-
-            for col_start in range(0, row_start + 1, block_size):
-                col_end = min(seq_len, col_start + block_size)
-                col_keys = keys_f32[..., col_start:col_end, :]
-
-                grad_mat = -einsum(row_grad_v, precond[..., col_start:col_end, :], 'b h i d, b h j d -> b h i j')
-                if col_start == row_start:
-                    grad_mat = grad_mat.tril(-1)
-
-                grad_exp = grad_mat * lucid_kernel(row_keys, col_keys, scale)
-
-                if need_beta:
-                    grad_beta[..., row_start:row_end] += grad_exp.sum(dim = -1)
-
-                if not need_k:
-                    continue
-
-                weighted = gate_by_beta(grad_exp, row_beta)
-                grad_k[..., row_start:row_end, :] += einsum(weighted, col_keys, 'b h i j, b h j d -> b h i d')
-                grad_k[..., col_start:col_end, :] += einsum(weighted, row_keys, 'b h i j, b h i d -> b h j d')
-
-        return (
-            (grad_k * scale).to(keys_dtype) if need_k else None,
-            grad_v_out,
-            grad_beta.to(beta_dtype) if need_beta else None,
-            None,
-            None
+        gk, gv, gb, _ = BlockLucidTrilSolveBwd.apply(
+            norm_keys, values, beta, precond, grad_precond, scale, block_size, need_k, need_v, need_beta
         )
+        return gk, gv, gb, None, None
 
 # preconditioning functions
 
@@ -244,7 +576,7 @@ def lucid_precondition_torch(
     norm_keys = key_norm_fn(keys).float() if exists(key_norm_fn) else rms_norm(keys, eps = eps)
 
     if not exists(kernel_fn) and seq_len > block_threshold and not exists(key_mask):
-        return BlockLucidTrilSolve.apply(norm_keys, values, beta, scale, 1024)
+        return BlockLucidTrilSolve.apply(norm_keys, values, beta, scale, 1024)[0]
 
     k_fn = default(kernel_fn, lucid_kernel)
     off_diag = gate_by_beta(k_fn(norm_keys, norm_keys, scale).float().tril(-1), beta)
@@ -590,6 +922,7 @@ class LucidAttend(Module):
             and not exists(mask)
             and not exists(key_mask)
             and not exists(attn_bias)
+            and not needs_autograd(q_new, k_new, v_new, k_past, cached_v_past, beta_new)
             and no_extra
         )
 

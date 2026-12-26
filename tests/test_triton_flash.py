@@ -68,16 +68,17 @@ def assert_grads_close(actual, expected, atol, rtol = 0.):
         assert torch.isfinite(a).all()
         assert torch.allclose(a.float(), b.float(), atol = atol, rtol = rtol)
 
-def assert_fd_close(loss_fn, checks, eps = 1e-3, tol = 5e-3):
+def assert_fd_close(loss_fn, checks, eps = 2e-3, tol = 5e-3):
     with torch.no_grad():
         for tensor, idx in checks:
             orig = tensor[idx].item()
             tensor[idx] = orig + eps
-            lp = loss_fn().item()
+            lp = loss_fn()
             tensor[idx] = orig - eps
-            lm = loss_fn().item()
+            lm = loss_fn()
             tensor[idx] = orig
-            assert abs((lp - lm) / (2 * eps) - tensor.grad[idx].item()) < tol
+            fd = ((lp.double() - lm.double()).sum() / (2 * eps)).item()
+            assert abs(fd - tensor.grad[idx].item()) < tol
 
 # flash attention
 
@@ -227,9 +228,9 @@ def test_triton_flash_dropout_gradcheck():
 
     def loss_fn():
         torch.manual_seed(1234)
-        return (triton_flash_attention(q2, k2, v2, causal = True, dropout_p = 0.3) * grad_out).sum()
+        return triton_flash_attention(q2, k2, v2, causal = True, dropout_p = 0.3) * grad_out
 
-    loss_fn().backward()
+    loss_fn().sum().backward()
     assert_fd_close(loss_fn, ((q2, (0, 0, 5, 3)), (k2, (0, 0, 5, 3)), (v2, (0, 0, 5, 3))))
 
 @param('mask_kind', ('2d', '3d_batch', '3d_heads', '4d_shared', '4d_full'))
@@ -679,9 +680,9 @@ def test_triton_talking_heads_dropout_gradcheck_and_h36():
             post_talking_heads = wpost,
             pre_scale_post_talking_heads = wps
         )
-        return (o * go).sum()
+        return o * go
 
-    loss_fn().backward()
+    loss_fn().sum().backward()
     assert_fd_close(loss_fn, ((q, (0, 1, 9, 4)), (wp, (2, 1)), (wpost, (1, 3)), (wps, (3, 0)), (sink, (2,))))
 
     # H = 36 -> H_PAD = 64, R_CHUNK = 2
@@ -1538,13 +1539,13 @@ def test_triton_flash_euclidean_and_minkowski_features(score_kind, feature_cfg):
                 minkowski_antipodal = minkowski_antipodal,
                 **th_kwargs
             )
-            return (o * grad_out).sum()
+            return o * grad_out
 
-        loss_fn().backward()
+        loss_fn().sum().backward()
         checks = [(q, (0, 1, 5, 3)), (k, (0, 1, 4, 7)), (v, (0, 0, 2, 5))]
         if exists(raw_c):
             checks.extend([(raw_c, (0,)), (raw_c, (2,))])
-        assert_fd_close(loss_fn, checks, eps = 1e-3, tol = 5e-3)
+        assert_fd_close(loss_fn, checks, eps = 2e-3, tol = 5e-3)
         return
 
     elif feature_cfg == 'talking_heads':

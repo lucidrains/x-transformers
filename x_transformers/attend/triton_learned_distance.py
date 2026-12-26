@@ -5,10 +5,12 @@ import os
 import torch
 from torch import Tensor
 
-from einops import rearrange
+from einops import einsum, rearrange, repeat
 from torch_einops_utils.shape import shape, exists, default
 
 from x_transformers.attend.flash_utils import (
+    COG_MODE_NONE,
+    COG_MODE_PER_HEAD,
     CogSignedSpec,
     FusableMLPSpec,
     LOG2E,
@@ -18,7 +20,11 @@ from x_transformers.attend.flash_utils import (
     ceil_div,
     check_flash_shapes,
     compute_sink_grad,
+    detach_optional,
     dummy_buffers,
+    eval_jvp_via_vjp,
+    eval_vjp,
+    needs_higher_order,
     next_pow2_ge16,
     normalize_attn_bias,
     normalize_flash_mask,
@@ -27,7 +33,11 @@ from x_transformers.attend.flash_utils import (
     prepare_cog_signed,
     prepare_pos_emb,
     project_qk_layer1,
+    raw_kernel_context,
     restore_grad,
+    split_cog_sign_mag,
+    unwrap_optional_primal,
+    unwrap_primal,
     validate_flash_qkv,
     zero_output_with_grad,
 )
@@ -167,77 +177,92 @@ if HAS_TRITON:
     @triton.jit
     def _act_fwd(z, act_id):
         if act_id == 0:  # silu
-            return z * _triton_sigmoid(z)
+            out = z * _triton_sigmoid(z)
         elif act_id == 1:  # gelu (exact erf)
-            return 0.5 * z * (1.0 + _triton_erf(z * 0.7071067811865475))
+            out = 0.5 * z * (1.0 + _triton_erf(z * 0.7071067811865475))
         elif act_id == 2:  # gelu_tanh
             inner = 0.7978845608028654 * (z + 0.044715 * z * z * z)
-            return 0.5 * z * (1.0 + _triton_tanh(inner))
+            out = 0.5 * z * (1.0 + _triton_tanh(inner))
         elif act_id == 3:  # relu
-            return tl.maximum(z, 0.0)
+            out = tl.maximum(z, 0.0)
         elif act_id == 4:  # relu_squared
             r = tl.maximum(z, 0.0)
-            return r * r
+            out = r * r
         elif act_id == 5:  # tanh
-            return _triton_tanh(z)
+            out = _triton_tanh(z)
         elif act_id == 6:  # sigmoid
-            return _triton_sigmoid(z)
+            out = _triton_sigmoid(z)
         elif act_id == 7:  # softplus
-            return _triton_softplus(z)
+            out = _triton_softplus(z)
         elif act_id == 8:  # leaky_relu
-            return tl.where(z > 0.0, z, 0.01 * z)
+            out = tl.where(z > 0.0, z, 0.01 * z)
         elif act_id == 9:  # mish
-            return z * _triton_tanh(_triton_softplus(z))
+            out = z * _triton_tanh(_triton_softplus(z))
         elif act_id == 10:  # abs
-            return tl.abs(z)
+            out = tl.abs(z)
         elif act_id == 11:  # square
-            return z * z
+            out = z * z
         else:
-            return z
+            out = z
+        return out
 
     @triton.jit
     def _act_fwd_bwd(z, act_id):
         if act_id == 0:  # silu
             s = _triton_sigmoid(z)
-            return z * s, s * (1.0 + z * (1.0 - s))
+            out = z * s
+            da = s * (1.0 + z * (1.0 - s))
         elif act_id == 1:  # gelu
             cdf = 0.5 * (1.0 + _triton_erf(z * 0.7071067811865475))
             pdf = 0.3989422804014327 * tl.exp(-0.5 * z * z)
-            return z * cdf, cdf + z * pdf
+            out = z * cdf
+            da = cdf + z * pdf
         elif act_id == 2:  # gelu_tanh
             z2 = z * z
             inner = 0.7978845608028654 * (z + 0.044715 * z * z2)
             t = _triton_tanh(inner)
             dt = (1.0 - t * t) * 0.7978845608028654 * (1.0 + 0.134145 * z2)
-            return 0.5 * z * (1.0 + t), 0.5 * (1.0 + t) + 0.5 * z * dt
+            out = 0.5 * z * (1.0 + t)
+            da = 0.5 * (1.0 + t) + 0.5 * z * dt
         elif act_id == 3:  # relu
             pos = z > 0.0
-            return tl.where(pos, z, 0.0), tl.where(pos, 1.0, 0.0)
+            out = tl.where(pos, z, 0.0)
+            da = tl.where(pos, 1.0, 0.0)
         elif act_id == 4:  # relu_squared
             r = tl.maximum(z, 0.0)
-            return r * r, 2.0 * r
+            out = r * r
+            da = 2.0 * r
         elif act_id == 5:  # tanh
             t = _triton_tanh(z)
-            return t, 1.0 - t * t
+            out = t
+            da = 1.0 - t * t
         elif act_id == 6:  # sigmoid
             s = _triton_sigmoid(z)
-            return s, s * (1.0 - s)
+            out = s
+            da = s * (1.0 - s)
         elif act_id == 7:  # softplus
-            return _triton_softplus(z), _triton_sigmoid(z)
+            out = _triton_softplus(z)
+            da = _triton_sigmoid(z)
         elif act_id == 8:  # leaky_relu
             pos = z > 0.0
-            return tl.where(pos, z, 0.01 * z), tl.where(pos, 1.0, 0.01)
+            out = tl.where(pos, z, 0.01 * z)
+            da = tl.where(pos, 1.0, 0.01)
         elif act_id == 9:  # mish
             sp = _triton_softplus(z)
             t = _triton_tanh(sp)
             s = _triton_sigmoid(z)
-            return z * t, t + z * s * (1.0 - t * t)
+            out = z * t
+            da = t + z * s * (1.0 - t * t)
         elif act_id == 10:  # abs
-            return tl.abs(z), tl.where(z > 0.0, 1.0, tl.where(z < 0.0, -1.0, 0.0))
+            out = tl.abs(z)
+            da = tl.where(z > 0.0, 1.0, tl.where(z < 0.0, -1.0, 0.0))
         elif act_id == 11:  # square
-            return z * z, 2.0 * z
+            out = z * z
+            da = 2.0 * z
         else:
-            return z, z * 0.0 + 1.0
+            out = z
+            da = z * 0.0 + 1.0
+        return out, da
 
     @triton.jit
     def _act_bwd(z, act_id):
@@ -485,173 +510,171 @@ if HAS_TRITON:
         NEED_DQ: tl.constexpr, NEED_DK: tl.constexpr, DK_ATOMIC: tl.constexpr,
         NEED_DW: tl.constexpr, NEED_DB: tl.constexpr
     ):
-        if tl.max(tl.abs(ds_flat)) == 0.0:
-            return
+        if tl.max(tl.abs(ds_flat)) != 0.0:
+            offs_p = tl.arange(0, P)
+            offs_h = tl.arange(0, BLOCK_H)
+            num_hidden = depth - 1
+            plane = (P * max_H).to(tl.int64)
 
-        offs_p = tl.arange(0, P)
-        offs_h = tl.arange(0, BLOCK_H)
-        num_hidden = depth - 1
-        plane = (P * max_H).to(tl.int64)
+            z_base  = sg_base
+            a_base  = sg_base + num_hidden.to(tl.int64) * plane
+            da_base = sg_base + (2 * num_hidden).to(tl.int64) * plane
+            dz_buf  = da_base + 2 * plane
 
-        z_base  = sg_base
-        a_base  = sg_base + num_hidden.to(tl.int64) * plane
-        da_base = sg_base + (2 * num_hidden).to(tl.int64) * plane
-        dz_buf  = da_base + 2 * plane
+            # Forward pass saving z[0..num_hidden-1] and a[0..num_hidden-1]
+            for c in range(0, H1, BLOCK_H):
+                ch = c + offs_h
+                c_ok = ch < H1
+                qv = tl.load(Q_ptr + q_idx[:, None].to(tl.int64) * H1 + ch[None, :], mask = q_ok[:, None] & c_ok[None, :], other = 0.0).to(tl.float32)
+                kv = tl.load(K_ptr + k_idx[:, None].to(tl.int64) * H1 + ch[None, :], mask = k_ok[:, None] & c_ok[None, :], other = 0.0).to(tl.float32)
+                z0 = qv - kv
+                a0 = _act_fwd(z0, act0)
+                p_offs = offs_p[:, None].to(tl.int64) * max_H + ch[None, :]
+                tl.store(z_base + p_offs, z0, mask = c_ok[None, :])
+                tl.store(a_base + p_offs, a0, mask = c_ok[None, :])
+            tl.debug_barrier()
 
-        # Forward pass saving z[0..num_hidden-1] and a[0..num_hidden-1]
-        for c in range(0, H1, BLOCK_H):
-            ch = c + offs_h
-            c_ok = ch < H1
-            qv = tl.load(Q_ptr + q_idx[:, None].to(tl.int64) * H1 + ch[None, :], mask = q_ok[:, None] & c_ok[None, :], other = 0.0).to(tl.float32)
-            kv = tl.load(K_ptr + k_idx[:, None].to(tl.int64) * H1 + ch[None, :], mask = k_ok[:, None] & c_ok[None, :], other = 0.0).to(tl.float32)
-            z0 = qv - kv
-            a0 = _act_fwd(z0, act0)
-            p_offs = offs_p[:, None].to(tl.int64) * max_H + ch[None, :]
-            tl.store(z_base + p_offs, z0, mask = c_ok[None, :])
-            tl.store(a_base + p_offs, a0, mask = c_ok[None, :])
-        tl.debug_barrier()
+            for l in range(1, num_hidden):
+                m_off = l * 5
+                h_in   = tl.load(meta_ptr + m_off + 0)
+                h_out  = tl.load(meta_ptr + m_off + 1)
+                w_off  = tl.load(meta_ptr + m_off + 2).to(tl.int64)
+                b_off  = tl.load(meta_ptr + m_off + 3).to(tl.int64)
+                act_id = tl.load(meta_ptr + m_off + 4)
 
-        for l in range(1, num_hidden):
-            m_off = l * 5
-            h_in   = tl.load(meta_ptr + m_off + 0)
-            h_out  = tl.load(meta_ptr + m_off + 1)
-            w_off  = tl.load(meta_ptr + m_off + 2).to(tl.int64)
-            b_off  = tl.load(meta_ptr + m_off + 3).to(tl.int64)
-            act_id = tl.load(meta_ptr + m_off + 4)
+                a_prev_ptr = a_base + (l - 1).to(tl.int64) * plane
+                z_cur_ptr  = z_base + l.to(tl.int64) * plane
+                a_cur_ptr  = a_base + l.to(tl.int64) * plane
 
-            a_prev_ptr = a_base + (l - 1).to(tl.int64) * plane
-            z_cur_ptr  = z_base + l.to(tl.int64) * plane
-            a_cur_ptr  = a_base + l.to(tl.int64) * plane
+                for co in range(0, h_out, BLOCK_H):
+                    coh = co + offs_h
+                    co_ok = coh < h_out
+                    b_vec = tl.load(B_head + b_off + coh, mask = co_ok, other = 0.0)
+                    acc = tl.broadcast_to(b_vec[None, :], (P, BLOCK_H))
+                    for ci in range(0, h_in, BLOCK_H):
+                        cih = ci + offs_h
+                        ci_ok = cih < h_in
+                        a_tile = tl.load(a_prev_ptr + offs_p[:, None].to(tl.int64) * max_H + cih[None, :], mask = ci_ok[None, :], other = 0.0)
+                        w_tile = tl.load(
+                            W_head + w_off + cih[:, None].to(tl.int64) * h_out + coh[None, :],
+                            mask = ci_ok[:, None] & co_ok[None, :], other = 0.0
+                        )
+                        acc += tl.dot(a_tile, w_tile, input_precision = DOT_PREC)
+                    p_offs = offs_p[:, None].to(tl.int64) * max_H + coh[None, :]
+                    tl.store(z_cur_ptr + p_offs, acc, mask = co_ok[None, :])
+                    tl.store(a_cur_ptr + p_offs, _act_fwd(acc, act_id), mask = co_ok[None, :])
+                tl.debug_barrier()
 
-            for co in range(0, h_out, BLOCK_H):
-                coh = co + offs_h
-                co_ok = coh < h_out
-                b_vec = tl.load(B_head + b_off + coh, mask = co_ok, other = 0.0)
-                acc = tl.broadcast_to(b_vec[None, :], (P, BLOCK_H))
+            # Backward final layer lf = num_hidden
+            lf_off = num_hidden * 5
+            h_last  = tl.load(meta_ptr + lf_off + 0)
+            w_off_f = tl.load(meta_ptr + lf_off + 2).to(tl.int64)
+            b_off_f = tl.load(meta_ptr + lf_off + 3).to(tl.int64)
+            a_last_ptr = a_base + (num_hidden - 1).to(tl.int64) * plane
+
+            if NEED_DB:
+                old_b = tl.load(dB_slot + b_off_f)
+                tl.store(dB_slot + b_off_f, old_b + tl.sum(ds_flat))
+
+            for ci in range(0, h_last, BLOCK_H):
+                cih = ci + offs_h
+                ci_ok = cih < h_last
+                p_offs = offs_p[:, None].to(tl.int64) * max_H + cih[None, :]
+                a_last = tl.load(a_last_ptr + p_offs, mask = ci_ok[None, :], other = 0.0)
+                w_last = tl.load(W_head + w_off_f + cih, mask = ci_ok, other = 0.0)
+                if NEED_DW:
+                    dw_old = tl.load(dW_slot + w_off_f + cih, mask = ci_ok, other = 0.0)
+                    tl.store(dW_slot + w_off_f + cih, dw_old + tl.sum(ds_flat[:, None] * a_last, axis = 0), mask = ci_ok)
+                tl.store(da_base + p_offs, ds_flat[:, None] * w_last[None, :], mask = ci_ok[None, :])
+            tl.debug_barrier()
+
+            # Backward hidden layers l = num_hidden - 1 down to 1
+            for step in range(0, num_hidden - 1):
+                l = num_hidden - 1 - step
+                m_off = l * 5
+                h_in   = tl.load(meta_ptr + m_off + 0)
+                h_out  = tl.load(meta_ptr + m_off + 1)
+                w_off  = tl.load(meta_ptr + m_off + 2).to(tl.int64)
+                b_off  = tl.load(meta_ptr + m_off + 3).to(tl.int64)
+                act_id = tl.load(meta_ptr + m_off + 4)
+
+                da_cur_ptr = da_base + (step & 1).to(tl.int64) * plane
+                da_nxt_ptr = da_base + ((step ^ 1) & 1).to(tl.int64) * plane
+                z_l_ptr    = z_base + l.to(tl.int64) * plane
+                a_prev_ptr = a_base + (l - 1).to(tl.int64) * plane
+
+                for co in range(0, h_out, BLOCK_H):
+                    coh = co + offs_h
+                    co_ok = coh < h_out
+                    p_offs = offs_p[:, None].to(tl.int64) * max_H + coh[None, :]
+                    da = tl.load(da_cur_ptr + p_offs, mask = co_ok[None, :], other = 0.0)
+                    zl = tl.load(z_l_ptr + p_offs, mask = co_ok[None, :], other = 0.0)
+                    dz = da * _act_bwd(zl, act_id)
+                    tl.store(dz_buf + p_offs, dz, mask = co_ok[None, :])
+                    if NEED_DB:
+                        db_old = tl.load(dB_slot + b_off + coh, mask = co_ok, other = 0.0)
+                        tl.store(dB_slot + b_off + coh, db_old + tl.sum(dz, axis = 0), mask = co_ok)
+                tl.debug_barrier()
+
+                if NEED_DW:
+                    for ci in range(0, h_in, BLOCK_H):
+                        cih = ci + offs_h
+                        ci_ok = cih < h_in
+                        a_prev = tl.load(a_prev_ptr + offs_p[:, None].to(tl.int64) * max_H + cih[None, :], mask = ci_ok[None, :], other = 0.0)
+                        for co in range(0, h_out, BLOCK_H):
+                            coh = co + offs_h
+                            co_ok = coh < h_out
+                            dz = tl.load(dz_buf + offs_p[:, None].to(tl.int64) * max_H + coh[None, :], mask = co_ok[None, :], other = 0.0)
+                            dw_add = tl.dot(tl.trans(a_prev), dz, input_precision = DOT_PREC)
+                            w_offs = w_off + cih[:, None].to(tl.int64) * h_out + coh[None, :]
+                            w_mask = ci_ok[:, None] & co_ok[None, :]
+                            dw_old = tl.load(dW_slot + w_offs, mask = w_mask, other = 0.0)
+                            tl.store(dW_slot + w_offs, dw_old + dw_add, mask = w_mask)
+
                 for ci in range(0, h_in, BLOCK_H):
                     cih = ci + offs_h
                     ci_ok = cih < h_in
-                    a_tile = tl.load(a_prev_ptr + offs_p[:, None].to(tl.int64) * max_H + cih[None, :], mask = ci_ok[None, :], other = 0.0)
-                    w_tile = tl.load(
-                        W_head + w_off + cih[:, None].to(tl.int64) * h_out + coh[None, :],
-                        mask = ci_ok[:, None] & co_ok[None, :], other = 0.0
-                    )
-                    acc += tl.dot(a_tile, w_tile, input_precision = DOT_PREC)
-                p_offs = offs_p[:, None].to(tl.int64) * max_H + coh[None, :]
-                tl.store(z_cur_ptr + p_offs, acc, mask = co_ok[None, :])
-                tl.store(a_cur_ptr + p_offs, _act_fwd(acc, act_id), mask = co_ok[None, :])
-            tl.debug_barrier()
-
-        # Backward final layer lf = num_hidden
-        lf_off = num_hidden * 5
-        h_last  = tl.load(meta_ptr + lf_off + 0)
-        w_off_f = tl.load(meta_ptr + lf_off + 2).to(tl.int64)
-        b_off_f = tl.load(meta_ptr + lf_off + 3).to(tl.int64)
-        a_last_ptr = a_base + (num_hidden - 1).to(tl.int64) * plane
-
-        if NEED_DB:
-            old_b = tl.load(dB_slot + b_off_f)
-            tl.store(dB_slot + b_off_f, old_b + tl.sum(ds_flat))
-
-        for ci in range(0, h_last, BLOCK_H):
-            cih = ci + offs_h
-            ci_ok = cih < h_last
-            p_offs = offs_p[:, None].to(tl.int64) * max_H + cih[None, :]
-            a_last = tl.load(a_last_ptr + p_offs, mask = ci_ok[None, :], other = 0.0)
-            w_last = tl.load(W_head + w_off_f + cih, mask = ci_ok, other = 0.0)
-            if NEED_DW:
-                dw_old = tl.load(dW_slot + w_off_f + cih, mask = ci_ok, other = 0.0)
-                tl.store(dW_slot + w_off_f + cih, dw_old + tl.sum(ds_flat[:, None] * a_last, axis = 0), mask = ci_ok)
-            tl.store(da_base + p_offs, ds_flat[:, None] * w_last[None, :], mask = ci_ok[None, :])
-        tl.debug_barrier()
-
-        # Backward hidden layers l = num_hidden - 1 down to 1
-        for step in range(0, num_hidden - 1):
-            l = num_hidden - 1 - step
-            m_off = l * 5
-            h_in   = tl.load(meta_ptr + m_off + 0)
-            h_out  = tl.load(meta_ptr + m_off + 1)
-            w_off  = tl.load(meta_ptr + m_off + 2).to(tl.int64)
-            b_off  = tl.load(meta_ptr + m_off + 3).to(tl.int64)
-            act_id = tl.load(meta_ptr + m_off + 4)
-
-            da_cur_ptr = da_base + (step & 1).to(tl.int64) * plane
-            da_nxt_ptr = da_base + ((step ^ 1) & 1).to(tl.int64) * plane
-            z_l_ptr    = z_base + l.to(tl.int64) * plane
-            a_prev_ptr = a_base + (l - 1).to(tl.int64) * plane
-
-            for co in range(0, h_out, BLOCK_H):
-                coh = co + offs_h
-                co_ok = coh < h_out
-                p_offs = offs_p[:, None].to(tl.int64) * max_H + coh[None, :]
-                da = tl.load(da_cur_ptr + p_offs, mask = co_ok[None, :], other = 0.0)
-                zl = tl.load(z_l_ptr + p_offs, mask = co_ok[None, :], other = 0.0)
-                dz = da * _act_bwd(zl, act_id)
-                tl.store(dz_buf + p_offs, dz, mask = co_ok[None, :])
-                if NEED_DB:
-                    db_old = tl.load(dB_slot + b_off + coh, mask = co_ok, other = 0.0)
-                    tl.store(dB_slot + b_off + coh, db_old + tl.sum(dz, axis = 0), mask = co_ok)
-            tl.debug_barrier()
-
-            if NEED_DW:
-                for ci in range(0, h_in, BLOCK_H):
-                    cih = ci + offs_h
-                    ci_ok = cih < h_in
-                    a_prev = tl.load(a_prev_ptr + offs_p[:, None].to(tl.int64) * max_H + cih[None, :], mask = ci_ok[None, :], other = 0.0)
+                    da_acc = tl.zeros([P, BLOCK_H], dtype = tl.float32)
                     for co in range(0, h_out, BLOCK_H):
                         coh = co + offs_h
                         co_ok = coh < h_out
                         dz = tl.load(dz_buf + offs_p[:, None].to(tl.int64) * max_H + coh[None, :], mask = co_ok[None, :], other = 0.0)
-                        dw_add = tl.dot(tl.trans(a_prev), dz, input_precision = DOT_PREC)
-                        w_offs = w_off + cih[:, None].to(tl.int64) * h_out + coh[None, :]
-                        w_mask = ci_ok[:, None] & co_ok[None, :]
-                        dw_old = tl.load(dW_slot + w_offs, mask = w_mask, other = 0.0)
-                        tl.store(dW_slot + w_offs, dw_old + dw_add, mask = w_mask)
+                        w_tile = tl.load(
+                            W_head + w_off + cih[:, None].to(tl.int64) * h_out + coh[None, :],
+                            mask = ci_ok[:, None] & co_ok[None, :], other = 0.0
+                        )
+                        da_acc += tl.dot(dz, tl.trans(w_tile), input_precision = DOT_PREC)
+                    tl.store(da_nxt_ptr + offs_p[:, None].to(tl.int64) * max_H + cih[None, :], da_acc, mask = ci_ok[None, :])
+                tl.debug_barrier()
 
-            for ci in range(0, h_in, BLOCK_H):
+            # Backward layer 1 -> dQ_head and/or dK_head
+            final_da_ptr = da_base + ((num_hidden - 1) & 1).to(tl.int64) * plane
+            for ci in range(0, H1, BLOCK_H):
                 cih = ci + offs_h
-                ci_ok = cih < h_in
-                da_acc = tl.zeros([P, BLOCK_H], dtype = tl.float32)
-                for co in range(0, h_out, BLOCK_H):
-                    coh = co + offs_h
-                    co_ok = coh < h_out
-                    dz = tl.load(dz_buf + offs_p[:, None].to(tl.int64) * max_H + coh[None, :], mask = co_ok[None, :], other = 0.0)
-                    w_tile = tl.load(
-                        W_head + w_off + cih[:, None].to(tl.int64) * h_out + coh[None, :],
-                        mask = ci_ok[:, None] & co_ok[None, :], other = 0.0
-                    )
-                    da_acc += tl.dot(dz, tl.trans(w_tile), input_precision = DOT_PREC)
-                tl.store(da_nxt_ptr + offs_p[:, None].to(tl.int64) * max_H + cih[None, :], da_acc, mask = ci_ok[None, :])
+                ci_ok = cih < H1
+                p_offs = offs_p[:, None].to(tl.int64) * max_H + cih[None, :]
+                da0 = tl.load(final_da_ptr + p_offs, mask = ci_ok[None, :], other = 0.0)
+                z0 = tl.load(z_base + p_offs, mask = ci_ok[None, :], other = 0.0)
+                dz0 = da0 * _act_bwd(z0, act0)
+                dz0_3d = tl.reshape(dz0, (BM_SUB, BN_SUB, BLOCK_H))
+
+                if NEED_DQ:
+                    dq_add = tl.sum(dz0_3d, axis = 1)
+                    q_offs = q_rows[:, None].to(tl.int64) * H1 + cih[None, :]
+                    q_mask = q_rows_ok[:, None] & ci_ok[None, :]
+                    dq_old = tl.load(dQ_head + q_offs, mask = q_mask, other = 0.0)
+                    tl.store(dQ_head + q_offs, dq_old + dq_add, mask = q_mask)
+
+                if NEED_DK:
+                    dk_add = -tl.sum(dz0_3d, axis = 0)
+                    k_offs = k_rows[:, None].to(tl.int64) * H1 + cih[None, :]
+                    k_mask = k_rows_ok[:, None] & ci_ok[None, :]
+                    if DK_ATOMIC:
+                        tl.atomic_add(dK_head + k_offs, dk_add, mask = k_mask)
+                    else:
+                        dk_old = tl.load(dK_head + k_offs, mask = k_mask, other = 0.0)
+                        tl.store(dK_head + k_offs, dk_old + dk_add, mask = k_mask)
             tl.debug_barrier()
-
-        # Backward layer 1 -> dQ_head and/or dK_head
-        final_da_ptr = da_base + ((num_hidden - 1) & 1).to(tl.int64) * plane
-        for ci in range(0, H1, BLOCK_H):
-            cih = ci + offs_h
-            ci_ok = cih < H1
-            p_offs = offs_p[:, None].to(tl.int64) * max_H + cih[None, :]
-            da0 = tl.load(final_da_ptr + p_offs, mask = ci_ok[None, :], other = 0.0)
-            z0 = tl.load(z_base + p_offs, mask = ci_ok[None, :], other = 0.0)
-            dz0 = da0 * _act_bwd(z0, act0)
-            dz0_3d = tl.reshape(dz0, (BM_SUB, BN_SUB, BLOCK_H))
-
-            if NEED_DQ:
-                dq_add = tl.sum(dz0_3d, axis = 1)
-                q_offs = q_rows[:, None].to(tl.int64) * H1 + cih[None, :]
-                q_mask = q_rows_ok[:, None] & ci_ok[None, :]
-                dq_old = tl.load(dQ_head + q_offs, mask = q_mask, other = 0.0)
-                tl.store(dQ_head + q_offs, dq_old + dq_add, mask = q_mask)
-
-            if NEED_DK:
-                dk_add = -tl.sum(dz0_3d, axis = 0)
-                k_offs = k_rows[:, None].to(tl.int64) * H1 + cih[None, :]
-                k_mask = k_rows_ok[:, None] & ci_ok[None, :]
-                if DK_ATOMIC:
-                    tl.atomic_add(dK_head + k_offs, dk_add, mask = k_mask)
-                else:
-                    dk_old = tl.load(dK_head + k_offs, mask = k_mask, other = 0.0)
-                    tl.store(dK_head + k_offs, dk_old + dk_add, mask = k_mask)
-        tl.debug_barrier()
 
     # pairwise distance kernels
 
@@ -1643,13 +1666,269 @@ if HAS_TRITON:
 
 DOT_PREC = 'ieee'
 
+if HAS_TRITON:
+    @triton.jit
+    def _triton_ld_dropout_mask_kernel(
+        Out_ptr,
+        q_start, k_start, q_tile, k_tile, N_k, H_q,
+        dropout_p, inv_keep_prob, rng_seed,
+        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    ):
+        head_q = tl.program_id(0)
+        batch_idx = tl.program_id(1)
+        offs_m = tl.arange(0, BLOCK_M)
+        offs_n = tl.arange(0, BLOCK_N)
+        in_b = (offs_m[:, None] < q_tile) & (offs_n[None, :] < k_tile)
+        head_seed = rng_seed + (batch_idx * H_q + head_q) * RNG_HEAD_STRIDE
+        keep = tl.rand(head_seed, ((q_start + offs_m)[:, None] * N_k + (k_start + offs_n)[None, :]).to(tl.int32)) > dropout_p
+        val = tl.where(keep, inv_keep_prob, 0.0)
+        base = ((batch_idx * H_q + head_q).to(tl.int64) * q_tile + offs_m[:, None]) * k_tile + offs_n[None, :]
+        tl.store(Out_ptr + base, val, mask = in_b)
+
 def _pick_deep_block_h(max_h: int) -> int:
     return 16 if max_h <= 16 else 32
+
+# Triton-local differentiable chunked/tiled helpers for JVP and higher-order AD
+
+def _triton_ld_expand_heads(t: Tensor, heads: int, gqa_mod_layout: bool) -> Tensor:
+    kv_heads = t.shape[1]
+    if kv_heads == heads:
+        return t
+    pattern = 'b hkv n d -> b (g hkv) n d' if gqa_mod_layout else 'b hkv n d -> b (hkv g) n d'
+    return repeat(t, pattern, g = heads // kv_heads)
+
+def _triton_ld_eval_tile(
+    qc: Tensor,
+    kc: Tensor,
+    w_flat: Tensor,
+    b_flat: Tensor,
+    spec: FusableMLPSpec,
+    rest_layout: tuple[tuple[int, int, int, int, int], ...]
+) -> Tensor:
+    from x_transformers.attend.learned_distance_mlp import ACTIVATION_ID_TO_FN
+
+    h_mlp = w_flat.shape[0]
+    wf = w_flat.float()
+    bf = b_flat.float()
+    h = ACTIVATION_ID_TO_FN[spec.act_ids[0]](qc.unsqueeze(-2) - kc.unsqueeze(-3))
+
+    for in_dim, out_dim, w_off, b_off, act_id in rest_layout:
+        w_slice = wf[:, w_off : w_off + in_dim * out_dim].reshape(h_mlp, in_dim, out_dim)
+        b_slice = bf[:, b_off : b_off + out_dim].reshape(h_mlp, out_dim)
+        if spec.per_head:
+            h = einsum(h, w_slice, 'b h i j m, h m o -> b h i j o') + b_slice.view(1, h_mlp, 1, 1, out_dim)
+        else:
+            h = torch.matmul(h, w_slice[0]) + b_slice[0]
+        if act_id >= 0:
+            h = ACTIVATION_ID_TO_FN[act_id](h)
+
+    return h.squeeze(-1)
+
+def _triton_ld_pairwise_chunked(
+    q_proj: Tensor,
+    k_proj: Tensor,
+    w_flat: Tensor,
+    b_flat: Tensor,
+    spec: FusableMLPSpec,
+    rest_layout: tuple[tuple[int, int, int, int, int], ...],
+    gqa_mod_layout: bool,
+    q_bucket: int = 32
+) -> Tensor:
+    batch, heads, m, _ = shape(q_proj, 'b h m c')
+    n = k_proj.shape[-2]
+    if m == 0 or n == 0:
+        return zero_output_with_grad((batch, heads, m, n), torch.float32, q_proj.device, q_proj, k_proj, w_flat, b_flat)
+
+    sign_scale = -1.0 if spec.negate else 1.0
+    qf = q_proj.float()
+    kf = _triton_ld_expand_heads(k_proj.float(), heads, gqa_mod_layout)
+
+    chunks = []
+    for q_start in range(0, m, q_bucket):
+        q_end = min(m, q_start + q_bucket)
+        chunk = _triton_ld_eval_tile(qf[:, :, q_start:q_end], kf, w_flat, b_flat, spec, rest_layout)
+        chunks.append(chunk * sign_scale if spec.negate else chunk)
+
+    return torch.cat(chunks, dim = -2) if len(chunks) > 1 else chunks[0]
+
+def _triton_ld_tile_mask(
+    q_start: int, q_end: int, k_start: int, k_end: int,
+    q_len: int, k_len: int, causal: bool, window_size: int,
+    mask_u8: Tensor | None, is_full_mask: bool, device: torch.device
+) -> Tensor | None:
+    causal_offset = k_len - q_len
+    qi = torch.arange(q_start, q_end, device = device).unsqueeze(1)
+    kj = torch.arange(k_start, k_end, device = device).unsqueeze(0)
+
+    valid = None
+    if causal:
+        valid = kj <= (qi + causal_offset)
+    if window_size > 0:
+        w = kj >= (qi + causal_offset - window_size + 1)
+        valid = w if not exists(valid) else (valid & w)
+    if exists(valid):
+        valid = valid.unsqueeze(0).unsqueeze(0)
+
+    if exists(mask_u8):
+        if is_full_mask:
+            q_sl = slice(q_start, q_end) if mask_u8.shape[2] > 1 else slice(None)
+            m_tile = mask_u8[:, :, q_sl, k_start:k_end] != 0
+        else:
+            m_tile = rearrange(mask_u8[:, k_start:k_end] != 0, 'b j -> b 1 1 j')
+        valid = m_tile if not exists(valid) else (valid & m_tile)
+
+    return valid
+
+def _triton_ld_dropout_tile(
+    batch: int, heads: int, q_start: int, q_end: int, k_start: int, k_end: int,
+    k_len: int, dropout_p: float, rng_seed: int, device: torch.device
+) -> Tensor:
+    q_tile = q_end - q_start
+    k_tile = k_end - k_start
+    inv_keep = 1.0 / (1.0 - dropout_p)
+    with raw_kernel_context():
+        out = torch.empty((batch, heads, q_tile, k_tile), dtype = torch.float32, device = device)
+        _triton_ld_dropout_mask_kernel[(heads, batch)](
+            out, q_start, k_start, q_tile, k_tile, k_len, heads,
+            float(dropout_p), float(inv_keep), int(rng_seed),
+            BLOCK_M = next_pow2_ge16(q_tile), BLOCK_N = next_pow2_ge16(k_tile), num_warps = 4
+        )
+        return out
+
+def _triton_ld_flash_tiled(
+    q_proj: Tensor,
+    k_proj: Tensor,
+    v: Tensor,
+    w_flat: Tensor,
+    b_flat: Tensor,
+    sink_logits: Tensor | None,
+    attn_bias: Tensor | None,
+    rel_w: Tensor | None,
+    rel_bank: Tensor | None,
+    mask_u8: Tensor | None,
+    is_full_mask: bool,
+    causal: bool,
+    eff_scale: float,
+    dropout_p: float,
+    rng_seed: int,
+    softclamp_value: float,
+    window_size: int,
+    gqa_mod_layout: bool,
+    pos: PreparedPosEmb,
+    spec: FusableMLPSpec,
+    rest_layout: tuple[tuple[int, int, int, int, int], ...],
+    cog_mode: int,
+    cog_mask_bool: Tensor | None,
+    q_bucket: int = 32,
+    k_bucket: int = 32
+) -> Tensor:
+    out_dtype = q_proj.dtype
+    batch, heads, q_len, _ = shape(q_proj, 'b h n c')
+    k_len = k_proj.shape[-2]
+    dim_v = v.shape[-1]
+    device = q_proj.device
+    causal_offset = k_len - q_len
+
+    qf = q_proj.float()
+    kf = _triton_ld_expand_heads(k_proj.float(), heads, gqa_mod_layout)
+    vf = _triton_ld_expand_heads(v.float(), heads, gqa_mod_layout)
+
+    bias_4d = None
+    if exists(attn_bias):
+        bf = attn_bias.float()
+        if bf.ndim == 2:
+            bias_4d = rearrange(bf, 'i j -> 1 1 i j')
+        elif bf.ndim == 3:
+            bias_4d = rearrange(bf, 'h i j -> 1 h i j')
+        else:
+            bias_4d = bf
+
+    has_cog = cog_mode != COG_MODE_NONE
+    cog_mask_4d = rearrange(cog_mask_bool, 'h -> 1 h 1 1') if cog_mode == COG_MODE_PER_HEAD else None
+
+    has_sink = exists(sink_logits)
+    if has_sink:
+        sf = sink_logits.float()
+        s4 = rearrange(sf, 'h -> 1 h 1 1') if sf.ndim == 1 else rearrange(sf, 'b h i -> b h i 1')
+        sink_eff = split_cog_sign_mag(s4, cog_mask_4d)[1] if has_cog else s4
+
+    out_chunks = []
+    for q_start in range(0, q_len, q_bucket):
+        q_end = min(q_len, q_start + q_bucket)
+        qc = qf[:, :, q_start:q_end]
+        ql = q_end - q_start
+
+        if has_sink:
+            s_slice = sink_eff[:, :, q_start:q_end] if sink_eff.shape[2] > 1 else sink_eff.expand(batch, heads, ql, 1)
+            with raw_kernel_context():
+                m_val = unwrap_primal(s_slice).clone()
+            l_val = torch.exp(s_slice - m_val)
+        else:
+            m_val = qf.new_full((batch, heads, ql, 1), float('-inf'))
+            l_val = torch.zeros((batch, heads, ql, 1), device = device, dtype = torch.float32)
+
+        acc = torch.zeros((batch, heads, ql, dim_v), device = device, dtype = torch.float32)
+
+        k_lo = max(0, q_start + causal_offset - window_size + 1) if window_size > 0 else 0
+        k_hi = min(k_len, q_end - 1 + causal_offset + 1) if causal else k_len
+
+        for k_start in range(k_lo, k_hi, k_bucket):
+            k_end = min(k_hi, k_start + k_bucket)
+            kc = kf[:, :, k_start:k_end]
+            vc = vf[:, :, k_start:k_end]
+
+            sim = _triton_ld_eval_tile(qc, kc, w_flat, b_flat, spec, rest_layout) * eff_scale
+
+            if exists(bias_4d):
+                q_sl = slice(q_start, q_end) if bias_4d.shape[2] > 1 else slice(None)
+                sim = sim + bias_4d[:, :, q_sl, k_start:k_end]
+
+            if pos.has_rel_proj and exists(rel_w) and exists(rel_bank):
+                qi = torch.arange(q_start, q_end, device = device).unsqueeze(1)
+                kj = torch.arange(k_start, k_end, device = device).unsqueeze(0)
+                dist = qi + causal_offset - kj
+                r_valid = (kj >= pos.prefix_kv) & (dist >= 0) & (dist < pos.rel_max_dist)
+                curves = einsum(rel_w[:, :, q_start:q_end].float(), rel_bank.float(), 'b h i r, r d -> b h i d')
+                idx = repeat(dist.clamp(0, pos.rel_max_dist - 1), 'i j -> b h i j', b = batch, h = heads)
+                sim = sim + curves.gather(-1, idx).masked_fill(~r_valid, 0.0)
+
+            if softclamp_value > 0.:
+                sim = torch.tanh(sim / softclamp_value) * softclamp_value
+
+            if has_cog:
+                sim_sign, sim_mag = split_cog_sign_mag(sim, cog_mask_4d)
+            else:
+                sim_sign, sim_mag = None, sim
+
+            valid = _triton_ld_tile_mask(q_start, q_end, k_start, k_end, q_len, k_len, causal, window_size, mask_u8, is_full_mask, device)
+            if exists(valid):
+                sim_mag = sim_mag.masked_fill(~valid, float('-inf'))
+
+            with raw_kernel_context():
+                tile_max = unwrap_primal(sim_mag).amax(dim = -1, keepdim = True)
+                new_m = torch.maximum(m_val, tile_max)
+                new_m_safe = torch.where(torch.isneginf(new_m), 0.0, new_m)
+                alpha = torch.where(torch.isneginf(m_val), 0.0, torch.exp(m_val - new_m_safe))
+
+            p = torch.exp(sim_mag - new_m_safe)
+            if exists(valid):
+                p = p.masked_fill(~valid, 0.0)
+
+            l_val = l_val * alpha + p.sum(dim = -1, keepdim = True)
+            p_eff = (p * sim_sign) if has_cog else p
+            if dropout_p > 0.:
+                p_eff = p_eff * _triton_ld_dropout_tile(batch, heads, q_start, q_end, k_start, k_end, k_len, dropout_p, rng_seed, device)
+            acc = acc * alpha + einsum(p_eff, vc, 'b h i j, b h j d -> b h i d')
+            m_val = new_m
+
+        l_safe = torch.where(l_val == 0.0, 1.0, l_val)
+        out_chunks.append((acc / l_safe).to(out_dtype))
+
+    return torch.cat(out_chunks, dim = -2)
 
 class TritonLearnedDistancePairwise(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx,
         q_proj: Tensor,
         k_proj: Tensor,
         w_flat: Tensor,
@@ -1657,137 +1936,176 @@ class TritonLearnedDistancePairwise(torch.autograd.Function):
         spec: FusableMLPSpec,
         rest_layout: tuple[tuple[int, int, int, int, int], ...],
         gqa_mod_layout: bool
-    ) -> Tensor:
-        q_proj = q_proj.contiguous()
-        k_proj = k_proj.contiguous()
-        w_flat = w_flat.float().contiguous()
-        b_flat = b_flat.float().contiguous()
+    ):
+        with raw_kernel_context():
+            q_raw = unwrap_primal(q_proj).contiguous()
+            k_raw = unwrap_primal(k_proj).contiguous()
+            w_raw = unwrap_primal(w_flat).float().contiguous()
+            b_raw = unwrap_primal(b_flat).float().contiguous()
 
-        batch, heads, m, h1 = shape(q_proj, 'b h m c')
-        _, k_heads, n, _ = shape(k_proj, 'b hk n c', b = batch, c = h1)
-        out = torch.empty((batch, heads, m, n), device = q_proj.device, dtype = torch.float32)
+            batch, heads, m, h1 = shape(q_raw, 'b h m c')
+            _, k_heads, n, _ = shape(k_raw, 'b hk n c', b = batch, c = h1)
+            out = torch.empty((batch, heads, m, n), device = q_raw.device, dtype = torch.float32)
 
-        sign_scale = -1.0 if spec.negate else 1.0
-        meta_tensor = None
+            sign_scale = -1.0 if spec.negate else 1.0
+            meta_tensor = None
 
-        if m > 0 and n > 0:
-            if spec.depth == 2:
-                block_m, block_n = 32, 32
-                grid = (ceil_div(m, block_m), ceil_div(n, block_n), batch * heads)
-                _triton_pairwise_mlp2_fwd_kernel[grid](
-                    q_proj, k_proj, w_flat, b_flat, out,
-                    m, n, heads, k_heads, h1, sign_scale,
-                    ACT0 = spec.act_ids[0], PER_HEAD = spec.per_head, GQA_MOD = gqa_mod_layout,
-                    BLOCK_M = block_m, BLOCK_N = block_n, num_warps = 4
-                )
-            else:
-                meta_tensor = build_mlp_meta_tensor(spec.act_ids[0], rest_layout, q_proj.device)
-                max_h = max(spec.hidden_dims)
-                total_w, total_b = w_flat.shape[-1], b_flat.shape[-1]
-                total_tiles = ceil_div(m, 4) * ceil_div(n, 16)
-                max_slots = max(1, (16 * 1024 * 1024) // max(1, batch * heads * 2 * 64 * max_h * 4))
-                num_slots = max(1, min(total_tiles, max_slots, 64))
-                scratch = torch.empty((batch * heads * num_slots, 2, 64, max_h), device = q_proj.device, dtype = torch.float32)
+            if m > 0 and n > 0:
+                if spec.depth == 2:
+                    block_m, block_n = 32, 32
+                    grid = (ceil_div(m, block_m), ceil_div(n, block_n), batch * heads)
+                    _triton_pairwise_mlp2_fwd_kernel[grid](
+                        q_raw, k_raw, w_raw, b_raw, out,
+                        m, n, heads, k_heads, h1, sign_scale,
+                        ACT0 = spec.act_ids[0], PER_HEAD = spec.per_head, GQA_MOD = gqa_mod_layout,
+                        BLOCK_M = block_m, BLOCK_N = block_n, num_warps = 4
+                    )
+                else:
+                    meta_tensor = build_mlp_meta_tensor(spec.act_ids[0], rest_layout, q_raw.device)
+                    max_h = max(spec.hidden_dims)
+                    total_w, total_b = w_raw.shape[-1], b_raw.shape[-1]
+                    total_tiles = ceil_div(m, 4) * ceil_div(n, 16)
+                    max_slots = max(1, (16 * 1024 * 1024) // max(1, batch * heads * 2 * 64 * max_h * 4))
+                    num_slots = max(1, min(total_tiles, max_slots, 64))
+                    scratch = torch.empty((batch * heads * num_slots, 2, 64, max_h), device = q_raw.device, dtype = torch.float32)
 
-                _triton_pairwise_deep_fwd_kernel[(num_slots, batch * heads)](
-                    q_proj, k_proj, w_flat, b_flat, meta_tensor, out, scratch,
-                    m, n, heads, k_heads, h1, spec.depth, max_h, total_w, total_b, num_slots, sign_scale,
-                    PER_HEAD = spec.per_head, GQA_MOD = gqa_mod_layout,
-                    BLOCK_H = _pick_deep_block_h(max_h), DOT_PREC = DOT_PREC,
-                    num_warps = 4, num_stages = 1
-                )
+                    _triton_pairwise_deep_fwd_kernel[(num_slots, batch * heads)](
+                        q_raw, k_raw, w_raw, b_raw, meta_tensor, out, scratch,
+                        m, n, heads, k_heads, h1, spec.depth, max_h, total_w, total_b, num_slots, sign_scale,
+                        PER_HEAD = spec.per_head, GQA_MOD = gqa_mod_layout,
+                        BLOCK_H = _pick_deep_block_h(max_h), DOT_PREC = DOT_PREC,
+                        num_warps = 4, num_stages = 1
+                    )
 
-        ctx.save_for_backward(q_proj, k_proj, w_flat, b_flat, meta_tensor)
-        ctx.meta = (spec, rest_layout, gqa_mod_layout)
-        return out
+            return out, detach_optional(meta_tensor)
 
     @staticmethod
-    def backward(ctx, grad_out: Tensor):
-        q_proj, k_proj, w_flat, b_flat, meta_tensor = ctx.saved_tensors
+    def setup_context(ctx, inputs, output):
+        q_proj, k_proj, w_flat, b_flat, spec, rest_layout, gqa_mod_layout = inputs
+        out, meta_tensor = output
+        if exists(meta_tensor):
+            ctx.mark_non_differentiable(meta_tensor)
+        saved = (q_proj, k_proj, w_flat, b_flat, meta_tensor, out)
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
+        ctx.meta = (spec, rest_layout, gqa_mod_layout)
+
+    @staticmethod
+    def jvp(ctx, tq, tk, tw, tb, *_):
+        q_proj, k_proj, w_flat, b_flat, _, out = ctx.saved_for_forward
+        spec, rest_layout, gqa_mod_layout = ctx.meta
+
+        def fn(q_i, k_i, w_i, b_i):
+            return _triton_ld_pairwise_chunked(q_i, k_i, w_i, b_i, spec, rest_layout, gqa_mod_layout)
+
+        t_out = eval_jvp_via_vjp(fn, (q_proj, k_proj, w_flat, b_flat), (tq, tk, tw, tb), out)
+        return t_out, None
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor, _):
+        q_proj, k_proj, w_flat, b_flat, meta_tensor, _ = ctx.saved_tensors
         spec, rest_layout, gqa_mod_layout = ctx.meta
         need_dq, need_dk, need_dw, need_db = ctx.needs_input_grad[:4]
 
-        batch, heads, m, h1 = shape(q_proj, 'b h m c')
-        _, k_heads, n, _ = shape(k_proj, 'b hk n c')
-        sign_scale = -1.0 if spec.negate else 1.0
+        if needs_higher_order(q_proj, k_proj, w_flat, b_flat, grad_out):
+            def fn(q_i, k_i, w_i, b_i):
+                return _triton_ld_pairwise_chunked(q_i, k_i, w_i, b_i, spec, rest_layout, gqa_mod_layout)
 
-        if m == 0 or n == 0:
-            dq = torch.zeros_like(q_proj) if need_dq else None
-            dk = torch.zeros_like(k_proj) if need_dk else None
-            dw = torch.zeros_like(w_flat) if need_dw else None
-            db = torch.zeros_like(b_flat) if need_db else None
+            dq, dk, dw, db = eval_vjp(
+                fn,
+                (q_proj, k_proj, w_flat, b_flat),
+                grad_out.float(),
+                (need_dq, need_dk, need_dw, need_db)
+            )
             return dq, dk, dw, db, None, None, None
 
-        grad_out_f32 = grad_out.float().contiguous()
-        _, dummy_f32 = dummy_buffers(q_proj.device)
-        dq = dk = dw = db = None
+        with raw_kernel_context():
+            q_raw = unwrap_primal(q_proj).contiguous()
+            k_raw = unwrap_primal(k_proj).contiguous()
+            w_raw = unwrap_primal(w_flat).float().contiguous()
+            b_raw = unwrap_primal(b_flat).float().contiguous()
+            grad_out_f32 = unwrap_primal(grad_out).float().contiguous()
 
-        if spec.depth == 2:
-            block_m, block_n = 32, 32
-            if need_dq or need_dw:
-                num_q_tiles = ceil_div(m, block_m)
-                dq_f32 = torch.empty((batch, heads, m, h1), device = q_proj.device, dtype = torch.float32) if need_dq else dummy_f32
-                dw_part = torch.empty((batch, heads, num_q_tiles, h1), device = q_proj.device, dtype = torch.float32) if need_dw else dummy_f32
-                _triton_pairwise_mlp2_bwd_dq_dw_kernel[(num_q_tiles, ceil_div(h1, 8), batch * heads)](
-                    grad_out_f32, q_proj, k_proj, w_flat, dq_f32, dw_part,
-                    m, n, heads, k_heads, h1, num_q_tiles, sign_scale,
-                    ACT0 = spec.act_ids[0], PER_HEAD = spec.per_head, GQA_MOD = gqa_mod_layout,
-                    NEED_DQ = need_dq, NEED_DW = need_dw,
-                    BLOCK_M = block_m, BLOCK_N = block_n, num_warps = 4
+            batch, heads, m, h1 = shape(q_raw, 'b h m c')
+            _, k_heads, n, _ = shape(k_raw, 'b hk n c')
+            sign_scale = -1.0 if spec.negate else 1.0
+
+            if m == 0 or n == 0:
+                dq = torch.zeros_like(q_raw) if need_dq else None
+                dk = torch.zeros_like(k_raw) if need_dk else None
+                dw = torch.zeros_like(w_raw) if need_dw else None
+                db = torch.zeros_like(b_raw) if need_db else None
+                return dq, dk, dw, db, None, None, None
+
+            _, dummy_f32 = dummy_buffers(q_raw.device)
+            dq = dk = dw = db = None
+
+            if spec.depth == 2:
+                block_m, block_n = 32, 32
+                if need_dq or need_dw:
+                    num_q_tiles = ceil_div(m, block_m)
+                    dq_f32 = torch.empty((batch, heads, m, h1), device = q_raw.device, dtype = torch.float32) if need_dq else dummy_f32
+                    dw_part = torch.empty((batch, heads, num_q_tiles, h1), device = q_raw.device, dtype = torch.float32) if need_dw else dummy_f32
+                    _triton_pairwise_mlp2_bwd_dq_dw_kernel[(num_q_tiles, ceil_div(h1, 8), batch * heads)](
+                        grad_out_f32, q_raw, k_raw, w_raw, dq_f32, dw_part,
+                        m, n, heads, k_heads, h1, num_q_tiles, sign_scale,
+                        ACT0 = spec.act_ids[0], PER_HEAD = spec.per_head, GQA_MOD = gqa_mod_layout,
+                        NEED_DQ = need_dq, NEED_DW = need_dw,
+                        BLOCK_M = block_m, BLOCK_N = block_n, num_warps = 4
+                    )
+                    if need_dq:
+                        dq = dq_f32.to(q_raw.dtype)
+                    if need_dw:
+                        dw = dw_part.sum(dim = (0, 2)) if spec.per_head else dw_part.sum(dim = (0, 1, 2)).unsqueeze(0)
+
+                if need_db:
+                    db_raw = (grad_out_f32 * sign_scale).sum(dim = (0, 2, 3)) if spec.per_head else (grad_out_f32 * sign_scale).sum().reshape(1)
+                    db = db_raw.reshape_as(b_raw)
+
+                if need_dk:
+                    dk_f32 = torch.empty((batch, k_heads, n, h1), device = k_raw.device, dtype = torch.float32)
+                    _triton_pairwise_mlp2_bwd_dk_kernel[(ceil_div(n, block_n), ceil_div(h1, 8), batch * k_heads)](
+                        grad_out_f32, q_raw, k_raw, w_raw, dk_f32,
+                        m, n, heads, k_heads, h1, sign_scale,
+                        ACT0 = spec.act_ids[0], PER_HEAD = spec.per_head, GQA_MOD = gqa_mod_layout,
+                        BLOCK_M = block_m, BLOCK_N = block_n, num_warps = 4
+                    )
+                    dk = dk_f32.to(k_raw.dtype)
+            else:
+                if not exists(meta_tensor):
+                    meta_tensor = build_mlp_meta_tensor(spec.act_ids[0], rest_layout, q_raw.device)
+                max_h = max(spec.hidden_dims)
+                total_w, total_b = w_raw.shape[-1], b_raw.shape[-1]
+                planes_per_slot = 2 * (spec.depth - 1) + 3
+                bytes_per_slot = (planes_per_slot * 64 * max_h + (total_w if need_dw else 0) + (total_b if need_db else 0)) * 4
+                max_slots = max(1, (32 * 1024 * 1024) // max(1, batch * heads * bytes_per_slot))
+                num_slots = max(1, min(ceil_div(m, 4), max_slots, 32))
+
+                dq_f32 = torch.zeros((batch, heads, m, h1), device = q_raw.device, dtype = torch.float32) if need_dq else dummy_f32
+                dk_f32 = torch.zeros((batch, k_heads, n, h1), device = k_raw.device, dtype = torch.float32) if need_dk else dummy_f32
+                dw_part = torch.zeros((batch, heads, num_slots, total_w), device = q_raw.device, dtype = torch.float32) if need_dw else dummy_f32
+                db_part = torch.zeros((batch, heads, num_slots, total_b), device = q_raw.device, dtype = torch.float32) if need_db else dummy_f32
+                scratch = torch.empty((batch * heads * num_slots, planes_per_slot, 64, max_h), device = q_raw.device, dtype = torch.float32)
+
+                _triton_pairwise_deep_bwd_kernel[(num_slots, batch * heads)](
+                    grad_out_f32, q_raw, k_raw, w_raw, b_raw, meta_tensor,
+                    dq_f32, dk_f32, dw_part, db_part, scratch,
+                    m, n, heads, k_heads, h1, spec.depth, max_h, total_w, total_b, num_slots, sign_scale,
+                    PER_HEAD = spec.per_head, GQA_MOD = gqa_mod_layout,
+                    NEED_DQ = need_dq, NEED_DK = need_dk, NEED_DW = need_dw, NEED_DB = need_db,
+                    BLOCK_H = _pick_deep_block_h(max_h), DOT_PREC = DOT_PREC,
+                    num_warps = 4, num_stages = 1
                 )
                 if need_dq:
-                    dq = dq_f32.to(q_proj.dtype)
+                    dq = dq_f32.to(q_raw.dtype)
+                if need_dk:
+                    dk = dk_f32.to(k_raw.dtype)
                 if need_dw:
                     dw = dw_part.sum(dim = (0, 2)) if spec.per_head else dw_part.sum(dim = (0, 1, 2)).unsqueeze(0)
+                if need_db:
+                    db = db_part.sum(dim = (0, 2)) if spec.per_head else db_part.sum(dim = (0, 1, 2)).unsqueeze(0)
 
-            if need_db:
-                db_raw = (grad_out_f32 * sign_scale).sum(dim = (0, 2, 3)) if spec.per_head else (grad_out_f32 * sign_scale).sum().reshape(1)
-                db = db_raw.reshape_as(b_flat)
-
-            if need_dk:
-                dk_f32 = torch.empty((batch, k_heads, n, h1), device = k_proj.device, dtype = torch.float32)
-                _triton_pairwise_mlp2_bwd_dk_kernel[(ceil_div(n, block_n), ceil_div(h1, 8), batch * k_heads)](
-                    grad_out_f32, q_proj, k_proj, w_flat, dk_f32,
-                    m, n, heads, k_heads, h1, sign_scale,
-                    ACT0 = spec.act_ids[0], PER_HEAD = spec.per_head, GQA_MOD = gqa_mod_layout,
-                    BLOCK_M = block_m, BLOCK_N = block_n, num_warps = 4
-                )
-                dk = dk_f32.to(k_proj.dtype)
-        else:
-            if not exists(meta_tensor):
-                meta_tensor = build_mlp_meta_tensor(spec.act_ids[0], rest_layout, q_proj.device)
-            max_h = max(spec.hidden_dims)
-            total_w, total_b = w_flat.shape[-1], b_flat.shape[-1]
-            planes_per_slot = 2 * (spec.depth - 1) + 3
-            bytes_per_slot = (planes_per_slot * 64 * max_h + (total_w if need_dw else 0) + (total_b if need_db else 0)) * 4
-            max_slots = max(1, (32 * 1024 * 1024) // max(1, batch * heads * bytes_per_slot))
-            num_slots = max(1, min(ceil_div(m, 4), max_slots, 32))
-
-            dq_f32 = torch.zeros((batch, heads, m, h1), device = q_proj.device, dtype = torch.float32) if need_dq else dummy_f32
-            dk_f32 = torch.zeros((batch, k_heads, n, h1), device = k_proj.device, dtype = torch.float32) if need_dk else dummy_f32
-            dw_part = torch.zeros((batch, heads, num_slots, total_w), device = q_proj.device, dtype = torch.float32) if need_dw else dummy_f32
-            db_part = torch.zeros((batch, heads, num_slots, total_b), device = q_proj.device, dtype = torch.float32) if need_db else dummy_f32
-            scratch = torch.empty((batch * heads * num_slots, planes_per_slot, 64, max_h), device = q_proj.device, dtype = torch.float32)
-
-            _triton_pairwise_deep_bwd_kernel[(num_slots, batch * heads)](
-                grad_out_f32, q_proj, k_proj, w_flat, b_flat, meta_tensor,
-                dq_f32, dk_f32, dw_part, db_part, scratch,
-                m, n, heads, k_heads, h1, spec.depth, max_h, total_w, total_b, num_slots, sign_scale,
-                PER_HEAD = spec.per_head, GQA_MOD = gqa_mod_layout,
-                NEED_DQ = need_dq, NEED_DK = need_dk, NEED_DW = need_dw, NEED_DB = need_db,
-                BLOCK_H = _pick_deep_block_h(max_h), DOT_PREC = DOT_PREC,
-                num_warps = 4, num_stages = 1
-            )
-            if need_dq:
-                dq = dq_f32.to(q_proj.dtype)
-            if need_dk:
-                dk = dk_f32.to(k_proj.dtype)
-            if need_dw:
-                dw = dw_part.sum(dim = (0, 2)) if spec.per_head else dw_part.sum(dim = (0, 1, 2)).unsqueeze(0)
-            if need_db:
-                db = db_part.sum(dim = (0, 2)) if spec.per_head else db_part.sum(dim = (0, 1, 2)).unsqueeze(0)
-
-        return dq, dk, dw, db, None, None, None
+            return dq, dk, dw, db, None, None, None
 
 def triton_learned_distance_pairwise(
     q: Tensor,
@@ -1800,13 +2118,12 @@ def triton_learned_distance_pairwise(
     orig_dtype = torch.promote_types(q.dtype, k.dtype)
     q_proj, k_proj = project_qk_layer1(q, k, spec, gqa_mod_layout = gqa_mod_layout)
     w_flat, b_flat, rest_layout = pack_mlp_rest(spec, q.device)
-    out = TritonLearnedDistancePairwise.apply(q_proj, k_proj, w_flat, b_flat, spec, rest_layout, gqa_mod_layout)
+    out = TritonLearnedDistancePairwise.apply(q_proj, k_proj, w_flat, b_flat, spec, rest_layout, gqa_mod_layout)[0]
     return out.to(orig_dtype)
 
 class TritonLearnedDistanceFlashAttention(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx,
         q_proj: Tensor,
         k_proj: Tensor,
         v: Tensor,
@@ -1828,89 +2145,147 @@ class TritonLearnedDistanceFlashAttention(torch.autograd.Function):
         causal: bool,
         scale: float,
         dropout_p: float,
+        rng_seed: int,
         softclamp_value: float,
         window_size: int,
         gqa_mod_layout: bool,
         cog: PreparedCogSigned
-    ) -> Tensor:
-        q_proj = q_proj.contiguous()
-        k_proj = k_proj.contiguous()
-        v = v.contiguous()
-        w_flat = w_flat.float().contiguous()
-        b_flat = b_flat.float().contiguous()
+    ):
+        with raw_kernel_context():
+            q_raw = unwrap_primal(q_proj).contiguous()
+            k_raw = unwrap_primal(k_proj).contiguous()
+            v_raw = unwrap_primal(v).contiguous()
+            w_raw = unwrap_primal(w_flat).float().contiguous()
+            b_raw = unwrap_primal(b_flat).float().contiguous()
+            mask_raw = unwrap_optional_primal(mask_u8)
+            sink_raw = unwrap_optional_primal(sink_logits)
+            bias_in = unwrap_optional_primal(attn_bias)
 
-        batch, heads, q_len, h1 = shape(q_proj, 'b h n c')
-        _, k_heads, k_len, _ = shape(k_proj, 'b hk nk c')
-        _, kv_heads, _, dim_v = shape(v, 'b hkv nk dv')
+            batch, heads, q_len, h1 = shape(q_raw, 'b h n c')
+            _, k_heads, k_len, _ = shape(k_raw, 'b hk nk c')
+            _, kv_heads, _, dim_v = shape(v_raw, 'b hkv nk dv')
 
-        sink_f32, sink_per_query = normalize_sink(sink_logits, batch, heads, q_len, q_proj.device)
+            bias_f32 = normalize_attn_bias(bias_in, batch, heads, q_len, k_len, q_raw.device)[0] if exists(bias_in) else None
+            sink_f32, sink_per_query = normalize_sink(sink_raw, batch, heads, q_len, q_raw.device)
+            eff_scale = (-float(scale)) if spec.negate else float(scale)
+            inv_softclamp = (1.0 / softclamp_value) if softclamp_value > 0. else 0.0
+            inv_keep_prob = (1.0 / (1.0 - dropout_p)) if dropout_p > 0. else 1.0
+            rel_w_f32 = rearrange(unwrap_primal(rel_w), 'b h n r -> b h r n').float().contiguous() if (pos.has_rel_proj and exists(rel_w)) else pos.tensors[4]
+            rel_bank_f32 = unwrap_primal(rel_bank).float().contiguous() if (pos.has_rel_proj and exists(rel_bank)) else pos.tensors[5]
+
+            out = torch.empty((batch, heads, q_len, dim_v), device = q_raw.device, dtype = q_raw.dtype)
+            lse = torch.empty((batch, heads, q_len), device = q_raw.device, dtype = torch.float32)
+            dummy_u8, dummy_f32 = dummy_buffers(q_raw.device)
+            dummy_i32 = torch.empty(1, dtype = torch.int32, device = q_raw.device)
+
+            depth_is_2 = (spec.depth == 2)
+            block_m, block_n = (32, 32) if depth_is_2 else (16, 16)
+            dv_pad = next_pow2_ge16(dim_v)
+            max_h = max(spec.hidden_dims)
+            total_w, total_b = w_raw.shape[-1], b_raw.shape[-1]
+            num_q_tiles = ceil_div(q_len, block_m)
+            stages = 2 if depth_is_2 else 1
+
+            meta_tensor = None
+            if depth_is_2:
+                num_slots = num_q_tiles
+                scratch = dummy_f32
+            else:
+                meta_tensor = build_mlp_meta_tensor(spec.act_ids[0], rest_layout, q_raw.device)
+                slot_elems = 256 + 2 * 64 * max_h
+                max_slots = max(1, (16 * 1024 * 1024) // max(1, batch * heads * slot_elems * 4))
+                num_slots = max(1, min(num_q_tiles, max_slots, 32))
+                scratch = torch.empty((batch * heads * num_slots * slot_elems,), device = q_raw.device, dtype = torch.float32)
+
+            _triton_mlp_flash_fwd_kernel[(num_slots, heads, batch)](
+                q_raw, k_raw, v_raw, w_raw, b_raw, default(meta_tensor, dummy_i32),
+                default(mask_raw, dummy_u8), default(bias_f32, dummy_f32), default(sink_f32, dummy_f32),
+                default(rel_w_f32, dummy_f32), default(rel_bank_f32, dummy_f32), default(cog.mask_u8, dummy_u8),
+                out, lse, scratch,
+                q_len, k_len, heads, kv_heads, k_heads, h1, spec.depth, max_h, total_w, total_b, num_slots,
+                eff_scale, float(softclamp_value), inv_softclamp, int(window_size),
+                *mask_strides, *bias_strides,
+                pos.rel_max_dist, pos.prefix_kv,
+                float(dropout_p), inv_keep_prob, rng_seed,
+                D_V = dim_v, DV_PAD = dv_pad,
+                DEPTH_IS_2 = depth_is_2, ACT0 = spec.act_ids[0] if depth_is_2 else 0,
+                PER_HEAD = spec.per_head, GQA_MOD = gqa_mod_layout,
+                HAS_CAUSAL = causal, HAS_WINDOW = window_size > 0,
+                HAS_KEY_MASK = exists(mask_raw) and not is_full_mask,
+                HAS_FULL_MASK = exists(mask_raw) and is_full_mask,
+                HAS_BIAS = exists(bias_f32), HAS_SOFTCLAMP = softclamp_value > 0.,
+                HAS_SINK = exists(sink_f32), SINK_PER_QUERY = sink_per_query,
+                HAS_REL_PROJ = pos.has_rel_proj, REL_R = max(1, pos.rel_r),
+                HAS_DROPOUT = dropout_p > 0., COG_MODE = cog.cog_mode,
+                BLOCK_M = block_m, BLOCK_N = block_n,
+                BLOCK_H = _pick_deep_block_h(max_h), DOT_PREC = DOT_PREC,
+                num_warps = 4, num_stages = stages
+            )
+
+            return (
+                out, lse.detach(), detach_optional(meta_tensor), detach_optional(sink_f32),
+                detach_optional(bias_f32), detach_optional(rel_w_f32), detach_optional(rel_bank_f32)
+            )
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (
+            q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank,
+            mask_u8, is_full_mask, mask_strides, bias_strides, bias_is_broadcast, bias_meta,
+            pos, spec, rest_layout, causal, scale, dropout_p, rng_seed, softclamp_value, window_size, gqa_mod_layout, cog
+        ) = inputs
+        out, lse, meta_tensor, sink_f32, bias_f32, rel_w_f32, rel_bank_f32 = output
+        ctx.mark_non_differentiable(*filter(exists, (lse, meta_tensor, sink_f32, bias_f32, rel_w_f32, rel_bank_f32)))
+
+        sink_per_query = exists(sink_logits) and sink_logits.ndim == 3
         eff_scale = (-float(scale)) if spec.negate else float(scale)
-        inv_softclamp = (1.0 / softclamp_value) if softclamp_value > 0. else 0.0
         inv_keep_prob = (1.0 / (1.0 - dropout_p)) if dropout_p > 0. else 1.0
-        rng_seed = sample_rng_seed(dropout_p)
-        rel_w_f32, rel_bank_f32 = pos.tensors[4], pos.tensors[5]
-
-        out = torch.empty((batch, heads, q_len, dim_v), device = q_proj.device, dtype = q_proj.dtype)
-        lse = torch.empty((batch, heads, q_len), device = q_proj.device, dtype = torch.float32)
-        dummy_u8, dummy_f32 = dummy_buffers(q_proj.device)
-        dummy_i32 = torch.empty(1, dtype = torch.int32, device = q_proj.device)
-
-        depth_is_2 = (spec.depth == 2)
-        block_m, block_n = (32, 32) if depth_is_2 else (16, 16)
-        dv_pad = next_pow2_ge16(dim_v)
-        max_h = max(spec.hidden_dims)
-        total_w, total_b = w_flat.shape[-1], b_flat.shape[-1]
-        num_q_tiles = ceil_div(q_len, block_m)
-        stages = 2 if depth_is_2 else 1
-
-        meta_tensor = None
-        if depth_is_2:
-            num_slots = num_q_tiles
-            scratch = dummy_f32
-        else:
-            meta_tensor = build_mlp_meta_tensor(spec.act_ids[0], rest_layout, q_proj.device)
-            slot_elems = 256 + 2 * 64 * max_h
-            max_slots = max(1, (16 * 1024 * 1024) // max(1, batch * heads * slot_elems * 4))
-            num_slots = max(1, min(num_q_tiles, max_slots, 32))
-            scratch = torch.empty((batch * heads * num_slots * slot_elems,), device = q_proj.device, dtype = torch.float32)
-
-        _triton_mlp_flash_fwd_kernel[(num_slots, heads, batch)](
-            q_proj, k_proj, v, w_flat, b_flat, default(meta_tensor, dummy_i32),
-            default(mask_u8, dummy_u8), default(attn_bias, dummy_f32), default(sink_f32, dummy_f32),
-            default(rel_w_f32, dummy_f32), default(rel_bank_f32, dummy_f32), default(cog.mask_u8, dummy_u8),
-            out, lse, scratch,
-            q_len, k_len, heads, kv_heads, k_heads, h1, spec.depth, max_h, total_w, total_b, num_slots,
-            eff_scale, float(softclamp_value), inv_softclamp, int(window_size),
-            *mask_strides, *bias_strides,
-            pos.rel_max_dist, pos.prefix_kv,
-            float(dropout_p), inv_keep_prob, rng_seed,
-            D_V = dim_v, DV_PAD = dv_pad,
-            DEPTH_IS_2 = depth_is_2, ACT0 = spec.act_ids[0] if depth_is_2 else 0,
-            PER_HEAD = spec.per_head, GQA_MOD = gqa_mod_layout,
-            HAS_CAUSAL = causal, HAS_WINDOW = window_size > 0,
-            HAS_KEY_MASK = exists(mask_u8) and not is_full_mask,
-            HAS_FULL_MASK = exists(mask_u8) and is_full_mask,
-            HAS_BIAS = exists(attn_bias), HAS_SOFTCLAMP = softclamp_value > 0.,
-            HAS_SINK = exists(sink_f32), SINK_PER_QUERY = sink_per_query,
-            HAS_REL_PROJ = pos.has_rel_proj, REL_R = max(1, pos.rel_r),
-            HAS_DROPOUT = dropout_p > 0., COG_MODE = cog.cog_mode,
-            BLOCK_M = block_m, BLOCK_N = block_n,
-            BLOCK_H = _pick_deep_block_h(max_h), DOT_PREC = DOT_PREC,
-            num_warps = 4, num_stages = stages
+        saved = (
+            q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank,
+            meta_tensor, out, lse, mask_u8, bias_f32, sink_f32, rel_w_f32, rel_bank_f32, cog.mask_u8
         )
-
-        ctx.save_for_backward(q_proj, k_proj, v, w_flat, b_flat, meta_tensor, out, lse, mask_u8, attn_bias, sink_f32, rel_w_f32, rel_bank_f32, cog.mask_u8)
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
         ctx.meta = (
             spec, rest_layout, causal, eff_scale, float(dropout_p), inv_keep_prob, rng_seed,
             float(softclamp_value), int(window_size), gqa_mod_layout,
             is_full_mask, mask_strides, bias_strides, bias_is_broadcast, bias_meta,
             sink_logits.dtype if exists(sink_logits) else None, sink_per_query, pos, cog
         )
-        return out
 
     @staticmethod
-    def backward(ctx, grad_out: Tensor):
-        q_proj, k_proj, v, w_flat, b_flat, meta_tensor, out, lse, mask_u8, attn_bias, sink_f32, rel_w_f32, rel_bank_f32, cog_u8 = ctx.saved_tensors
+    def jvp(ctx, tq, tk, tv, tw, tb, tsink, tbias, trw, trb, *_):
+        (
+            q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank,
+            _, out, _, mask_u8, _, _, _, _, _
+        ) = ctx.saved_for_forward
+        (
+            spec, rest_layout, causal, eff_scale, dropout_p, _, rng_seed,
+            softclamp_value, window_size, gqa_mod_layout,
+            is_full_mask, _, _, _, _, _, _, pos, cog
+        ) = ctx.meta
+
+        def tiled_fn(q_i, k_i, v_i, w_i, b_i, s_i, ab_i, rw_i, rb_i):
+            return _triton_ld_flash_tiled(
+                q_i, k_i, v_i, w_i, b_i, s_i, ab_i, rw_i, rb_i,
+                mask_u8, is_full_mask, causal, eff_scale, dropout_p, rng_seed, softclamp_value, window_size,
+                gqa_mod_layout, pos, spec, rest_layout, cog.cog_mode, cog.mask_bool
+            )
+
+        t_out = eval_jvp_via_vjp(
+            tiled_fn,
+            (q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank),
+            (tq, tk, tv, tw, tb, tsink, tbias, trw, trb),
+            out
+        )
+        return (t_out,) + (None,) * 6
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor, *_):
+        (
+            q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank,
+            meta_tensor, out, lse, mask_u8, bias_f32, sink_f32, rel_w_f32, rel_bank_f32, cog_u8
+        ) = ctx.saved_tensors
         (
             spec, rest_layout, causal, eff_scale, dropout_p, inv_keep_prob, rng_seed,
             softclamp_value, window_size, gqa_mod_layout,
@@ -1921,142 +2296,166 @@ class TritonLearnedDistanceFlashAttention(torch.autograd.Function):
         need_dq, need_dk, need_dv, need_dw, need_db, need_sink, need_dbias, need_drel_w, need_drel_bank = ctx.needs_input_grad[:9]
         need_drel_w = bool(pos.has_rel_proj and need_drel_w)
         need_drel_bank = bool(pos.has_rel_proj and need_drel_bank)
-        grad_out = grad_out.to(q_proj.dtype).contiguous()
 
-        batch, heads, q_len, h1 = shape(q_proj, 'b h n c')
-        _, k_heads, k_len, _ = shape(k_proj, 'b hk nk c')
-        _, kv_heads, _, dim_v = shape(v, 'b hkv nk dv')
+        if needs_higher_order(q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank, grad_out):
+            def tiled_fn(q_i, k_i, v_i, w_i, b_i, s_i, ab_i, rw_i, rb_i):
+                return _triton_ld_flash_tiled(
+                    q_i, k_i, v_i, w_i, b_i, s_i, ab_i, rw_i, rb_i,
+                    mask_u8, is_full_mask, causal, eff_scale, dropout_p, rng_seed, softclamp_value, window_size,
+                    gqa_mod_layout, pos, spec, rest_layout, cog.cog_mode, cog.mask_bool
+                )
 
-        dummy_u8, dummy_f32 = dummy_buffers(q_proj.device)
-        dummy_i32 = torch.empty(1, dtype = torch.int32, device = q_proj.device)
-        inv_softclamp = (1.0 / softclamp_value) if softclamp_value > 0. else 0.0
-        dv_pad = next_pow2_ge16(dim_v)
-        depth_is_2 = (spec.depth == 2)
-        block_m, block_n = (32, 32) if depth_is_2 else (16, 16)
-        max_h = max(spec.hidden_dims)
-        total_w, total_b = w_flat.shape[-1], b_flat.shape[-1]
-        planes_per_slot = 2 * (spec.depth - 1) + 3
-        block_h = _pick_deep_block_h(max_h)
-        stages = 2 if depth_is_2 else 1
+            grads = eval_vjp(
+                tiled_fn,
+                (q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank),
+                grad_out.to(q_proj.dtype),
+                (need_dq, need_dk, need_dv, need_dw, need_db, need_sink, need_dbias, need_drel_w, need_drel_bank)
+            )
+            return (*grads,) + (None,) * 17
 
-        delta_vec = torch.empty((batch, heads, q_len), device = q_proj.device, dtype = torch.float32)
-        _triton_mlp_flash_bwd_delta_kernel[(ceil_div(q_len, 32), batch * heads)](
-            out, grad_out, delta_vec, q_len, D_V = dim_v, DV_PAD = dv_pad, BLOCK_M = 32, num_warps = 4
-        )
+        with raw_kernel_context():
+            q_raw = unwrap_primal(q_proj).contiguous()
+            k_raw = unwrap_primal(k_proj).contiguous()
+            v_raw = unwrap_primal(v).contiguous()
+            w_raw = unwrap_primal(w_flat).float().contiguous()
+            b_raw = unwrap_primal(b_flat).float().contiguous()
+            out_raw = unwrap_primal(out).contiguous()
+            grad_out_raw = unwrap_primal(grad_out).to(q_raw.dtype).contiguous()
 
-        dq = dk = dv = dw = db = grad_sink = grad_bias = grad_rel_w = grad_rel_bank = None
+            batch, heads, q_len, h1 = shape(q_raw, 'b h n c')
+            _, k_heads, k_len, _ = shape(k_raw, 'b hk nk c')
+            _, kv_heads, _, dim_v = shape(v_raw, 'b hkv nk dv')
 
-        if need_dq or need_dw or need_db or need_dbias or need_drel_w or need_drel_bank:
-            num_q_tiles = ceil_div(q_len, block_m)
-            slot_elems_bwd = 256 + planes_per_slot * 64 * max_h
-            bytes_per_slot = (
-                (0 if depth_is_2 else slot_elems_bwd)
-                + (total_w if need_dw else 0)
-                + (total_b if need_db else 0)
-            ) * 4
-            if bytes_per_slot > 0:
-                max_slots = max(1, (32 * 1024 * 1024) // max(1, batch * heads * bytes_per_slot))
-                num_slots = max(1, min(num_q_tiles, max_slots, 32))
-            else:
-                num_slots = num_q_tiles
+            dummy_u8, dummy_f32 = dummy_buffers(q_raw.device)
+            dummy_i32 = torch.empty(1, dtype = torch.int32, device = q_raw.device)
+            inv_softclamp = (1.0 / softclamp_value) if softclamp_value > 0. else 0.0
+            dv_pad = next_pow2_ge16(dim_v)
+            depth_is_2 = (spec.depth == 2)
+            block_m, block_n = (32, 32) if depth_is_2 else (16, 16)
+            max_h = max(spec.hidden_dims)
+            total_w, total_b = w_raw.shape[-1], b_raw.shape[-1]
+            planes_per_slot = 2 * (spec.depth - 1) + 3
+            block_h = _pick_deep_block_h(max_h)
+            stages = 2 if depth_is_2 else 1
 
-            dq_f32 = torch.zeros((batch, heads, q_len, h1), device = q_proj.device, dtype = torch.float32) if need_dq else dummy_f32
-            dw_part = torch.zeros((batch, heads, num_slots, total_w), device = q_proj.device, dtype = torch.float32) if need_dw else dummy_f32
-            db_part = torch.zeros((batch, heads, num_slots, total_b), device = q_proj.device, dtype = torch.float32) if need_db else dummy_f32
-            dbias_f32 = torch.zeros_like(attn_bias) if (exists(attn_bias) and need_dbias) else dummy_f32
-            d_rel_w_f32 = torch.zeros((batch, heads, pos.rel_r, q_len), device = q_proj.device, dtype = torch.float32) if need_drel_w else dummy_f32
-            d_rel_bank_f32 = torch.zeros((pos.rel_r, pos.rel_max_dist), device = q_proj.device, dtype = torch.float32) if need_drel_bank else dummy_f32
-            scratch = (
-                dummy_f32 if depth_is_2 else
-                torch.empty((batch * heads * num_slots * slot_elems_bwd,), device = q_proj.device, dtype = torch.float32)
+            delta_vec = torch.empty((batch, heads, q_len), device = q_raw.device, dtype = torch.float32)
+            _triton_mlp_flash_bwd_delta_kernel[(ceil_div(q_len, 32), batch * heads)](
+                out_raw, grad_out_raw, delta_vec, q_len, D_V = dim_v, DV_PAD = dv_pad, BLOCK_M = 32, num_warps = 4
             )
 
-            _triton_mlp_flash_bwd_dq_kernel[(num_slots, heads, batch)](
-                q_proj, k_proj, v, grad_out, lse, delta_vec, w_flat, b_flat, default(meta_tensor, dummy_i32),
-                default(mask_u8, dummy_u8), default(attn_bias, dummy_f32),
-                default(rel_w_f32, dummy_f32), default(rel_bank_f32, dummy_f32), default(cog_u8, dummy_u8),
-                dq_f32, dw_part, db_part, dbias_f32, d_rel_w_f32, d_rel_bank_f32, scratch,
-                q_len, k_len, heads, kv_heads, k_heads, h1, spec.depth, max_h, total_w, total_b, num_slots,
-                eff_scale, softclamp_value, inv_softclamp, window_size,
-                *mask_strides, *bias_strides,
-                pos.rel_max_dist, pos.prefix_kv,
-                dropout_p, inv_keep_prob, rng_seed,
-                D_V = dim_v, DV_PAD = dv_pad,
-                DEPTH_IS_2 = depth_is_2, ACT0 = spec.act_ids[0] if depth_is_2 else 0,
-                PER_HEAD = spec.per_head, GQA_MOD = gqa_mod_layout,
-                HAS_CAUSAL = causal, HAS_WINDOW = window_size > 0,
-                HAS_KEY_MASK = exists(mask_u8) and not is_full_mask,
-                HAS_FULL_MASK = exists(mask_u8) and is_full_mask,
-                HAS_BIAS = exists(attn_bias), HAS_SOFTCLAMP = softclamp_value > 0.,
-                HAS_REL_PROJ = pos.has_rel_proj, REL_R = max(1, pos.rel_r),
-                HAS_DROPOUT = dropout_p > 0., COG_MODE = cog.cog_mode,
-                NEED_DQ = need_dq, NEED_DW = need_dw, NEED_DB = need_db,
-                NEED_DBIAS = bool(exists(attn_bias) and need_dbias), BIAS_BCAST = bias_is_broadcast,
-                NEED_DREL_W = need_drel_w, NEED_DREL_BANK = need_drel_bank,
-                BLOCK_M = block_m, BLOCK_N = block_n,
-                BLOCK_H = block_h, DOT_PREC = DOT_PREC,
-                num_warps = 4, num_stages = stages
-            )
-            if need_dq:
-                dq = dq_f32.to(q_proj.dtype)
-            if need_dw:
-                dw = dw_part.sum(dim = (0, 2)) if spec.per_head else dw_part.sum(dim = (0, 1, 2)).unsqueeze(0)
-            if need_db:
-                db = db_part.sum(dim = (0, 2)) if spec.per_head else db_part.sum(dim = (0, 1, 2)).unsqueeze(0)
-            if exists(attn_bias) and need_dbias:
-                grad_bias = restore_grad(dbias_f32, bias_meta)
-            if need_drel_w:
-                grad_rel_w = restore_grad(rearrange(d_rel_w_f32, 'b h r n -> b h n r'), pos.rel_w_meta)
-            if need_drel_bank:
-                grad_rel_bank = restore_grad(d_rel_bank_f32, pos.rel_bank_meta)
+            dq = dk = dv = dw = db = grad_sink = grad_bias = grad_rel_w = grad_rel_bank = None
 
-        if need_dk or need_dv:
-            num_k_tiles = ceil_div(k_len, block_n)
-            if depth_is_2:
-                num_slots_k = num_k_tiles
-                scratch_k = dummy_f32
-            else:
-                slot_elems_k = 256 + planes_per_slot * 64 * max_h
-                max_slots_k = max(1, (32 * 1024 * 1024) // max(1, batch * kv_heads * slot_elems_k * 4))
-                num_slots_k = max(1, min(num_k_tiles, max_slots_k, 32))
-                scratch_k = torch.empty((batch * kv_heads * num_slots_k * slot_elems_k,), device = q_proj.device, dtype = torch.float32)
+            if need_dq or need_dw or need_db or need_dbias or need_drel_w or need_drel_bank:
+                num_q_tiles = ceil_div(q_len, block_m)
+                slot_elems_bwd = 256 + planes_per_slot * 64 * max_h
+                bytes_per_slot = (
+                    (0 if depth_is_2 else slot_elems_bwd)
+                    + (total_w if need_dw else 0)
+                    + (total_b if need_db else 0)
+                ) * 4
+                if bytes_per_slot > 0:
+                    max_slots = max(1, (32 * 1024 * 1024) // max(1, batch * heads * bytes_per_slot))
+                    num_slots = max(1, min(num_q_tiles, max_slots, 32))
+                else:
+                    num_slots = num_q_tiles
 
-            dk_f32 = torch.zeros((batch, k_heads, k_len, h1), device = k_proj.device, dtype = torch.float32) if need_dk else dummy_f32
-            dv_out = torch.empty_like(v) if need_dv else v.new_empty(1)
+                dq_f32 = torch.zeros((batch, heads, q_len, h1), device = q_raw.device, dtype = torch.float32) if need_dq else dummy_f32
+                dw_part = torch.zeros((batch, heads, num_slots, total_w), device = q_raw.device, dtype = torch.float32) if need_dw else dummy_f32
+                db_part = torch.zeros((batch, heads, num_slots, total_b), device = q_raw.device, dtype = torch.float32) if need_db else dummy_f32
+                dbias_f32 = torch.zeros_like(bias_f32) if (exists(bias_f32) and need_dbias) else dummy_f32
+                d_rel_w_f32 = torch.zeros((batch, heads, pos.rel_r, q_len), device = q_raw.device, dtype = torch.float32) if need_drel_w else dummy_f32
+                d_rel_bank_f32 = torch.zeros((pos.rel_r, pos.rel_max_dist), device = q_raw.device, dtype = torch.float32) if need_drel_bank else dummy_f32
+                scratch = (
+                    dummy_f32 if depth_is_2 else
+                    torch.empty((batch * heads * num_slots * slot_elems_bwd,), device = q_raw.device, dtype = torch.float32)
+                )
 
-            _triton_mlp_flash_bwd_dkv_kernel[(num_slots_k, kv_heads, batch)](
-                q_proj, k_proj, v, grad_out, lse, delta_vec, w_flat, b_flat, default(meta_tensor, dummy_i32),
-                default(mask_u8, dummy_u8), default(attn_bias, dummy_f32),
-                default(rel_w_f32, dummy_f32), default(rel_bank_f32, dummy_f32), default(cog_u8, dummy_u8),
-                dk_f32, dv_out, scratch_k,
-                q_len, k_len, heads, kv_heads, k_heads, h1, spec.depth, max_h, total_w, total_b, num_slots_k,
-                eff_scale, softclamp_value, inv_softclamp, window_size,
-                *mask_strides, *bias_strides,
-                pos.rel_max_dist, pos.prefix_kv,
-                dropout_p, inv_keep_prob, rng_seed,
-                D_V = dim_v, DV_PAD = dv_pad,
-                DEPTH_IS_2 = depth_is_2, ACT0 = spec.act_ids[0] if depth_is_2 else 0,
-                PER_HEAD = spec.per_head, GQA_MOD = gqa_mod_layout,
-                HAS_CAUSAL = causal, HAS_WINDOW = window_size > 0,
-                HAS_KEY_MASK = exists(mask_u8) and not is_full_mask,
-                HAS_FULL_MASK = exists(mask_u8) and is_full_mask,
-                HAS_BIAS = exists(attn_bias), HAS_SOFTCLAMP = softclamp_value > 0.,
-                HAS_REL_PROJ = pos.has_rel_proj, REL_R = max(1, pos.rel_r),
-                HAS_DROPOUT = dropout_p > 0., COG_MODE = cog.cog_mode,
-                NEED_DK = need_dk, NEED_DV = need_dv,
-                BLOCK_M = block_m, BLOCK_N = block_n,
-                BLOCK_H = block_h, DOT_PREC = DOT_PREC,
-                num_warps = 4, num_stages = stages
-            )
-            if need_dk:
-                dk = dk_f32.to(k_proj.dtype)
-            if need_dv:
-                dv = dv_out
+                _triton_mlp_flash_bwd_dq_kernel[(num_slots, heads, batch)](
+                    q_raw, k_raw, v_raw, grad_out_raw, lse, delta_vec, w_raw, b_raw, default(meta_tensor, dummy_i32),
+                    default(mask_u8, dummy_u8), default(bias_f32, dummy_f32),
+                    default(rel_w_f32, dummy_f32), default(rel_bank_f32, dummy_f32), default(cog_u8, dummy_u8),
+                    dq_f32, dw_part, db_part, dbias_f32, d_rel_w_f32, d_rel_bank_f32, scratch,
+                    q_len, k_len, heads, kv_heads, k_heads, h1, spec.depth, max_h, total_w, total_b, num_slots,
+                    eff_scale, softclamp_value, inv_softclamp, window_size,
+                    *mask_strides, *bias_strides,
+                    pos.rel_max_dist, pos.prefix_kv,
+                    dropout_p, inv_keep_prob, rng_seed,
+                    D_V = dim_v, DV_PAD = dv_pad,
+                    DEPTH_IS_2 = depth_is_2, ACT0 = spec.act_ids[0] if depth_is_2 else 0,
+                    PER_HEAD = spec.per_head, GQA_MOD = gqa_mod_layout,
+                    HAS_CAUSAL = causal, HAS_WINDOW = window_size > 0,
+                    HAS_KEY_MASK = exists(mask_u8) and not is_full_mask,
+                    HAS_FULL_MASK = exists(mask_u8) and is_full_mask,
+                    HAS_BIAS = exists(bias_f32), HAS_SOFTCLAMP = softclamp_value > 0.,
+                    HAS_REL_PROJ = pos.has_rel_proj, REL_R = max(1, pos.rel_r),
+                    HAS_DROPOUT = dropout_p > 0., COG_MODE = cog.cog_mode,
+                    NEED_DQ = need_dq, NEED_DW = need_dw, NEED_DB = need_db,
+                    NEED_DBIAS = bool(exists(bias_f32) and need_dbias), BIAS_BCAST = bias_is_broadcast,
+                    NEED_DREL_W = need_drel_w, NEED_DREL_BANK = need_drel_bank,
+                    BLOCK_M = block_m, BLOCK_N = block_n,
+                    BLOCK_H = block_h, DOT_PREC = DOT_PREC,
+                    num_warps = 4, num_stages = stages
+                )
+                if need_dq:
+                    dq = dq_f32.to(q_raw.dtype)
+                if need_dw:
+                    dw = dw_part.sum(dim = (0, 2)) if spec.per_head else dw_part.sum(dim = (0, 1, 2)).unsqueeze(0)
+                if need_db:
+                    db = db_part.sum(dim = (0, 2)) if spec.per_head else db_part.sum(dim = (0, 1, 2)).unsqueeze(0)
+                if exists(bias_f32) and need_dbias:
+                    grad_bias = restore_grad(dbias_f32, bias_meta)
+                if need_drel_w:
+                    grad_rel_w = restore_grad(rearrange(d_rel_w_f32, 'b h r n -> b h n r'), pos.rel_w_meta)
+                if need_drel_bank:
+                    grad_rel_bank = restore_grad(d_rel_bank_f32, pos.rel_bank_meta)
 
-        if exists(sink_f32) and need_sink:
-            grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, sink_per_query, sink_dtype, cog.cog_mode, cog.mask_bool)
+            if need_dk or need_dv:
+                num_k_tiles = ceil_div(k_len, block_n)
+                if depth_is_2:
+                    num_slots_k = num_k_tiles
+                    scratch_k = dummy_f32
+                else:
+                    slot_elems_k = 256 + planes_per_slot * 64 * max_h
+                    max_slots_k = max(1, (32 * 1024 * 1024) // max(1, batch * kv_heads * slot_elems_k * 4))
+                    num_slots_k = max(1, min(num_k_tiles, max_slots_k, 32))
+                    scratch_k = torch.empty((batch * kv_heads * num_slots_k * slot_elems_k,), device = q_raw.device, dtype = torch.float32)
 
-        return (dq, dk, dv, dw, db, grad_sink, grad_bias, grad_rel_w, grad_rel_bank) + (None,) * 16
+                dk_f32 = torch.zeros((batch, k_heads, k_len, h1), device = k_raw.device, dtype = torch.float32) if need_dk else dummy_f32
+                dv_out = torch.empty_like(v_raw) if need_dv else v_raw.new_empty(1)
+
+                _triton_mlp_flash_bwd_dkv_kernel[(num_slots_k, kv_heads, batch)](
+                    q_raw, k_raw, v_raw, grad_out_raw, lse, delta_vec, w_raw, b_raw, default(meta_tensor, dummy_i32),
+                    default(mask_u8, dummy_u8), default(bias_f32, dummy_f32),
+                    default(rel_w_f32, dummy_f32), default(rel_bank_f32, dummy_f32), default(cog_u8, dummy_u8),
+                    dk_f32, dv_out, scratch_k,
+                    q_len, k_len, heads, kv_heads, k_heads, h1, spec.depth, max_h, total_w, total_b, num_slots_k,
+                    eff_scale, softclamp_value, inv_softclamp, window_size,
+                    *mask_strides, *bias_strides,
+                    pos.rel_max_dist, pos.prefix_kv,
+                    dropout_p, inv_keep_prob, rng_seed,
+                    D_V = dim_v, DV_PAD = dv_pad,
+                    DEPTH_IS_2 = depth_is_2, ACT0 = spec.act_ids[0] if depth_is_2 else 0,
+                    PER_HEAD = spec.per_head, GQA_MOD = gqa_mod_layout,
+                    HAS_CAUSAL = causal, HAS_WINDOW = window_size > 0,
+                    HAS_KEY_MASK = exists(mask_u8) and not is_full_mask,
+                    HAS_FULL_MASK = exists(mask_u8) and is_full_mask,
+                    HAS_BIAS = exists(bias_f32), HAS_SOFTCLAMP = softclamp_value > 0.,
+                    HAS_REL_PROJ = pos.has_rel_proj, REL_R = max(1, pos.rel_r),
+                    HAS_DROPOUT = dropout_p > 0., COG_MODE = cog.cog_mode,
+                    NEED_DK = need_dk, NEED_DV = need_dv,
+                    BLOCK_M = block_m, BLOCK_N = block_n,
+                    BLOCK_H = block_h, DOT_PREC = DOT_PREC,
+                    num_warps = 4, num_stages = stages
+                )
+                if need_dk:
+                    dk = dk_f32.to(k_raw.dtype)
+                if need_dv:
+                    dv = dv_out
+
+            if exists(sink_f32) and need_sink:
+                grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, sink_per_query, sink_dtype, cog.cog_mode, cog.mask_bool)
+
+            return (dq, dk, dv, dw, db, grad_sink, grad_bias, grad_rel_w, grad_rel_bank) + (None,) * 17
 
 def triton_learned_distance_flash_attention(
     q: Tensor,
@@ -2102,9 +2501,10 @@ def triton_learned_distance_flash_attention(
     mask_u8, is_full_mask, mask_strides, _ = normalize_flash_mask(
         key_mask, attn_mask, batch, heads, q_len, k_len, q.device, causal = causal, window_size = window
     )
-    bias_f32, bias_strides, bias_is_broadcast, bias_meta = normalize_attn_bias(
-        attn_bias, batch, heads, q_len, k_len, q.device
-    )
+    with raw_kernel_context():
+        _, bias_strides, bias_is_broadcast, bias_meta = normalize_attn_bias(
+            unwrap_optional_primal(attn_bias), batch, heads, q_len, k_len, q.device
+        )
 
     if q_len == 0 or k_len == 0:
         return zero_output_with_grad((batch, heads, q_len, dim_v), q.dtype, q.device, q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank)
@@ -2117,7 +2517,8 @@ def triton_learned_distance_flash_attention(
     cog = prepare_cog_signed(cog_signed, heads, q.device)
 
     return TritonLearnedDistanceFlashAttention.apply(
-        q_proj, k_proj, v, w_flat, b_flat, sink_logits, bias_f32, rel_w, rel_bank,
+        q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank,
         mask_u8, is_full_mask, mask_strides, bias_strides, bias_is_broadcast, bias_meta, pos,
-        spec, rest_layout, causal, attn_scale, float(dropout_p), softclamp, window, gqa_mod_layout, cog
-    )
+        spec, rest_layout, causal, attn_scale, float(dropout_p), sample_rng_seed(float(dropout_p)),
+        softclamp, window, gqa_mod_layout, cog
+    )[0]

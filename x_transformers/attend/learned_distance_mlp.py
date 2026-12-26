@@ -28,6 +28,7 @@ from x_transformers.attend.flash_utils import (
     MLP_ACT_MISH,
     MLP_ACT_ABS,
     MLP_ACT_SQUARE,
+    has_forward_ad,
     project_qk_layer1,
 )
 from x_transformers.attend.mps_learned_distance import mps_learned_distance_pairwise
@@ -145,6 +146,9 @@ def apply_mlp_linear(h: Tensor, weight: Tensor, bias: Tensor | None, *, per_head
     if not per_head:
         w = weight[0] if weight.ndim == 3 else weight
         b = (bias[0] if bias.ndim == 2 else bias) if exists(bias) else None
+        if has_forward_ad(h, w, b):
+            out = torch.matmul(h, w.mT)
+            return out + b if exists(b) else out
         return F.linear(h, w, b)
 
     out = einsum(h, weight, 'b h i j m, h o m -> b h i j o')

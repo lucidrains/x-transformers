@@ -25,7 +25,10 @@ from x_transformers.attend.flash_utils import (
     DIST_MODE_MINKOWSKI_SQ,
     DIST_MODE_MINKOWSKI_GEOD,
     DIST_MODE_ANTIPODAL_EUCLIDEAN,
-    DIST_MODE_ANTIPODAL_MINKOWSKI
+    DIST_MODE_ANTIPODAL_MINKOWSKI,
+    eval_jvp_via_vjp,
+    eval_vjp,
+    needs_higher_order
 )
 from x_transformers.attend.mps_flash import (
     is_mps_flash_available,
@@ -244,16 +247,15 @@ def batched_mm(a: Tensor, b: Tensor) -> Tensor:
 class FusedPairwiseDistance(torch.autograd.Function):
     @staticmethod
     @disable_autocast
-    def forward(ctx, x: Tensor, y: Tensor, curv: Tensor | None, mode: int, eps: float, backend: str):
-        x_dtype, y_dtype = x.dtype, y.dtype
-        orig_dtype = torch.promote_types(x_dtype, y_dtype)
+    def forward(x: Tensor, y: Tensor, curv: Tensor | None, mode: int, eps: float, backend: str):
+        orig_dtype = torch.promote_types(x.dtype, y.dtype)
 
-        x = x.float().contiguous()
-        y = y.float().contiguous()
+        x_f32 = x.float().contiguous()
+        y_f32 = y.float().contiguous()
 
-        dot = batched_mm(x, y.mT).contiguous()
-        x_sq = reduce(x.square(), 'b m d -> b m', 'sum').contiguous()
-        y_sq = reduce(y.square(), 'b n d -> b n', 'sum').contiguous()
+        dot = batched_mm(x_f32, y_f32.mT).contiguous()
+        x_sq = reduce(x_f32.square(), 'b m d -> b m', 'sum').contiguous()
+        y_sq = reduce(y_f32.square(), 'b n d -> b n', 'sum').contiguous()
 
         if mode in MINKOWSKI_DIST_MODES:
             curv_f32 = curv.float().contiguous()
@@ -265,25 +267,56 @@ class FusedPairwiseDistance(torch.autograd.Function):
 
         fwd_fn, _ = FUSED_KERNELS[backend]
         out = fwd_fn(dot, x_sq, y_sq, u_x, u_y, curv_f32, mode, eps)
+        return out.to(orig_dtype), dot, x_sq, y_sq, u_x, u_y
 
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        x, y, curv, mode, eps, backend = inputs
+        out, dot, x_sq, y_sq, u_x, u_y = output
+        ctx.mark_non_differentiable(dot, x_sq, y_sq, u_x, u_y)
         ctx.mode = mode
         ctx.eps = eps
         ctx.backend = backend
-        ctx.dtypes = (x_dtype, y_dtype, curv.dtype if exists(curv) else torch.float32)
-        ctx.save_for_backward(x, y, dot, x_sq, y_sq, u_x, u_y, curv_f32)
-
-        return out.to(orig_dtype)
+        ctx.dtypes = (x.dtype, y.dtype, curv.dtype if exists(curv) else torch.float32)
+        ctx.save_for_backward(x, y, curv, dot, x_sq, y_sq, u_x, u_y)
+        ctx.save_for_forward(x, y, curv, out)
 
     @staticmethod
     @disable_autocast
-    def backward(ctx, grad_out: Tensor):
-        x, y, dot, x_sq, y_sq, u_x, u_y, curv = ctx.saved_tensors
+    def jvp(ctx, t_x: Tensor | None, t_y: Tensor | None, t_curv: Tensor | None, *_):
+        x, y, curv, out = ctx.saved_for_forward
+        mode, eps = ctx.mode, ctx.eps
+        out_t = eval_jvp_via_vjp(
+            lambda a, b, c: torch_pairwise_distance(a, b, c, mode, eps),
+            (x, y, curv),
+            (t_x, t_y, t_curv),
+            out
+        )
+        return (out_t,) + (None,) * 5
+
+    @staticmethod
+    @disable_autocast
+    def backward(ctx, grad_out: Tensor, *_):
+        x_in, y_in, curv_in, dot, x_sq, y_sq, u_x, u_y = ctx.saved_tensors
         x_dtype, y_dtype, curv_dtype = ctx.dtypes
         need_grad_x, need_grad_y, need_grad_curv = ctx.needs_input_grad[:3]
 
         is_minkowski = ctx.mode in MINKOWSKI_DIST_MODES
-        is_antipodal = ctx.mode in ANTIPODAL_DIST_MODES
         need_grad_c = is_minkowski and need_grad_curv
+
+        if needs_higher_order(x_in, y_in, curv_in, grad_out):
+            grads = eval_vjp(
+                lambda a, b, c: torch_pairwise_distance(a, b, c, ctx.mode, ctx.eps),
+                (x_in, y_in, curv_in),
+                grad_out,
+                (need_grad_x, need_grad_y, need_grad_c)
+            )
+            return tuple(g.to(dt) if exists(g) else None for g, dt in zip(grads, ctx.dtypes)) + (None, None, None)
+
+        x = x_in.float().contiguous()
+        y = y_in.float().contiguous()
+        curv = curv_in.float().contiguous() if is_minkowski else x_sq.new_empty(1)
+        is_antipodal = ctx.mode in ANTIPODAL_DIST_MODES
 
         _, bwd_fn = FUSED_KERNELS[ctx.backend]
         grad_dot, grad_sq, grad_c = bwd_fn(
@@ -419,7 +452,7 @@ def run_pairwise(
     )
 
     if can_fuse:
-        out = FusedPairwiseDistance.apply(x_3d, y_3d, curv, mode, eps, backend)
+        out = FusedPairwiseDistance.apply(x_3d, y_3d, curv, mode, eps, backend)[0]
     else:
         out = torch_pairwise_distance(x_3d, y_3d, curv, mode, eps)
 
