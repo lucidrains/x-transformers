@@ -17,6 +17,7 @@ from torch_einops_utils import (
     pack_with_inverse,
     cast_tensor,
     exclusive_cumsum,
+    mask_after,
     cross_entropy
 )
 
@@ -250,7 +251,7 @@ class FullBandwidth(Module):
         super().__init__()
         assert isinstance(net.attn_layers, Decoder), 'must be a decoder'
         assert net.attn_layers.depth_scale_residual or exists(net.attn_layers.residual_scale), 'depth scaling must be turned on'
-        assert callable(net.to_logits) and not isinstance(net.to_logits, nn.Module), 'weight tying must be turned on'
+        assert net.tie_embedding, 'weight tying must be turned on'
         assert not isinstance(net.post_emb_norm, Identity), 'post embedding norm must be turned on'
 
         self.net = net
@@ -382,7 +383,7 @@ class FullBandwidth(Module):
 
             out = torch.cat((out, sample), dim = -1)
 
-            if exists(eos_token) and (sample == eos_token).all():
+            if exists(eos_token) and (out[:, prompt_len:] == eos_token).any(dim = -1).all():
                 break
 
             if step == (seq_len - 1):
@@ -402,7 +403,13 @@ class FullBandwidth(Module):
 
             cache = intermediates
 
-        return inverse_pack(out[:, prompt_len:])
+        out = out[:, prompt_len:]
+
+        if exists(eos_token):
+            # mask out everything after the first generated eos token
+            out = out.masked_fill(~mask_after(out, eos_token), self.pad_value)
+
+        return inverse_pack(out)
 
     # forward
 

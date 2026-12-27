@@ -156,11 +156,11 @@ class NonAutoregressiveWrapper(Module):
         if use_simple_mdlm_loss_weight:
             grad_and_value_schedule_fn = vmap(grad_and_value(self.schedule_fn))
 
-            # eq (10)
+            # eq (10) - schedule_fn(t) is mask prob (1 - alpha_t), so -alpha'_t / (1 - alpha_t) = -schedule'(t) / schedule(t)
 
-            def loss_weight_fn(times):
+            def loss_weight_fn(times, min_val = 1e-4):
                 grad, value = grad_and_value_schedule_fn(times)
-                return grad / (1. - value)
+                return (-grad / value.clamp(min = min_val)).clamp(min = 0.)
 
             self.loss_weight_fn = loss_weight_fn
 
@@ -345,10 +345,10 @@ class NonAutoregressiveWrapper(Module):
                 reduction = 'none'
             )
 
-            loss_weights = self.loss_weight_fn(rand_times)     # calculate loss weight
-            loss = einx.multiply('b n, b', loss, loss_weights) # apply loss weights
+            loss_weights = self.loss_weight_fn(rand_times, min_val = 1. / n) # calculate loss weight
+            loss = einx.multiply('b n, b', loss, loss_weights)               # apply loss weights
 
-            loss = loss[mask].mean()
+            loss = loss.masked_fill(~mask, 0.).mean()
 
         else:
             loss = loss_fn(

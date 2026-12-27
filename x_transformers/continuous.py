@@ -212,7 +212,7 @@ class ContinuousTransformerWrapper(Module):
 
         # attention layers
 
-        x, intermediates = self.attn_layers(x, mask = mask, mems = mems, mem_masks = mem_masks, cache = cache, input_not_include_cache = input_not_include_cache, seq_pos_offset = seq_pos_offset, return_hiddens = True, **kwargs)
+        x, intermediates = self.attn_layers(x, mask = mask, mems = mems, mem_masks = mem_masks, cache = cache, input_not_include_cache = input_not_include_cache, seq_pos_offset = seq_pos_offset, seq_start_pos = seq_start_pos, return_hiddens = True, **kwargs)
 
         # splice out memory tokens
 
@@ -274,6 +274,8 @@ class ContinuousAutoregressiveWrapper(Module):
         self.loss_fn = loss_fn
         self.equal_loss_weight_batch = equal_loss_weight_batch
 
+        self.register_buffer('zero', torch.tensor(0.), persistent = False)
+
     @torch.no_grad()
     def generate(
         self,
@@ -332,60 +334,42 @@ class ContinuousAutoregressiveWrapper(Module):
         self,
         x,
         rollout_steps = 2,
+        lens = None,
+        mask = None,
         **kwargs
     ):
         assert rollout_steps > 1
+        assert 'prepend_embeds' not in kwargs
+        assert not (exists(lens) and exists(mask)), 'either `mask` or `lens` passed in, but not both'
 
+        batch, seq_len, device = *x.shape[:2], x.device
         steps = rollout_steps
 
-        device = x.device
-
-        # assert inputs
-
-        assert 'prepend_embeds' not in kwargs
-
-        # lens
-
-        lens = kwargs.pop('lens', None)
-
-        if exists(lens):
-            assert 'mask' not in kwargs, 'either `mask` or `lens` passed in, but not both'
-            seq_len, device = inp.shape[1], inp.device
-            seq_arange = arange(seq_len, device = device)
-            mask = einx.less('j, i -> i j', seq_arange, lens)
-            kwargs['mask'] = mask
-
-        if not exists(lens):
-            batch, seq_len = x.shape[:2]
-            lens = torch.full((batch,), seq_len, device = device)
-
-        # handle mask manually
-
-        mask = kwargs.pop('mask', None)
-
-        # pick a random range for each batch sample and aligh the sequence to the right for rollout loss
-
-        valid_tokens_for_rollout = (lens - steps).clamp(min = 0)
-        valid_sample = valid_tokens_for_rollout > 0
-
-        x = x[valid_sample] # remove invalid sequence (lens less than rollout steps)
-
         if exists(mask):
-            mask = mask[valid_sample]
+            assert not (~mask[:, :-1] & mask[:, 1:]).any(), 'mask must be right-padded for rollout'
+            lens = mask.sum(dim = -1)
 
-        batch = x.shape[0]
-        seq_start_pos = (torch.rand((batch,), device = device) * valid_tokens_for_rollout).floor().long()
+        lens = default(lens, lambda: torch.full((batch,), seq_len, device = device)).to(device)
 
-        batch_arange = torch.arange(batch, device = device)
-        batch_arange = rearrange(batch_arange, 'b -> b 1')
+        # pick a random range for each batch sample and align the sequence to the right for rollout loss
+
+        max_prompt_lens = lens - steps
+        valid_sample = max_prompt_lens > 0
+
+        if not valid_sample.any():
+            return self.zero
+
+        x, max_prompt_lens = x[valid_sample], max_prompt_lens[valid_sample]
+
+        prompt_lens = (torch.rand_like(max_prompt_lens, dtype = torch.float) * max_prompt_lens).floor().long() + 1
 
         # crop out sequence to use
 
-        seq_end_pos = seq_start_pos + steps
+        seq_end_pos = prompt_lens + steps
         max_end_pos = seq_end_pos.amax().item()
-        x = x[:, :max_end_pos]
 
-        x = align_right(x, seq_end_pos)
+        x = align_right(x[:, :max_end_pos], seq_end_pos)
+        seq_start_pos = max_end_pos - seq_end_pos
 
         # get the input
 
@@ -400,6 +384,8 @@ class ContinuousAutoregressiveWrapper(Module):
 
             out, cache = self.net(
                 inp,
+                cache = cache,
+                input_not_include_cache = True,
                 seq_start_pos = seq_start_pos,
                 return_intermediates = True,
                 **kwargs
@@ -408,8 +394,7 @@ class ContinuousAutoregressiveWrapper(Module):
             last_pred = out[..., -1:, :]
 
             if self.probabilistic:
-                mean, var = last_pred
-                inp = sample_from_mean_variance(mean, var)
+                inp = sample_from_mean_variance(*last_pred)
             else:
                 inp = last_pred
 
@@ -417,7 +402,7 @@ class ContinuousAutoregressiveWrapper(Module):
 
         # stack for predictions
 
-        preds = cat(preds, dim = 1)
+        preds = cat(preds, dim = -2)
 
         # loss
 
@@ -443,7 +428,7 @@ class ContinuousAutoregressiveWrapper(Module):
         lens = kwargs.pop('lens', None)
 
         if exists(lens):
-            assert 'mask' not in kwargs, 'either `mask` or `lens` passed in, but not both'
+            assert not exists(kwargs.get('mask')), 'either `mask` or `lens` passed in, but not both'
             seq_len, device = inp.shape[1], inp.device
             seq_arange = torch.arange(seq_len, device = device)
             mask = einx.less('j, i -> i j', seq_arange, lens)

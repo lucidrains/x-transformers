@@ -105,8 +105,8 @@ import torch
 from x_transformers import ViTransformerWrapper, Encoder
 
 model = ViTransformerWrapper(
-    image_size = 256,
-    patch_size = 32,
+    image_size = (256, 384), # (height, width), or a single integer for square images
+    patch_size = 32,         # or (patch_height, patch_width)
     num_classes = 1000,
     attn_layers = Encoder(
         dim = 512,
@@ -115,7 +115,7 @@ model = ViTransformerWrapper(
     )
 )
 
-img = torch.randn(1, 3, 256, 256)
+img = torch.randn(1, 3, 256, 384)
 model(img) # (1, 1000)
 ```
 
@@ -2965,6 +2965,68 @@ ids_out, num_out, is_number_mask = model.generate(start_ids, start_nums, 17)
     archivePrefix = {arXiv},
     primaryClass  = {cs.CL},
     url           = {https://arxiv.org/abs/2612.06003}
+}
+```
+
+```bibtex
+@misc{klein2026outperforming1000euclideanlayers,
+    title         = {Outperforming 1000 Euclidean Layers With Hyperbolic Goal-Conditioned RL},
+    author        = {Timo Klein and Thomas Lang and Andrii Shkabrii and Lukas Miklautz and Claudia Plant and Yllka Velaj and Sebastian Tschiatschek},
+    year          = {2026},
+    eprint        = {2610.20009},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.LG},
+    url           = {https://arxiv.org/abs/2610.20009}
+}
+```
+
+```bibtex
+@inproceedings{gulcehre2019hyperbolic,
+    title         = {Hyperbolic Attention Networks},
+    author        = {Caglar Gulcehre and Misha Denil and Mateusz Malinowski and Ali Razavi and Razvan Pascanu and Karl Moritz Hermann and Peter Battaglia and Victor Bapst and David Raposo and Adam Santoro and Nando de Freitas},
+    booktitle     = {International Conference on Learning Representations (ICLR)},
+    year          = {2019},
+    eprint        = {1805.09786},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.LG},
+    url           = {https://arxiv.org/abs/1805.09786}
+}
+```
+
+```bibtex
+@misc{duvvuri2026lucid,
+    title         = {LUCID: Attention with Preconditioned Representations},
+    author        = {Sai Surya Duvvuri and Nirmal Patel and Nilesh Gupta and Inderjit S. Dhillon},
+    year          = {2026},
+    eprint        = {2602.10410},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.LG},
+    url           = {https://arxiv.org/abs/2602.10410}
+}
+```
+
+```bibtex
+@inproceedings{zhao2020exploring,
+    title         = {Exploring Self-attention for Image Recognition},
+    author        = {Hengshuang Zhao and Jiaya Jia and Vladlen Koltun},
+    booktitle     = {IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)},
+    year          = {2020},
+    eprint        = {2004.13621},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.CV},
+    url           = {https://arxiv.org/abs/2004.13621}
+}
+```
+
+```bibtex
+@misc{yu2026gatedv,
+    title         = {GatedV: Self-Gated Values for Transformer Language Models},
+    author        = {Li-Ming Yu and Hongyu Zhou},
+    year          = {2026},
+    eprint        = {2611.02145},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.CL},
+    url           = {https://arxiv.org/abs/2611.02145}
 }
 ```
 
