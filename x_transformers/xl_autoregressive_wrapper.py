@@ -730,16 +730,14 @@ class XLAutoregressiveWrapper(Module):
 
             out = torch.cat((out, sample), dim = -1)
 
-            if exists(eos_token):
-                is_eos_tokens = (out == eos_token)
-
-                if is_eos_tokens.any(dim = -1).all():
-                    # mask out everything after the eos tokens
-                    mask = mask_after(out, eos_token, inclusive = False)
-                    out = out.masked_fill(mask, self.pad_value)
-                    break
+            if exists(eos_token) and (out[:, t:] == eos_token).any(dim = -1).all():
+                break
 
         out = out[:, t:]
+
+        if exists(eos_token):
+            # mask out everything after the first generated eos token
+            out = out.masked_fill(~mask_after(out, eos_token), self.pad_value)
 
         out, = unpack(out, ps, '* n')
 

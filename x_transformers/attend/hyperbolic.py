@@ -7,7 +7,7 @@ import torch
 from torch.nn import Module, Parameter
 import torch.nn.functional as F
 
-from x_transformers.attend import Attend, exists, default
+from x_transformers.attend.attend import Attend, exists, default
 from x_transformers.spaces import inv_softplus
 
 # main class
@@ -27,13 +27,7 @@ class HyperbolicAttend(Module):
         dropout = 0.,
         flash = False,
         flash_fn: Callable | None = None,
-        pre_talking_heads = False,
-        post_talking_heads = False,
-        pre_scale_post_talking_heads = False,
-        softclamp_logits = False,
-        logit_softclamp_value = 50.,
-        head_learned_sink = False,
-        add_zero_kv = False,
+        **attend_kwargs
     ):
         super().__init__()
         is_geodesic = geodesic or antipodal
@@ -65,13 +59,7 @@ class HyperbolicAttend(Module):
             qk_norm = qk_norm,
             flash = flash or exists(flash_fn),
             flash_fn = flash_fn,
-            pre_talking_heads = pre_talking_heads,
-            post_talking_heads = post_talking_heads,
-            pre_scale_post_talking_heads = pre_scale_post_talking_heads,
-            softclamp_logits = softclamp_logits,
-            logit_softclamp_value = logit_softclamp_value,
-            head_learned_sink = head_learned_sink,
-            add_zero_kv = add_zero_kv,
+            **attend_kwargs
         )
 
     def get_curvature(self):

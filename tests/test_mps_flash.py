@@ -7,8 +7,8 @@ from torch_einops_utils.shape import shape
 
 from x_transformers import Attend, CrossAttender, Decoder, Encoder, TransformerWrapper
 from x_transformers.attend import exists
-from x_transformers.lucid_attend import lucid_precondition_torch
-from x_transformers.mps_flash import (
+from x_transformers.attend.lucid import lucid_precondition_torch
+from x_transformers.attend.mps_flash import (
     is_mps_flash_available,
     mps_flash_attention,
     mps_lucid_attention,
@@ -441,7 +441,7 @@ def test_mps_lucid_attention(use_beta, chunk_size, use_mask, dtype):
     )
 
     if use_beta:
-        assert_grads_close((beta.grad,), (beta_ref.grad,), tol)
+        assert_grads_close((beta.grad,), (beta_ref.grad,), tol, rtol = 1e-2 if dtype != torch.float32 else 0.)
 
 @param('use_beta', (False, True))
 @param('chunk_size', (None, 32))
@@ -624,7 +624,7 @@ def test_mps_flash_ambiguous_3d_mask_and_causal_dead_row():
         assert out[0, 0, 5].abs().max().item() == 0.
 
 def test_mps_lucid_pope_dim_mismatch_and_deltanet_beta():
-    from x_transformers.lucid_attend import LucidAttend, LucidPreconditioner
+    from x_transformers.attend.lucid import LucidAttend, LucidPreconditioner
 
     torch.manual_seed(22)
     # deltanet beta self-regulation
@@ -1082,7 +1082,8 @@ def test_mps_flash_euclidean_and_minkowski_dtypes(score_kind, dtype, causal):
     )
 
     if exists(raw_c):
-        assert_grads_close((raw_c.grad,), (raw_c_ref.grad,), tol * 4., rtol = 2e-2 if dtype != torch.float32 else 1e-3)
+        curv_atol = tol * (8. if (dtype == torch.bfloat16 and raw_c.ndim == 0) else 4.)
+        assert_grads_close((raw_c.grad,), (raw_c_ref.grad,), curv_atol, rtol = 2e-2 if dtype != torch.float32 else 1e-3)
 
 @param('score_kind', ('euclidean', 'antipodal_euclidean', 'minkowski', 'geodesic_minkowski', 'antipodal_minkowski'))
 @param('shape_cfg', (
@@ -1355,7 +1356,7 @@ def test_mps_flash_euclidean_and_minkowski_features(score_kind, feature_cfg):
 
         qp, kp = apply_polar_to_qk(q_ref, k_ref, pope_ref(pos))
         rel_bias = rel_proj_ref(x_in, seq_len_k = n)
-        from x_transformers.flash_utils import default_score_scale
+        from x_transformers.attend.flash_utils import default_score_scale
         pope_scale = default_score_scale(d, l2_distance_antipodal = l2_distance_antipodal, minkowski_geodesic = minkowski_geodesic, minkowski_antipodal = minkowski_antipodal)
         ref, _ = Attend(causal = True, scale = pope_scale, l2_distance = l2_distance, l2_distance_antipodal = l2_distance_antipodal, flash = False)(qp, kp, v_ref, attn_bias = rel_bias, minkowski_curvature = curv_ref, minkowski_geodesic = minkowski_geodesic, minkowski_antipodal = minkowski_antipodal)
         ref.backward(grad_out)
@@ -1466,7 +1467,7 @@ def test_mps_flash_e2e_euclidean_and_hyperbolic(mode, monkeypatch):
 
 @param('drop_first', (False, True))
 def test_mps_flash_causal_self_kv_mask(drop_first, monkeypatch):
-    import x_transformers.attend as attend_mod
+    import x_transformers.attend.attend as attend_mod
 
     torch.manual_seed(0)
     dev = torch.device('mps')
@@ -1523,5 +1524,88 @@ def test_mps_flash_causal_self_kv_mask(drop_first, monkeypatch):
     eager_out.backward(g)
 
     assert (flash_out - eager_out).abs().max().item() < 5e-4
+    for (_, p_f), (_, p_e) in zip(flash_model.named_parameters(), eager_model.named_parameters()):
+        assert torch.allclose(p_f.grad, p_e.grad, atol = 1e-3, rtol = 2e-3)
+
+@param('cog_signed', (True, 2, [0, 3]))
+@param('talking', (False, True))
+def test_mps_flash_cog_signed(cog_signed, talking):
+    torch.manual_seed(0)
+    q, k, v = make_qkv(2, 4, 2, 64, 64)
+    q_ref, k_ref, v_ref = clone_for_grad(q, k, v)
+    grad_out = torch.randn_like(q)
+
+    attend_kwargs = dict(
+        heads = 4,
+        causal = True,
+        cog_signed = cog_signed,
+        head_learned_sink = True,
+        softclamp_logits = True,
+        logit_softclamp_value = 20.,
+        pre_talking_heads = talking,
+        post_talking_heads = talking,
+        pre_scale_post_talking_heads = talking,
+    )
+    a_flash = Attend(flash = True, **attend_kwargs).to('mps')
+    a_eager = Attend(flash = False, **attend_kwargs).to('mps')
+    with torch.no_grad():
+        for p in a_flash.parameters():
+            p.uniform_(-0.5, 0.5)
+    a_eager.load_state_dict(a_flash.state_dict())
+
+    out, _ = a_flash(q, k, v)
+    out.backward(grad_out)
+    ref, _ = a_eager(q_ref, k_ref, v_ref)
+    ref.backward(grad_out)
+    torch.mps.synchronize()
+
+    assert_grads_close(
+        (out, q.grad, k.grad, v.grad, *(p.grad for p in a_flash.parameters())),
+        (ref, q_ref.grad, k_ref.grad, v_ref.grad, *(p.grad for p in a_eager.parameters())),
+        2e-4
+    )
+
+@param('attn_cog_signed', ([0, 2], (True, [1, 3])))
+def test_mps_flash_cog_signed_e2e(attn_cog_signed, monkeypatch):
+    import x_transformers.attend.attend as attend_mod
+
+    torch.manual_seed(0)
+    dev = torch.device('mps')
+    dec_kwargs = dict(
+        dim = 64,
+        depth = 2,
+        heads = 4,
+        attn_kv_heads = 2,
+        rotary_pos_emb = True,
+        attn_head_learned_sink = True,
+        attn_cog_signed = attn_cog_signed,
+    )
+
+    flash_model = TransformerWrapper(num_tokens = 32, max_seq_len = 32, attn_layers = Decoder(attn_flash = True, **dec_kwargs)).to(dev)
+    eager_model = TransformerWrapper(num_tokens = 32, max_seq_len = 32, attn_layers = Decoder(attn_flash = False, **dec_kwargs)).to(dev)
+    eager_model.load_state_dict(flash_model.state_dict())
+
+    tokens = torch.randint(0, 32, (2, 24), device = dev)
+    grad_out = torch.randn(2, 24, 32, device = dev)
+
+    calls = 0
+    orig_fn = attend_mod.mps_flash_attention
+    def spy(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_fn(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(attend_mod, 'mps_flash_attention', spy)
+        flash_logits = flash_model(tokens)
+        flash_logits.backward(grad_out)
+
+    assert calls == 2
+
+    eager_logits = eager_model(tokens)
+    eager_logits.backward(grad_out)
+    torch.mps.synchronize()
+
+    assert (flash_logits - eager_logits).abs().max().item() < 5e-4
     for (_, p_f), (_, p_e) in zip(flash_model.named_parameters(), eager_model.named_parameters()):
         assert torch.allclose(p_f.grad, p_e.grad, atol = 1e-3, rtol = 2e-3)

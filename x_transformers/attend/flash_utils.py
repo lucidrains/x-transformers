@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Callable
@@ -29,6 +31,12 @@ SCORE_MODE_ANTIPODAL_EUCLIDEAN = 3
 SCORE_MODE_ANTIPODAL_MINKOWSKI = 4
 SCORE_MODE_MINKOWSKI_GEOD = 5
 
+COG_MODE_NONE = 0
+COG_MODE_ALL = 1
+COG_MODE_PER_HEAD = 2
+
+CogSignedSpec = bool | int | Sequence[bool] | Sequence[int] | set[int] | frozenset[int] | Tensor | None
+
 DIST_MODE_EUCLIDEAN_SQ = 0
 DIST_MODE_EUCLIDEAN = 1
 DIST_MODE_MINKOWSKI_SIM = 2
@@ -38,6 +46,19 @@ DIST_MODE_ANTIPODAL_EUCLIDEAN = 5
 DIST_MODE_ANTIPODAL_MINKOWSKI = 6
 
 ANTIPODAL_EPS = 1e-6
+
+MLP_ACT_SILU = 0
+MLP_ACT_GELU = 1
+MLP_ACT_GELU_TANH = 2
+MLP_ACT_RELU = 3
+MLP_ACT_RELU_SQUARED = 4
+MLP_ACT_TANH = 5
+MLP_ACT_SIGMOID = 6
+MLP_ACT_SOFTPLUS = 7
+MLP_ACT_LEAKY_RELU = 8
+MLP_ACT_MISH = 9
+MLP_ACT_ABS = 10
+MLP_ACT_SQUARE = 11
 
 POS_EMB_KEYS = (
     'rotary_pos_emb',
@@ -78,6 +99,111 @@ class PreparedScoreMode:
     @property
     def curv_is_tensor(self) -> bool:
         return exists(self.curv_f32)
+
+@dataclass(frozen = True)
+class PreparedCogSigned:
+    cog_mode: int = COG_MODE_NONE
+    mask_u8: Tensor | None = None
+    mask_bool: Tensor | None = None
+
+@dataclass(frozen = True)
+class FusableMLPSpec:
+    w1: Tensor
+    b1: Tensor | None
+    rest_weights: tuple[Tensor, ...]
+    rest_biases: tuple[Tensor | None, ...]
+    hidden_dims: tuple[int, ...]
+    act_ids: tuple[int, ...]
+    per_head: bool
+    negate: bool = False
+
+    @property
+    def depth(self) -> int:
+        return len(self.hidden_dims) + 1
+
+    @property
+    def dim_in(self) -> int:
+        return self.w1.shape[-1]
+
+def project_qk_layer1(
+    q: Tensor,
+    k: Tensor,
+    spec: FusableMLPSpec,
+    gqa_mod_layout: bool = True
+) -> tuple[Tensor, Tensor]:
+    if is_shape(k, 'b n d'):
+        k = rearrange(k, 'b n d -> b 1 n d')
+
+    batch, heads, _, dim = shape(q, 'b h n d')
+    _, kv_heads, _, _ = shape(k, 'b hkv nk d', b = batch, d = dim)
+    assert dim == spec.dim_in, f'learned distance MLP expects dim {spec.dim_in}, got {dim}'
+
+    w1 = spec.w1.to(dtype = q.dtype)
+    b1 = spec.b1.to(dtype = q.dtype) if exists(spec.b1) else None
+
+    if not spec.per_head:
+        w1_2d = w1[0] if w1.ndim == 3 else w1
+        b1_1d = (b1[0] if b1.ndim == 2 else b1) if exists(b1) else None
+        if has_forward_ad(q, k, w1_2d, b1_1d):
+            w1_t = w1_2d.mT
+            q_proj = torch.matmul(q, w1_t) + (b1_1d if exists(b1_1d) else 0.)
+            k_proj = torch.matmul(k, w1_t)
+        else:
+            q_proj = F.linear(q, w1_2d, b1_1d)
+            k_proj = F.linear(k, w1_2d, None)
+        return q_proj, k_proj
+
+    assert w1.shape[0] == heads, f'per-head MLP expects {w1.shape[0]} heads, got {heads}'
+    q_proj = einsum(q, w1, 'b h i d, h m d -> b h i m')
+    if exists(b1):
+        q_proj = q_proj + rearrange(b1, 'h m -> 1 h 1 m')
+
+    if kv_heads < heads:
+        groups = heads // kv_heads
+        pattern = 'b hkv j d -> b (g hkv) j d' if gqa_mod_layout else 'b hkv j d -> b (hkv g) j d'
+        k_exp = repeat(k, pattern, g = groups)
+    else:
+        k_exp = k
+
+    k_proj = einsum(k_exp, w1, 'b h j d, h m d -> b h j m')
+    return q_proj, k_proj
+
+def pack_mlp_rest(
+    spec: FusableMLPSpec,
+    device: torch.device
+) -> tuple[Tensor, Tensor, tuple[tuple[int, int, int, int, int], ...]]:
+    h_mlp = spec.w1.shape[0] if spec.per_head else 1
+    w_chunks, b_chunks, layout = [], [], []
+    w_off = b_off = 0
+    num_rest = len(spec.rest_weights)
+
+    for idx, (w, b) in enumerate(zip(spec.rest_weights, spec.rest_biases)):
+        in_dim = spec.hidden_dims[idx]
+        out_dim = spec.hidden_dims[idx + 1] if idx < num_rest - 1 else 1
+        act_id = spec.act_ids[idx + 1] if idx < num_rest - 1 else -1
+
+        w_f32 = rearrange(w.float(), 'o i -> 1 o i') if (not spec.per_head and w.ndim == 2) else w.float()
+        w_chunks.append(w_f32.mT.reshape(h_mlp, in_dim * out_dim))
+
+        if exists(b):
+            b_f32 = rearrange(b.float(), 'o -> 1 o') if (not spec.per_head and b.ndim == 1) else b.float()
+            b_chunks.append(b_f32.reshape(h_mlp, out_dim))
+        else:
+            b_chunks.append(torch.zeros((h_mlp, out_dim), device = device, dtype = torch.float32))
+
+        layout.append((in_dim, out_dim, w_off, b_off, act_id))
+        w_off += in_dim * out_dim
+        b_off += out_dim
+
+    return torch.cat(w_chunks, dim = -1), torch.cat(b_chunks, dim = -1), tuple(layout)
+
+def build_mlp_meta_tensor(
+    act0: int,
+    rest_layout: tuple[tuple[int, int, int, int, int], ...],
+    device: torch.device
+) -> Tensor:
+    rows = [(0, rest_layout[0][0], 0, 0, act0), *rest_layout]
+    return torch.tensor(rows, dtype = torch.int32, device = device).contiguous()
 
 @dataclass(frozen = True)
 class LucidDecodePlan:
@@ -124,8 +250,92 @@ def tensor_meta(tensor: Tensor | None) -> tuple[torch.Size, torch.dtype] | None:
 def pos_emb_buffers(pos_tensors: tuple[Tensor | None, ...], dummy_f32: Tensor) -> tuple[Tensor, ...]:
     return tuple(default(t, dummy_f32) for t in pos_tensors)
 
+def add_optional(a: Tensor | None, b: Tensor | None) -> Tensor | None:
+    if not exists(a):
+        return b
+    return a + b if exists(b) else a
+
+def detach_optional(t: Tensor | None) -> Tensor | None:
+    return t.detach() if exists(t) else None
+
+def has_forward_ad(*tensors) -> bool:
+    return any(
+        exists(t) and torch.is_tensor(t) and (
+            exists(torch.autograd.forward_ad.unpack_dual(t).tangent)
+            or torch._C._functorch.is_functorch_wrapped_tensor(t)
+        )
+        for t in tensors
+    )
+
 def needs_autograd(*tensors) -> bool:
-    return torch.is_grad_enabled() and any(exists(t) and t.requires_grad for t in tensors)
+    return has_forward_ad(*tensors) or (
+        torch.is_grad_enabled() and any(exists(t) and torch.is_tensor(t) and t.requires_grad for t in tensors)
+    )
+
+def needs_higher_order(*tensors) -> bool:
+    return torch.is_grad_enabled() or has_forward_ad(*tensors)
+
+def unwrap_primal(t: Tensor) -> Tensor:
+    primal, _ = torch.autograd.forward_ad.unpack_dual(t.detach())
+    while torch._C._functorch.is_functorch_wrapped_tensor(primal):
+        primal = torch._C._functorch.get_unwrapped(primal)
+    return primal
+
+def unwrap_optional_primal(t: Tensor | None) -> Tensor | None:
+    return unwrap_primal(t) if exists(t) else None
+
+@contextmanager
+def raw_kernel_context():
+    with torch.no_grad(), torch._C._DisableFuncTorch():
+        yield
+
+def _splice_active(fn: Callable, primals: tuple[Tensor | None, ...], active_idx: list[int]) -> Callable:
+    def wrapped(*args):
+        full = list(primals)
+        for idx, val in zip(active_idx, args):
+            # clone avoids functorch ADInterpreters level assert when saving raw vjp leaves under jvp
+            full[idx] = val.clone()
+        return fn(*full)
+    return wrapped
+
+def eval_vjp(
+    fn: Callable,
+    primals: tuple[Tensor | None, ...],
+    grad_out: Tensor,
+    needs_grad: tuple[bool, ...]
+) -> tuple[Tensor | None, ...]:
+    active_idx = [i for i, (p, need) in enumerate(zip(primals, needs_grad)) if need and exists(p)]
+    if not active_idx:
+        return (None,) * len(primals)
+
+    _, vjp_fn = torch.func.vjp(_splice_active(fn, primals, active_idx), *(primals[i] for i in active_idx))
+    out: list[Tensor | None] = [None] * len(primals)
+    for idx, g in zip(active_idx, vjp_fn(grad_out)):
+        out[idx] = g
+    return tuple(out)
+
+def eval_jvp_via_vjp(
+    fn: Callable,
+    primals: tuple[Tensor | None, ...],
+    tangents: tuple[Tensor | None, ...],
+    out_like: Tensor
+) -> Tensor:
+    active_idx = [i for i, (p, t) in enumerate(zip(primals, tangents)) if exists(p) and exists(t)]
+    if not active_idx:
+        return torch.zeros_like(out_like)
+
+    wrapped = _splice_active(fn, primals, active_idx)
+    active_primals = tuple(primals[i] for i in active_idx)
+    active_tangents = tuple(tangents[i] for i in active_idx)
+
+    def vjp_dot(g):
+        _, vjp_fn = torch.func.vjp(wrapped, *active_primals)
+        terms = [(gr * t).sum() for gr, t in zip(vjp_fn(g), active_tangents) if exists(gr)]
+        return sum(terms) if terms else (g.sum() * 0.)
+
+    g_zero = torch.zeros_like(out_like)
+    _, vjp_g = torch.func.vjp(vjp_dot, g_zero)
+    return vjp_g(torch.ones((), device = g_zero.device, dtype = g_zero.dtype))[0]
 
 @lru_cache(maxsize = 16)
 def _cached_dummy_buffers(device_type: str, device_index: int | None) -> tuple[Tensor, Tensor]:
@@ -141,8 +351,11 @@ def zero_output_with_grad(out_shape: tuple[int, ...], dtype: torch.dtype, device
     if not needs_autograd(*tensors):
         return out
 
-    zero = sum(t.sum() * 0. for t in tensors if exists(t) and t.requires_grad)
-    return out + zero.to(dtype)
+    active = [t for t in tensors if exists(t) and torch.is_tensor(t) and (t.requires_grad or has_forward_ad(t))]
+    if not active:
+        return out
+    zero = sum(t.sum().to(dtype) * 0. for t in active)
+    return out + zero
 
 def broadcast_strides_4d(tensor: Tensor) -> tuple[int, int, int]:
     b, h, q, k = shape(tensor, 'b h q k')
@@ -158,10 +371,190 @@ def restore_curv_grad(partials_f32: Tensor, curv_per_head: bool, meta: tuple[tor
         grad = grad.sum()
     return restore_grad(grad, meta)
 
-def compute_sink_grad(sink_f32: Tensor, lse: Tensor, delta_vec: Tensor, sink_per_query: bool, sink_dtype: torch.dtype) -> Tensor:
+def _sink_prob_and_sign(
+    sink_f32: Tensor,
+    lse: Tensor,
+    sink_per_query: bool,
+    cog_mode: int,
+    cog_mask_bool: Tensor | None
+) -> tuple[Tensor, Tensor | float]:
     sink_view = sink_f32 if sink_per_query else rearrange(sink_f32, 'h -> 1 h 1')
-    grad_sink = -torch.exp2(sink_view * LOG2E - lse) * delta_vec
+    if cog_mode == COG_MODE_NONE:
+        return torch.exp2(sink_view * LOG2E - lse), 1.0
+
+    mask_view = rearrange(cog_mask_bool, 'h -> 1 h 1') if cog_mode == COG_MODE_PER_HEAD else None
+    sink_sign, sink_eff = split_cog_sign_mag(sink_view, mask_view)
+    return torch.exp2(sink_eff * LOG2E - lse), sink_sign
+
+def compute_sink_grad(
+    sink_f32: Tensor,
+    lse: Tensor,
+    delta_vec: Tensor,
+    sink_per_query: bool,
+    sink_dtype: torch.dtype,
+    cog_mode: int = COG_MODE_NONE,
+    cog_mask_bool: Tensor | None = None
+) -> Tensor:
+    p_sink, sink_sign = _sink_prob_and_sign(sink_f32, lse, sink_per_query, cog_mode, cog_mask_bool)
+    grad_sink = -sink_sign * p_sink * delta_vec
     return (grad_sink if sink_per_query else grad_sink.sum(dim = (0, 2))).to(sink_dtype)
+
+def compute_sink_mu(
+    sink_f32: Tensor | None,
+    t_sink: Tensor | None,
+    lse: Tensor,
+    sink_per_query: bool,
+    cog_mode: int = COG_MODE_NONE,
+    cog_mask_bool: Tensor | None = None
+) -> Tensor | None:
+    if not exists(sink_f32) or not exists(t_sink):
+        return None
+
+    p_sink, sink_sign = _sink_prob_and_sign(sink_f32, lse, sink_per_query, cog_mode, cog_mask_bool)
+    t_view = t_sink.float() if sink_per_query else rearrange(t_sink.float(), 'h -> 1 h 1')
+    return p_sink * sink_sign * t_view
+
+def compute_sink_hvp(
+    sink_f32: Tensor,
+    t_sink: Tensor | None,
+    lse: Tensor,
+    mu: Tensor,
+    delta_vec: Tensor,
+    tau_vec: Tensor,
+    sink_per_query: bool,
+    sink_dtype: torch.dtype,
+    cog_mode: int = COG_MODE_NONE,
+    cog_mask_bool: Tensor | None = None
+) -> Tensor:
+    p_sink, sink_sign = _sink_prob_and_sign(sink_f32, lse, sink_per_query, cog_mode, cog_mask_bool)
+    t_eff = (sink_sign * (t_sink.float() if sink_per_query else rearrange(t_sink.float(), 'h -> 1 h 1'))) if exists(t_sink) else 0.0
+    grad_sink = -sink_sign * p_sink * ((t_eff - mu) * delta_vec + tau_vec)
+    return (grad_sink if sink_per_query else grad_sink.sum(dim = (0, 2))).to(sink_dtype)
+
+# cog signed attention
+
+def split_cog_sign_mag(tensor: Tensor, cog_mask: Tensor | None = None) -> tuple[Tensor, Tensor]:
+    if not exists(cog_mask):
+        return tensor.sign(), tensor.abs()
+    return torch.where(cog_mask, tensor.sign(), tensor.new_ones(())), torch.where(cog_mask, tensor.abs(), tensor)
+
+def _is_head_index(val) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+def _resolve_cog_indices(indices, heads: int | None) -> tuple[bool, Tensor | None]:
+    if len(indices) == 0:
+        return False, None
+
+    assert exists(heads), 'heads must be specified when cog_signed is head indices'
+    seen = set()
+    for idx in indices:
+        assert _is_head_index(idx), f'cog_signed index must be int, got {type(idx)}'
+        assert 0 <= idx < heads, f'cog_signed head index {idx} out of range for heads = {heads}'
+        assert idx not in seen, 'duplicate indices in cog_signed; pass booleans like [True, False, ...] for a per-head mask'
+        seen.add(idx)
+
+    if len(seen) == heads:
+        return True, None
+
+    mask = torch.zeros(heads, dtype = torch.bool)
+    mask[sorted(seen)] = True
+    return True, mask
+
+def has_cog_signed(cog_signed: CogSignedSpec) -> bool:
+    if not exists(cog_signed) or isinstance(cog_signed, bool):
+        return bool(cog_signed)
+    if isinstance(cog_signed, int):
+        return cog_signed != 0
+    if torch.is_tensor(cog_signed):
+        return cog_signed.numel() > 0 and (bool(cog_signed.any().item()) if cog_signed.device.type == 'cpu' else True)
+    if isinstance(cog_signed, (set, frozenset)):
+        return len(cog_signed) > 0
+    if isinstance(cog_signed, Sequence) and not isinstance(cog_signed, (str, bytes)):
+        return len(cog_signed) > 0 and (any(cog_signed) if all(isinstance(x, bool) for x in cog_signed) else True)
+    return True
+
+def resolve_cog_signed_spec(cog_signed: CogSignedSpec, heads: int | None = None) -> tuple[bool, Tensor | None]:
+    if not exists(cog_signed) or cog_signed is False:
+        return False, None
+
+    if cog_signed is True:
+        return True, None
+
+    if _is_head_index(cog_signed):
+        assert cog_signed >= 0, f'cog_signed head count must be non-negative, got {cog_signed}'
+        if cog_signed == 0:
+            return False, None
+        assert exists(heads), 'heads must be specified when cog_signed is an integer head count'
+        assert cog_signed <= heads, f'cog_signed head count {cog_signed} exceeds heads {heads}'
+        if cog_signed == heads:
+            return True, None
+        mask = torch.zeros(heads, dtype = torch.bool)
+        mask[:cog_signed] = True
+        return True, mask
+
+    if torch.is_tensor(cog_signed):
+        assert cog_signed.dtype == torch.bool and cog_signed.ndim == 1, (
+            f'cog_signed tensor must be a 1D bool mask, got shape {tuple(cog_signed.shape)} and dtype {cog_signed.dtype}'
+        )
+        if exists(heads):
+            assert cog_signed.shape[0] == heads, f'cog_signed mask length {cog_signed.shape[0]} != heads {heads}'
+        if cog_signed.numel() == 0:
+            return False, None
+        if cog_signed.device.type == 'cpu':
+            if not bool(cog_signed.any().item()):
+                return False, None
+            if bool(cog_signed.all().item()):
+                return True, None
+        return True, cog_signed
+
+    if isinstance(cog_signed, (set, frozenset)):
+        return _resolve_cog_indices(cog_signed, heads)
+
+    if isinstance(cog_signed, Sequence) and not isinstance(cog_signed, (str, bytes)):
+        if len(cog_signed) == 0:
+            return False, None
+        if all(isinstance(x, bool) for x in cog_signed):
+            if exists(heads):
+                assert len(cog_signed) == heads, f'cog_signed bool mask length {len(cog_signed)} != heads {heads}'
+            if not any(cog_signed):
+                return False, None
+            if all(cog_signed):
+                return True, None
+            return True, torch.tensor(list(cog_signed), dtype = torch.bool)
+        return _resolve_cog_indices(cog_signed, heads)
+
+    raise AssertionError(
+        'cog_signed must be a bool, int (first k heads), Sequence[bool] (per-head mask), '
+        'Sequence[int] / set[int] (head indices), or 1D bool Tensor'
+    )
+
+def prepare_cog_signed(
+    cog_signed: CogSignedSpec,
+    heads: int,
+    device: torch.device,
+    *,
+    finalize: Callable[[Tensor], Tensor] | None = None
+) -> PreparedCogSigned:
+    enabled, mask_bool = resolve_cog_signed_spec(cog_signed, heads = heads)
+    if not enabled:
+        return PreparedCogSigned()
+    if not exists(mask_bool):
+        return PreparedCogSigned(cog_mode = COG_MODE_ALL)
+
+    with raw_kernel_context():
+        mask_bool = unwrap_primal(mask_bool).to(device)
+        fin = finalize if exists(finalize) else to_contiguous
+        mask_u8 = fin(mask_bool.to(torch.uint8))
+    return PreparedCogSigned(cog_mode = COG_MODE_PER_HEAD, mask_u8 = mask_u8, mask_bool = mask_bool)
+
+def is_valid_cog_signed(cog_signed: CogSignedSpec, heads: int, device: torch.device) -> bool:
+    try:
+        enabled, mask_bool = resolve_cog_signed_spec(cog_signed, heads = heads)
+    except AssertionError:
+        return False
+    if not enabled or not exists(mask_bool):
+        return True
+    return mask_bool.device in (device, torch.device('cpu'))
 
 # mask, bias, sink, and talking heads normalization
 
@@ -218,23 +611,26 @@ def normalize_flash_mask(
     causal: bool = False,
     window_size: int = 0
 ) -> tuple[Tensor | None, bool, tuple[int, int, int], Tensor | None]:
-    key_m4 = to_4d_bool_mask(key_mask, batch, heads, q_len, k_len, device, is_key_mask = True) if exists(key_mask) else None
-    attn_m4 = to_4d_bool_mask(attn_mask, batch, heads, q_len, k_len, device) if exists(attn_mask) else None
-    m4 = and_masks((key_m4, attn_m4))
+    with raw_kernel_context():
+        key_mask = unwrap_optional_primal(key_mask)
+        attn_mask = unwrap_optional_primal(attn_mask)
+        key_m4 = to_4d_bool_mask(key_mask, batch, heads, q_len, k_len, device, is_key_mask = True) if exists(key_mask) else None
+        attn_m4 = to_4d_bool_mask(attn_mask, batch, heads, q_len, k_len, device) if exists(attn_mask) else None
+        m4 = and_masks((key_m4, attn_m4))
 
-    if not exists(m4):
-        return None, False, (0, 0, 0), None
+        if not exists(m4):
+            return None, False, (0, 0, 0), None
 
-    mb, mh, mq, _ = shape(m4, 'mb mh mq mk')
+        mb, mh, mq, _ = shape(m4, 'mb mh mq mk')
 
-    if mh == 1 and mq == 1:
-        km = rearrange(m4, 'b 1 1 j -> b j')
-        if mb == 1 and batch > 1:
-            km = repeat(km, '1 j -> b j', b = batch)
-        return km.to(torch.uint8).contiguous(), False, (0, 0, 0), None
+        if mh == 1 and mq == 1:
+            km = rearrange(m4, 'b 1 1 j -> b j')
+            if mb == 1 and batch > 1:
+                km = repeat(km, '1 j -> b j', b = batch)
+            return km.to(torch.uint8).contiguous(), False, (0, 0, 0), None
 
-    row_alive = compute_row_alive(m4, q_len, k_len, causal, window_size) if mh > 1 else None
-    return m4.to(torch.uint8).contiguous(), True, broadcast_strides_4d(m4), row_alive
+        row_alive = compute_row_alive(m4, q_len, k_len, causal, window_size) if mh > 1 else None
+        return m4.to(torch.uint8).contiguous(), True, broadcast_strides_4d(m4), row_alive
 
 def normalize_attn_bias(
     attn_bias: Tensor | None,
@@ -364,13 +760,15 @@ def prepare_score_mode(
         )
         fin = finalize if exists(finalize) else to_contiguous
         per_head = minkowski_curvature.ndim == 1 and minkowski_curvature.shape[0] == heads and heads > 1
-        curv_f32 = fin(minkowski_curvature.detach().float().reshape(-1))
+        curv_meta = tensor_meta(minkowski_curvature)
+        with raw_kernel_context():
+            curv_f32 = fin(unwrap_primal(minkowski_curvature).float().reshape(-1))
         return PreparedScoreMode(
             score_mode = score_mode,
             curv_scalar = 0.0,
             curv_f32 = curv_f32,
             curv_per_head = per_head,
-            curv_meta = tensor_meta(minkowski_curvature)
+            curv_meta = curv_meta
         )
 
     assert isinstance(minkowski_curvature, (int, float)) and not isinstance(minkowski_curvature, bool), (
@@ -413,33 +811,36 @@ def build_rotary_cos_sin(
     invert_scale: bool = False, prefix_pad: int = 0, finalize: Callable[[Tensor], Tensor] | None = None
 ) -> tuple[Tensor, Tensor, int, bool]:
     freqs, scale = unpack_rotary_pair(emb)
-    freqs = normalize_freqs_3d(freqs, batch, device)
     assert not freqs.requires_grad, 'rotary freqs must not require grad'
-
-    _, freqs_len, rot_dim = shape(freqs, 'b n d')
-    assert divisible_by(rot_dim, 2) and rot_dim <= dim_qk, f'invalid rotary dim {rot_dim} for dim_qk={dim_qk}'
-    assert seq_len == 0 or freqs_len >= seq_len, f'rotary freqs len {freqs_len} < seq_len {seq_len}'
-
-    half_freqs = slice_right_at_dim(freqs, seq_len, dim = -2)[..., ::2].float()
-
     if torch.is_tensor(scale):
         assert not scale.requires_grad, 'rotary xpos scale must not require grad'
-        scale = slice_right_at_dim(normalize_freqs_3d(scale, batch, device), seq_len, dim = -2)[..., ::2].float()
-        scale = scale.reciprocal() if invert_scale else scale
-    else:
-        scale = (float(scale) ** -1.) if invert_scale else float(scale)
 
-    cos = pad_right_at_dim_to(half_freqs.cos() * scale, dim_qk_pad // 2, value = 1.)
-    sin = pad_right_at_dim_to(half_freqs.sin() * scale, dim_qk_pad // 2, value = 0.)
+    with raw_kernel_context():
+        freqs = normalize_freqs_3d(unwrap_primal(freqs), batch, device)
 
-    if prefix_pad > 0:
-        cos = pad_left_at_dim(cos, prefix_pad, dim = -2, value = 1.)
-        sin = pad_left_at_dim(sin, prefix_pad, dim = -2, value = 0.)
+        _, freqs_len, rot_dim = shape(freqs, 'b n d')
+        assert divisible_by(rot_dim, 2) and rot_dim <= dim_qk, f'invalid rotary dim {rot_dim} for dim_qk={dim_qk}'
+        assert seq_len == 0 or freqs_len >= seq_len, f'rotary freqs len {freqs_len} < seq_len {seq_len}'
 
-    fin = finalize if exists(finalize) else to_contiguous
-    is_batched = size(cos, '[b] n m') > 1
-    stride_b = (seq_len + prefix_pad) * (dim_qk_pad // 2) if is_batched else 0
-    return fin(cos), fin(sin), stride_b, is_batched
+        half_freqs = slice_right_at_dim(freqs, seq_len, dim = -2)[..., ::2].float()
+
+        if torch.is_tensor(scale):
+            scale = slice_right_at_dim(normalize_freqs_3d(unwrap_primal(scale), batch, device), seq_len, dim = -2)[..., ::2].float()
+            scale = scale.reciprocal() if invert_scale else scale
+        else:
+            scale = (float(scale) ** -1.) if invert_scale else float(scale)
+
+        cos = pad_right_at_dim_to(half_freqs.cos() * scale, dim_qk_pad // 2, value = 1.)
+        sin = pad_right_at_dim_to(half_freqs.sin() * scale, dim_qk_pad // 2, value = 0.)
+
+        if prefix_pad > 0:
+            cos = pad_left_at_dim(cos, prefix_pad, dim = -2, value = 1.)
+            sin = pad_left_at_dim(sin, prefix_pad, dim = -2, value = 0.)
+
+        fin = finalize if exists(finalize) else to_contiguous
+        is_batched = size(cos, '[b] n m') > 1
+        stride_b = (seq_len + prefix_pad) * (dim_qk_pad // 2) if is_batched else 0
+        return fin(cos), fin(sin), stride_b, is_batched
 
 def prepare_pos_emb(
     rotary_pos_emb, context_rotary_pos_emb, polar_pos_emb, rel_proj_pos_bias,
@@ -472,28 +873,31 @@ def prepare_pos_emb(
             invert_scale = True, prefix_pad = prefix_kv, finalize = fin
         )
     elif has_pope:
-        freqs = normalize_freqs_3d(polar_freqs, batch, device)
-        assert not freqs.requires_grad, 'polar freqs must not require grad'
+        assert not polar_freqs.requires_grad, 'polar freqs must not require grad'
+        with raw_kernel_context():
+            freqs = normalize_freqs_3d(unwrap_primal(polar_freqs), batch, device)
 
-        freqs_batch, freqs_len, freqs_dim = shape(freqs, 'b n d')
-        seq_k = k_len - prefix_kv
-        assert freqs_dim == dim_qk, f'polar freqs dim {freqs_dim} != dim_qk {dim_qk}'
-        assert freqs_len >= q_len and (seq_k == 0 or freqs_len >= seq_k), f'polar freqs len {freqs_len} too short'
+            freqs_batch, freqs_len, freqs_dim = shape(freqs, 'b n d')
+            seq_k = k_len - prefix_kv
+            assert freqs_dim == dim_qk, f'polar freqs dim {freqs_dim} != dim_qk {dim_qk}'
+            assert freqs_len >= q_len and (seq_k == 0 or freqs_len >= seq_k), f'polar freqs len {freqs_len} too short'
 
-        pos_q0 = fin(slice_right_at_dim(freqs, q_len, dim = -2).float())
-        k_freqs = slice_right_at_dim(freqs, seq_k, dim = -2).float()
-        pos_k0 = fin(pad_left_at_dim(k_freqs, prefix_kv, dim = -2, value = 0.) if prefix_kv > 0 else k_freqs)
+            pos_q0 = fin(slice_right_at_dim(freqs, q_len, dim = -2).float())
+            k_freqs = slice_right_at_dim(freqs, seq_k, dim = -2).float()
+            pos_k0 = fin(pad_left_at_dim(k_freqs, prefix_kv, dim = -2, value = 0.) if prefix_kv > 0 else k_freqs)
 
-        q_batched = k_batched = freqs_batch > 1
-        pos_q_sb = q_len * dim_qk if q_batched else 0
-        pos_k_sb = k_len * dim_qk if k_batched else 0
+            q_batched = k_batched = freqs_batch > 1
+            pos_q_sb = q_len * dim_qk if q_batched else 0
+            pos_k_sb = k_len * dim_qk if k_batched else 0
 
         if exists(polar_bias):
             assert polar_bias.device == device and polar_bias.is_floating_point(), f'polar bias must be float on {device}'
             pope_bias_meta = tensor_meta(polar_bias)
-            bias_2d = rearrange(polar_bias, 'h 1 d -> h d') if is_shape(polar_bias, 'h 1 d') else polar_bias
-            shape(bias_2d, 'h d', h = heads, d = dim_qk)
-            pos_q1 = fin(bias_2d.detach().float())
+            with raw_kernel_context():
+                bias_raw = unwrap_primal(polar_bias)
+                bias_2d = rearrange(bias_raw, 'h 1 d -> h d') if is_shape(bias_raw, 'h 1 d') else bias_raw
+                shape(bias_2d, 'h d', h = heads, d = dim_qk)
+                pos_q1 = fin(bias_2d.float())
 
     if has_rel_proj:
         assert rel_w.device == device and rel_bank.device == device, f'rel_proj_pos_bias must be on {device}'
@@ -504,8 +908,10 @@ def prepare_pos_emb(
         assert num_basis >= 1 and max_dist >= 1
 
         rel_w_meta, rel_bank_meta = tensor_meta(rel_w), tensor_meta(rel_bank)
-        rel_w_f32 = fin((rearrange(rel_w, 'b h n r -> b h r n') if transpose_rel_w else rel_w).detach().float())
-        rel_bank_f32 = fin(rel_bank.detach().float())
+        with raw_kernel_context():
+            rw_raw = unwrap_primal(rel_w)
+            rel_w_f32 = fin((rearrange(rw_raw, 'b h n r -> b h r n') if transpose_rel_w else rw_raw).float())
+            rel_bank_f32 = fin(unwrap_primal(rel_bank).float())
 
     return PreparedPosEmb(
         tensors = (pos_q0, pos_q1, pos_k0, pos_k1, rel_w_f32, rel_bank_f32),
@@ -678,6 +1084,7 @@ def check_flash_shapes(
     minkowski_curvature: float | Tensor | None = None,
     minkowski_geodesic: bool = False,
     minkowski_antipodal: bool = False,
+    cog_signed: CogSignedSpec = False,
     rotary_pos_emb = None,
     context_rotary_pos_emb = None,
     polar_pos_emb = None,
@@ -695,6 +1102,9 @@ def check_flash_shapes(
     batch, heads, q_len, dim_qk = shape(q, 'b h n d')
 
     if not is_valid_minkowski_curvature(minkowski_curvature, heads, q.device):
+        return None
+
+    if not is_valid_cog_signed(cog_signed, heads, q.device):
         return None
 
     if is_shape(k, 'b nk d'):

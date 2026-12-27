@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import torch
@@ -10,8 +10,11 @@ from einops import rearrange
 from torch_einops_utils import cast_tensor
 from torch_einops_utils.shape import shape, size, exists, default, divisible_by
 
-from x_transformers.flash_utils import (
+from x_transformers.attend.flash_utils import (
+    COG_MODE_NONE,
+    CogSignedSpec,
     LOG2E,
+    PreparedCogSigned,
     PreparedPosEmb,
     PreparedScoreMode,
     SCORE_MODE_DOT,
@@ -19,25 +22,34 @@ from x_transformers.flash_utils import (
     DIST_MODE_ANTIPODAL_MINKOWSKI,
     default_score_scale,
     is_minkowski_score_mode,
+    add_optional,
     apply_pos_emb_fallback,
     ceil_div,
     check_flash_shapes,
     check_lucid_shapes,
     compute_sink_grad,
+    detach_optional,
     dummy_buffers,
+    eval_jvp_via_vjp,
+    eval_vjp,
     needs_autograd,
+    needs_higher_order,
     normalize_flash_mask,
     normalize_sink,
     normalize_talking_heads,
     pos_emb_buffers,
+    prepare_cog_signed,
     prepare_lucid_decode,
     prepare_pos_emb,
     prepare_score_mode,
+    raw_kernel_context,
     restore_curv_grad,
     restore_grad,
     round_up_multiple,
     tensor_meta,
     unpack_polar_pair,
+    unwrap_optional_primal,
+    unwrap_primal,
     validate_flash_qkv,
     zero_output_with_grad
 )
@@ -98,6 +110,7 @@ class FlashSpec:
     score_mode: int = SCORE_MODE_DOT
     curv_is_tensor: bool = False
     curv_per_head: bool = False
+    cog_mode: int = COG_MODE_NONE
 
 @dataclass(frozen = True)
 class TalkingHeadsSpec(FlashSpec):
@@ -152,6 +165,8 @@ def msl_bool(flag: bool) -> str:
 
 def ensure_aligned(tensor: Tensor) -> Tensor:
     tensor = tensor.contiguous()
+    if torch._C._functorch.is_functorch_wrapped_tensor(tensor):
+        return tensor
     return tensor if (tensor.data_ptr() % 16) == 0 else tensor.clone()
 
 def is_mps_flash_available() -> bool:
@@ -190,6 +205,7 @@ def can_use_mps_flash(
     minkowski_curvature: float | Tensor | None = None,
     minkowski_geodesic: bool = False,
     minkowski_antipodal: bool = False,
+    cog_signed: CogSignedSpec = False,
     rotary_pos_emb = None,
     context_rotary_pos_emb = None,
     polar_pos_emb = None,
@@ -215,6 +231,7 @@ def can_use_mps_flash(
         minkowski_curvature = minkowski_curvature,
         minkowski_geodesic = minkowski_geodesic,
         minkowski_antipodal = minkowski_antipodal,
+        cog_signed = cog_signed,
         rotary_pos_emb = rotary_pos_emb,
         context_rotary_pos_emb = context_rotary_pos_emb,
         polar_pos_emb = polar_pos_emb,
@@ -356,6 +373,7 @@ constant constexpr uint SCORE_MODE     = {spec.score_mode};
 constant constexpr bool HAS_MINKOWSKI  = (SCORE_MODE == 2u) || (SCORE_MODE == 4u) || (SCORE_MODE == 5u);
 constant constexpr bool CURV_IS_TENSOR = {msl_bool(spec.curv_is_tensor)};
 constant constexpr bool CURV_PER_HEAD  = {msl_bool(spec.curv_per_head)};
+constant constexpr uint COG_MODE       = {spec.cog_mode};
 #define USE_POPE {int(spec.has_pope)}
 
 template <bool IS_V> struct Dim {{
@@ -1152,6 +1170,27 @@ inline void rescale_acc_rows(
 
 // score, probability, and bounds helpers
 
+inline float cog_sign_f(float x) {{
+    return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f);
+}}
+
+inline bool is_head_cog(uint h, device const uchar* cog_mask) {{
+    return (COG_MODE == 1u) || ((COG_MODE == 2u) && (cog_mask[h] != 0));
+}}
+
+inline float cog_mag(float sc, bool is_cog) {{
+    return is_cog ? fabs(sc) : sc;
+}}
+
+inline float cog_signed_prob(float sc, float lse, bool is_cog) {{
+    float p = fast::exp2(cog_mag(sc, is_cog) - lse);
+    return is_cog ? (cog_sign_f(sc) * p) : p;
+}}
+
+inline float cog_ds(float p_sec2, float dp, float delta, bool is_cog) {{
+    return is_cog ? fma(fabs(p_sec2), dp, -p_sec2 * delta) : (p_sec2 * (dp - delta));
+}}
+
 inline float score_log2(float raw, float score_scale, float softclamp, float inv_softclamp, float bias = 0.0f) {{
     float scaled = raw * score_scale;
     if (HAS_REL_PROJ) scaled += bias;
@@ -1159,19 +1198,26 @@ inline float score_log2(float raw, float score_scale, float softclamp, float inv
     return HAS_REL_PROJ ? (scaled * LOG2E_F) : scaled;
 }}
 
-inline float prob_and_sec2(float raw, float lse, float score_scale, float softclamp, float inv_softclamp, thread float& sec2, float bias = 0.0f) {{
+inline float prob_and_sec2(
+    float raw, float lse, float score_scale, float softclamp, float inv_softclamp,
+    thread float& sec2, float bias = 0.0f, bool is_cog = false
+) {{
     if (HAS_SOFTCLAMP) {{
         float scaled = raw * score_scale + (HAS_REL_PROJ ? bias : 0.0f);
         float t = tanh(scaled * inv_softclamp);
         sec2 = 1.0f - t * t;
-        return fast::exp2(fma(softclamp * t, LOG2E_F, -lse));
+        float s = softclamp * t;
+        if (!is_cog) return fast::exp2(fma(s, LOG2E_F, -lse));
+        return cog_sign_f(s) * fast::exp2(fma(fabs(s), LOG2E_F, -lse));
     }}
     sec2 = 1.0f;
     if (HAS_REL_PROJ) {{
         float scaled = raw * score_scale + bias;
-        return fast::exp2(fma(scaled, LOG2E_F, -lse));
+        if (!is_cog) return fast::exp2(fma(scaled, LOG2E_F, -lse));
+        return cog_sign_f(scaled) * fast::exp2(fma(fabs(scaled), LOG2E_F, -lse));
     }}
-    return fast::exp2(fma(raw, score_scale, -lse));
+    if (!is_cog) return fast::exp2(fma(raw, score_scale, -lse));
+    return cog_signed_prob(raw * score_scale, lse, true);
 }}
 
 inline bool qk_in_bounds(int gq, int gk, int causal_offset, uint win) {{
@@ -1258,6 +1304,7 @@ kernel void flash_fwd(
     device const float* Q_sq [[buffer(13)]], device const float* K_sq [[buffer(14)]], device const float* curv_ptr [[buffer(15)]],
     constant ulong4& dims [[buffer(16)]], constant ulong4& mask_cfg [[buffer(17)]],
     constant ulong4& aux_cfg [[buffer(18)]], constant float4& f_cfg [[buffer(19)]],
+    device const uchar* cog_mask [[buffer(20)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
@@ -1314,10 +1361,12 @@ kernel void flash_fwd(
     const float curv = get_curv(curv_ptr, head_q, curv_scalar);
     const float a_sq = (SCORE_MODE != 0u && q_row < N_q) ? Q_sq[q_off + q_row] : 0.0f;
     const float u_q = HAS_MINKOWSKI ? sqrt(fma(curv, a_sq, 1.0f)) : 1.0f;
+    const bool head_cog = is_head_cog(head_q, cog_mask);
     float run_max = -INFINITY, run_sum = 0.0f;
 
     if (HAS_SINK && q_row < N_q) {{
-        run_max = (SINK_PER_QUERY ? sink[q_off + q_row] : sink[head_q]) * LOG2E_F;
+        float sink_val = SINK_PER_QUERY ? sink[q_off + q_row] : sink[head_q];
+        run_max = cog_mag(sink_val, head_cog) * LOG2E_F;
         run_sum = 1.0f;
     }}
 
@@ -1346,7 +1395,7 @@ kernel void flash_fwd(
         }}
 
         const bool interior = tile_interior((int)q_start, FWD_BO, k_start, FWD_BI, N_q, N_k, causal_offset, window_size);
-        const bool fast_path = interior && !HAS_SOFTCLAMP && !HAS_REL_PROJ && (SCORE_MODE == 0u);
+        const bool fast_path = interior && !HAS_SOFTCLAMP && !HAS_REL_PROJ && (SCORE_MODE == 0u) && !head_cog;
         float local_max = -INFINITY;
         float tile_scores[FWD_BT * 2];
 
@@ -1374,7 +1423,7 @@ kernel void flash_fwd(
                     float bias = eval_rel_proj(rel_w, rel_bank, q_off + q_row, (int)q_row, gk, causal_offset, rel_max_dist, prefix_kv);
                     float sc = score_log2(raw, score_scale, softclamp, inv_softclamp, bias);
                     tile_scores[t * 2u + e] = sc;
-                    local_max = max(local_max, sc);
+                    local_max = max(local_max, cog_mag(sc, head_cog));
                 }}
             }}
         }}
@@ -1409,8 +1458,8 @@ kernel void flash_fwd(
                 #pragma unroll
                 for (uint e = 0; e < 2u; ++e) {{
                     float sc = tile_scores[t * 2u + e];
-                    float prob = (sc > -INFINITY) ? fast::exp2(sc - run_max) : 0.0f;
-                    p_row[t * 8u + e] = T(prob);
+                    float prob = (sc > -INFINITY) ? fast::exp2(cog_mag(sc, head_cog) - run_max) : 0.0f;
+                    p_row[t * 8u + e] = T(head_cog ? (cog_sign_f(sc) * prob) : prob);
                     local_sum += prob;
                 }}
             }}
@@ -1462,6 +1511,7 @@ kernel void flash_bwd_dq(
     device const float* curv_ptr [[buffer(19)]], device float* d_curv_partials [[buffer(20)]],
     constant ulong4& dims [[buffer(21)]], constant ulong4& mask_cfg [[buffer(22)]],
     constant ulong4& aux_cfg [[buffer(23)]], constant float4& f_cfg [[buffer(24)]],
+    device const uchar* cog_mask [[buffer(25)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
@@ -1532,6 +1582,7 @@ kernel void flash_bwd_dq(
     const float curv = get_curv(curv_ptr, head_q, curv_scalar);
     const float a_sq = (SCORE_MODE != 0u && q_row < N_q) ? Q_sq[q_off + q_row] : 0.0f;
     const float u_q = HAS_MINKOWSKI ? sqrt(fma(curv, a_sq, 1.0f)) : 1.0f;
+    const bool head_cog = is_head_cog(head_q, cog_mask);
     float row_coef_local = 0.0f;
     float dcurv_local = 0.0f;
 
@@ -1584,8 +1635,8 @@ kernel void flash_bwd_dq(
                 float raw = eval_raw_score(dot, a_sq, u_q, b_sq, u_k, curv);
                 float sec2;
                 float bias = eval_rel_proj(rel_w, rel_bank, q_off + q_row, (int)q_row, gk, causal_offset, rel_max_dist, prefix_kv);
-                float prob = prob_and_sec2(raw, lse_i, score_scale, softclamp, inv_softclamp, sec2, bias);
-                float ds = prob * (dp_frag[t].thread_elements()[e] - delta_i) * sec2;
+                float prob = prob_and_sec2(raw, lse_i, score_scale, softclamp, inv_softclamp, sec2, bias, head_cog);
+                float ds = cog_ds(prob * sec2, dp_frag[t].thread_elements()[e], delta_i, head_cog);
                 float3 aw = eval_score_bwd_weights(dot, a_sq, u_q, b_sq, u_k, curv, do_dcurv);
                 p_row[t * 8u + e] = T(ds * aw.x);
                 ds_vals[t * 2u + e] = ds;
@@ -1667,6 +1718,7 @@ kernel void flash_bwd_dkv(
     device const float* Q_sq [[buffer(15)]], device const float* K_sq [[buffer(16)]], device const float* curv_ptr [[buffer(17)]],
     constant ulong4& dims [[buffer(18)]], constant ulong4& mask_cfg [[buffer(19)]],
     constant ulong4& aux_cfg [[buffer(20)]], constant float4& f_cfg [[buffer(21)]],
+    device const uchar* cog_mask [[buffer(22)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
@@ -1725,6 +1777,7 @@ kernel void flash_bwd_dkv(
         device const T* dO_ptr = dO + q_off * D_V;
         const float curv = get_curv(curv_ptr, head_q, curv_scalar);
         const float u_k = HAS_MINKOWSKI ? sqrt(fma(curv, b_sq, 1.0f)) : 1.0f;
+        const bool head_cog = is_head_cog(head_q, cog_mask);
         float col_coef_g = 0.0f;
 
         for (int q_start = q_bounds.x; q_start < q_bounds.y; q_start += DKV_BI) {{
@@ -1767,7 +1820,7 @@ kernel void flash_bwd_dkv(
                     );
                     float sec2;
                     float bias = eval_rel_proj(rel_w, rel_bank, q_off + (uint)gq, gq, (int)k_row, causal_offset, rel_max_dist, prefix_kv);
-                    float prob = prob_and_sec2(raw, smem_lse[c], score_scale, softclamp, inv_softclamp, sec2, bias);
+                    float prob = prob_and_sec2(raw, smem_lse[c], score_scale, softclamp, inv_softclamp, sec2, bias, head_cog);
                     p_row[t * 8u + e] = T(prob);
                     prob_sec2[t * 2u + e] = prob * sec2;
                 }}
@@ -1780,7 +1833,7 @@ kernel void flash_bwd_dkv(
                 #pragma unroll
                 for (uint e = 0; e < 2u; ++e) {{
                     uint c = t * 8u + coord.y + e;
-                    float ds = prob_sec2[t * 2u + e] * (dp_frag[t].thread_elements()[e] - smem_delta[c]);
+                    float ds = cog_ds(prob_sec2[t * 2u + e], dp_frag[t].thread_elements()[e], smem_delta[c], head_cog);
                     float3 aw = eval_score_bwd_weights(s_frag[t].thread_elements()[e], b_sq, u_k, smem_q_sq[c], smem_u_q[c], curv, false);
                     p_row[t * 8u + e] = T(ds * aw.x);
                     if (SCORE_MODE == 1u) col_coef_g += ds;
@@ -1818,6 +1871,7 @@ kernel void flash_bwd_dv(
     device const float* Q_sq [[buffer(12)]], device const float* K_sq [[buffer(13)]], device const float* curv_ptr [[buffer(14)]],
     constant ulong4& dims [[buffer(15)]], constant ulong4& mask_cfg [[buffer(16)]],
     constant ulong4& aux_cfg [[buffer(17)]], constant float4& f_cfg [[buffer(18)]],
+    device const uchar* cog_mask [[buffer(19)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
@@ -1878,6 +1932,7 @@ kernel void flash_bwd_dv(
         device const float* q_pos1 = q_pos1_ptr(pos_q1, batch_idx, head_q, N_q);
         const float curv = get_curv(curv_ptr, head_q, curv_scalar);
         const float u_k = HAS_MINKOWSKI ? sqrt(fma(curv, b_sq, 1.0f)) : 1.0f;
+        const bool head_cog = is_head_cog(head_q, cog_mask);
 
         for (int q_start = q_bounds.x; q_start < q_bounds.y; q_start += DKV_BI) {{
             if (tid < DKV_BI) {{
@@ -1920,7 +1975,7 @@ kernel void flash_bwd_dv(
                     );
                     float sec2;
                     float bias = eval_rel_proj(rel_w, rel_bank, q_off + (uint)gq, gq, (int)k_row, causal_offset, rel_max_dist, prefix_kv);
-                    float prob = prob_and_sec2(raw, smem_lse[c], score_scale, softclamp, inv_softclamp, sec2, bias);
+                    float prob = prob_and_sec2(raw, smem_lse[c], score_scale, softclamp, inv_softclamp, sec2, bias, head_cog);
                     p_row[t * 8u + e] = T(prob);
                 }}
             }}
@@ -1944,6 +1999,7 @@ kernel void flash_bwd_dk(
     device const float* Q_sq [[buffer(14)]], device const float* K_sq [[buffer(15)]], device const float* curv_ptr [[buffer(16)]],
     constant ulong4& dims [[buffer(17)]], constant ulong4& mask_cfg [[buffer(18)]],
     constant ulong4& aux_cfg [[buffer(19)]], constant float4& f_cfg [[buffer(20)]],
+    device const uchar* cog_mask [[buffer(21)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
@@ -2011,6 +2067,7 @@ kernel void flash_bwd_dk(
         device const float* q_pos1 = q_pos1_ptr(pos_q1, batch_idx, head_q, N_q);
         const float curv = get_curv(curv_ptr, head_q, curv_scalar);
         const float u_k = HAS_MINKOWSKI ? sqrt(fma(curv, b_sq, 1.0f)) : 1.0f;
+        const bool head_cog = is_head_cog(head_q, cog_mask);
         float col_coef_g = 0.0f;
 
         for (int q_start = q_bounds.x; q_start < q_bounds.y; q_start += DKV_BI) {{
@@ -2060,8 +2117,8 @@ kernel void flash_bwd_dk(
                     );
                     float sec2;
                     float bias = eval_rel_proj(rel_w, rel_bank, q_off + (uint)gq, gq, (int)k_row, causal_offset, rel_max_dist, prefix_kv);
-                    float prob = prob_and_sec2(raw, smem_lse[c], score_scale, softclamp, inv_softclamp, sec2, bias);
-                    float ds = prob * sec2 * (dp_frag[t].thread_elements()[e] - smem_delta[c]);
+                    float prob = prob_and_sec2(raw, smem_lse[c], score_scale, softclamp, inv_softclamp, sec2, bias, head_cog);
+                    float ds = cog_ds(prob * sec2, dp_frag[t].thread_elements()[e], smem_delta[c], head_cog);
                     float3 aw = eval_score_bwd_weights(dot, b_sq, u_k, smem_q_sq[c], smem_u_q[c], curv, false);
                     p_row[t * 8u + e] = T(ds * aw.x);
                     if (SCORE_MODE == 1u) col_coef_g += ds;
@@ -2145,81 +2202,98 @@ def launch_flash_forward(
     mask_u8: Tensor | None, is_full_mask: bool, mask_strides: tuple[int, int, int],
     sink_logits: Tensor | None,
     causal: bool, scale: float, softclamp_value: float, window_size: int, gqa_mod_layout: bool,
-    pos: PreparedPosEmb, score: PreparedScoreMode
+    pos: PreparedPosEmb, score: PreparedScoreMode, cog: PreparedCogSigned
 ):
-    q, k, v = (ensure_aligned(t) for t in (q, k, v))
-    batch, heads, q_len, dim_qk = shape(q, 'b h n d')
-    _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
+    with raw_kernel_context():
+        q, k, v = (ensure_aligned(unwrap_primal(t)) for t in (q, k, v))
+        mask_u8 = unwrap_optional_primal(mask_u8)
+        sink_logits = unwrap_optional_primal(sink_logits)
+        batch, heads, q_len, dim_qk = shape(q, 'b h n d')
+        _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
 
-    sink_f32, sink_per_query = normalize_sink(sink_logits, batch, heads, q_len, q.device)
+        sink_f32, sink_per_query = normalize_sink(sink_logits, batch, heads, q_len, q.device)
 
-    spec = FlashSpec(
-        dtype = q.dtype, dim_qk = dim_qk, dim_v = dim_v,
-        causal = causal, has_window = window_size > 0,
-        has_key_mask = exists(mask_u8) and not is_full_mask,
-        has_full_mask = exists(mask_u8) and is_full_mask,
-        has_softclamp = softclamp_value > 0.,
-        has_sink = exists(sink_f32), sink_per_query = sink_per_query,
-        gqa_mod_layout = gqa_mod_layout,
-        has_rotary = pos.has_rotary,
-        has_pope = pos.has_pope,
-        has_pope_bias = pos.has_pope_bias,
-        has_rel_proj = pos.has_rel_proj,
-        q_pos_batched = pos.q_pos_batched,
-        k_pos_batched = pos.k_pos_batched,
-        rel_r = pos.rel_r,
-        score_mode = score.score_mode,
-        curv_is_tensor = score.curv_is_tensor,
-        curv_per_head = score.curv_per_head
-    )
-    kernels = compile_flash_kernels(spec)
-
-    out = torch.empty((batch, heads, q_len, dim_v), dtype = q.dtype, device = q.device)
-    lse = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
-    dummy_u8, dummy_f32 = dummy_buffers(q.device)
-
-    q_sq, k_sq = compute_qk_norm_sq(kernels.lib, q, k, pos, dummy_f32) if score.score_mode != SCORE_MODE_DOT else (None, None)
-
-    kernels.lib.flash_fwd(
-        q, k, v, out, lse,
-        default(mask_u8, dummy_u8), default(sink_f32, dummy_f32), *pos_emb_buffers(pos.tensors, dummy_f32),
-        default(q_sq, dummy_f32), default(k_sq, dummy_f32), default(score.curv_f32, dummy_f32),
-        (q_len, k_len, heads, kv_heads),
-        (int(window_size), *mask_strides),
-        (int(pos.rel_max_dist), int(pos.prefix_kv), 0, 0),
-        (float(scale), float(softclamp_value), float(score.curv_scalar), 0.0),
-        threads = (ceil_div(q_len, kernels.fwd_block_q) * kernels.fwd_threads, heads, batch),
-        group_size = (kernels.fwd_threads, 1, 1)
-    )
-
-    return q, k, v, out, lse, sink_f32, q_sq, k_sq, spec
-
-class MPSFlashAttention(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx, q, k, v, sink_logits, polar_bias, rel_w, rel_bank, curv_in,
-        mask_u8, is_full_mask, mask_strides,
-        causal, scale, softclamp_value, window_size, gqa_mod_layout,
-        pos: PreparedPosEmb, score: PreparedScoreMode
-    ):
-        q, k, v, out, lse, sink_f32, q_sq, k_sq, spec = launch_flash_forward(
-            q, k, v, mask_u8, is_full_mask, mask_strides, sink_logits,
-            causal, scale, softclamp_value, window_size, gqa_mod_layout, pos, score
+        spec = FlashSpec(
+            dtype = q.dtype, dim_qk = dim_qk, dim_v = dim_v,
+            causal = causal, has_window = window_size > 0,
+            has_key_mask = exists(mask_u8) and not is_full_mask,
+            has_full_mask = exists(mask_u8) and is_full_mask,
+            has_softclamp = softclamp_value > 0.,
+            has_sink = exists(sink_f32), sink_per_query = sink_per_query,
+            gqa_mod_layout = gqa_mod_layout,
+            has_rotary = pos.has_rotary,
+            has_pope = pos.has_pope,
+            has_pope_bias = pos.has_pope_bias,
+            has_rel_proj = pos.has_rel_proj,
+            q_pos_batched = pos.q_pos_batched,
+            k_pos_batched = pos.k_pos_batched,
+            rel_r = pos.rel_r,
+            score_mode = score.score_mode,
+            curv_is_tensor = score.curv_is_tensor,
+            curv_per_head = score.curv_per_head,
+            cog_mode = cog.cog_mode
         )
-        ctx.save_for_backward(q, k, v, out, lse, mask_u8, sink_f32, q_sq, k_sq, score.curv_f32, *pos.tensors)
-        ctx.spec = spec
-        ctx.params = (
-            float(scale), float(softclamp_value), int(window_size), mask_strides,
-            sink_logits.dtype if exists(sink_logits) else None, pos, score
+        kernels = compile_flash_kernels(spec)
+
+        out = torch.empty((batch, heads, q_len, dim_v), dtype = q.dtype, device = q.device)
+        lse = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
+        dummy_u8, dummy_f32 = dummy_buffers(q.device)
+
+        q_sq, k_sq = compute_qk_norm_sq(kernels.lib, q, k, pos, dummy_f32) if score.score_mode != SCORE_MODE_DOT else (None, None)
+
+        kernels.lib.flash_fwd(
+            q, k, v, out, lse,
+            default(mask_u8, dummy_u8), default(sink_f32, dummy_f32), *pos_emb_buffers(pos.tensors, dummy_f32),
+            default(q_sq, dummy_f32), default(k_sq, dummy_f32), default(score.curv_f32, dummy_f32),
+            (q_len, k_len, heads, kv_heads),
+            (int(window_size), *mask_strides),
+            (int(pos.rel_max_dist), int(pos.prefix_kv), 0, 0),
+            (float(scale), float(softclamp_value), float(score.curv_scalar), 0.0),
+            default(cog.mask_u8, dummy_u8),
+            threads = (ceil_div(q_len, kernels.fwd_block_q) * kernels.fwd_threads, heads, batch),
+            group_size = (kernels.fwd_threads, 1, 1)
         )
-        return out
 
-    @staticmethod
-    def backward(ctx, grad_out):
-        q, k, v, out, lse, mask_u8, sink_f32, q_sq, k_sq, curv_f32, *pos_tensors = ctx.saved_tensors
-        spec = ctx.spec
-        scale, softclamp_value, window_size, mask_strides, sink_dtype, pos, score = ctx.params
+        return q, k, v, out, lse, sink_f32, q_sq, k_sq, spec
 
+def _sync_flash_pos_score(
+    polar_bias: Tensor | None,
+    rel_w: Tensor | None,
+    rel_bank: Tensor | None,
+    curv_in: Tensor | None,
+    pos: PreparedPosEmb,
+    score: PreparedScoreMode
+) -> tuple[tuple[Tensor | None, ...], Tensor | None]:
+    with raw_kernel_context():
+        pos_tensors = [unwrap_optional_primal(t) for t in pos.tensors]
+        if pos.has_pope_bias and exists(polar_bias):
+            pb = unwrap_primal(polar_bias)
+            bias_2d = rearrange(pb, 'h 1 d -> h d') if pb.ndim == 3 else pb
+            pos_tensors[1] = ensure_aligned(bias_2d.float())
+        if pos.has_rel_proj and exists(rel_w) and exists(rel_bank):
+            pos_tensors[4] = ensure_aligned(unwrap_primal(rel_w).float())
+            pos_tensors[5] = ensure_aligned(unwrap_primal(rel_bank).float())
+
+        curv_f32 = unwrap_optional_primal(score.curv_f32)
+        if is_minkowski_score_mode(score.score_mode) and score.curv_is_tensor and exists(curv_in):
+            curv_f32 = ensure_aligned(unwrap_primal(curv_in).float().reshape(-1))
+
+        return tuple(pos_tensors), curv_f32
+
+def _run_mps_flash_bwd(
+    q: Tensor, k: Tensor, v: Tensor, out: Tensor, lse: Tensor, grad_out: Tensor,
+    mask_u8: Tensor | None, sink_f32: Tensor | None, q_sq: Tensor | None, k_sq: Tensor | None,
+    curv_f32: Tensor | None, cog_u8: Tensor | None, pos_tensors: tuple[Tensor | None, ...],
+    spec: FlashSpec, scale: float, softclamp_value: float, window_size: int, mask_strides: tuple[int, int, int],
+    sink_dtype: torch.dtype | None, pos: PreparedPosEmb, score: PreparedScoreMode, cog_mask_bool: Tensor | None,
+    need_q: bool, need_k: bool, need_v: bool, need_sink_in: bool,
+    need_pope_in: bool, need_rw_in: bool, need_rb_in: bool, need_curv_in: bool
+):
+    with raw_kernel_context():
+        q, k, v, out, lse, grad_out = (unwrap_primal(t) for t in (q, k, v, out, lse, grad_out))
+        mask_u8, sink_f32, q_sq, k_sq, curv_f32, cog_u8 = (unwrap_optional_primal(t) for t in (mask_u8, sink_f32, q_sq, k_sq, curv_f32, cog_u8))
+        pos_tensors = tuple(unwrap_optional_primal(t) for t in pos_tensors)
+        q, k, v, out = (ensure_aligned(t) for t in (q, k, v, out))
         grad_out = ensure_aligned(grad_out.to(q.dtype))
         batch, heads, q_len, dim_qk = shape(q, 'b h n d')
         _, kv_heads, k_len, _ = shape(v, 'b hkv n d')
@@ -2227,6 +2301,7 @@ class MPSFlashAttention(torch.autograd.Function):
         kernels = compile_flash_kernels(spec)
         dummy_u8, dummy_f32 = dummy_buffers(q.device)
         mask_buf = default(mask_u8, dummy_u8)
+        cog_buf = default(cog_u8, dummy_u8)
         pos_bufs = pos_emb_buffers(tuple(pos_tensors), dummy_f32)
         stat_bufs = (default(q_sq, dummy_f32), default(k_sq, dummy_f32), default(curv_f32, dummy_f32))
 
@@ -2236,7 +2311,6 @@ class MPSFlashAttention(torch.autograd.Function):
             threads = (q_len * 32, heads, batch), group_size = (32, 1, 1)
         )
 
-        need_q, need_k, need_v, need_sink_in, need_pope_in, need_rw_in, need_rb_in, need_curv_in = ctx.needs_input_grad[:8]
         need_pope_bias = spec.has_pope_bias and need_pope_in
         need_rel_w = spec.has_rel_proj and need_rw_in
         need_rel_bank = spec.has_rel_proj and need_rb_in
@@ -2265,7 +2339,7 @@ class MPSFlashAttention(torch.autograd.Function):
             kernels.lib.flash_bwd_dq(
                 q, k, v, grad_out, lse, delta_vec, dq_buf, mask_buf, *pos_bufs,
                 d_pope_bias_buf, d_rel_w_buf, d_rel_bank_buf, *stat_bufs, d_curv_partials,
-                dims_cfg, mask_cfg, (int(pos.rel_max_dist), int(pos.prefix_kv), grad_flags, 0), f_cfg,
+                dims_cfg, mask_cfg, (int(pos.rel_max_dist), int(pos.prefix_kv), grad_flags, 0), f_cfg, cog_buf,
                 threads = (num_q_blocks * kernels.bwd_threads, heads, batch),
                 group_size = (kernels.bwd_threads, 1, 1)
             )
@@ -2285,7 +2359,7 @@ class MPSFlashAttention(torch.autograd.Function):
             dk_buf, dv_buf = torch.empty_like(k), torch.empty_like(v)
             kernels.lib.flash_bwd_dkv(
                 q, k, v, grad_out, lse, delta_vec, dk_buf, dv_buf, mask_buf, *pos_bufs, *stat_bufs,
-                dims_cfg, mask_cfg, aux_kv, f_cfg, **kv_launch
+                dims_cfg, mask_cfg, aux_kv, f_cfg, cog_buf, **kv_launch
             )
             grad_k = dk_buf if need_k else None
             grad_v = dv_buf if need_v else None
@@ -2294,23 +2368,364 @@ class MPSFlashAttention(torch.autograd.Function):
             grad_v = torch.empty_like(v)
             kernels.lib.flash_bwd_dv(
                 q, k, grad_out, lse, grad_v, mask_buf, *pos_bufs, *stat_bufs,
-                dims_cfg, mask_cfg, aux_kv, f_cfg, **kv_launch
+                dims_cfg, mask_cfg, aux_kv, f_cfg, cog_buf, **kv_launch
             )
 
         if kernels.split_dkv and need_k:
             grad_k = torch.empty_like(k)
             kernels.lib.flash_bwd_dk(
                 q, k, v, grad_out, lse, delta_vec, grad_k, mask_buf, *pos_bufs, *stat_bufs,
-                dims_cfg, mask_cfg, aux_kv, f_cfg, **kv_launch
+                dims_cfg, mask_cfg, aux_kv, f_cfg, cog_buf, **kv_launch
             )
 
         if exists(sink_f32) and need_sink_in:
-            grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, spec.sink_per_query, sink_dtype)
+            grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, spec.sink_per_query, sink_dtype, spec.cog_mode, cog_mask_bool)
+
+        return grad_q, grad_k, grad_v, grad_sink, grad_pope_bias, grad_rel_w, grad_rel_bank, grad_curv
+
+class MPSFlashAttentionJVP(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        q, k, v, sink_logits, rel_w, rel_bank,
+        t_q, t_k, t_v, t_sink, t_rel_w, t_rel_bank,
+        out, lse, mask_u8, sink_f32, q_sq, k_sq, cog_u8,
+        pos_tensors, spec, params
+    ):
+        from x_transformers.attend.mps_flash_ad import launch_mps_flash_jvp
+
+        scale, softclamp_value, window_size, mask_strides, sink_dtype, pos, score, cog_mask_bool = params
+        t_out, mu_vec = launch_mps_flash_jvp(
+            q, k, v, out, lse,
+            t_q, t_k, t_v, t_sink, t_rel_w, t_rel_bank,
+            mask_u8, sink_f32, q_sq, k_sq, cog_u8, cog_mask_bool, pos_tensors,
+            spec, scale, softclamp_value, window_size, mask_strides, pos
+        )
+        return t_out, mu_vec.detach()
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (
+            q, k, v, sink_logits, rel_w, rel_bank,
+            t_q, t_k, t_v, t_sink, t_rel_w, t_rel_bank,
+            out, lse, mask_u8, sink_f32, q_sq, k_sq, cog_u8,
+            pos_tensors, spec, params
+        ) = inputs
+        t_out, mu_vec = output
+        ctx.mark_non_differentiable(mu_vec)
+        ctx.save_for_backward(
+            q, k, v, sink_logits, rel_w, rel_bank,
+            t_q, t_k, t_v, t_sink, t_rel_w, t_rel_bank,
+            out, lse, t_out, mu_vec, mask_u8, sink_f32, q_sq, k_sq, cog_u8, *pos_tensors
+        )
+        ctx.spec = spec
+        ctx.params = params
+
+    @staticmethod
+    def backward(ctx, grad_t_out, _):
+        from x_transformers.attend.mps_flash_ad import launch_mps_flash_hvp
+
+        (
+            q, k, v, sink_logits, rel_w, rel_bank,
+            t_q, t_k, t_v, t_sink, t_rel_w, t_rel_bank,
+            out, lse, t_out, mu_vec, mask_u8, sink_f32, q_sq, k_sq, cog_u8, *pos_tensors
+        ) = ctx.saved_tensors
+        spec = ctx.spec
+        scale, softclamp_value, window_size, mask_strides, sink_dtype, pos, score, cog_mask_bool = ctx.params
+
+        need_q, need_k, need_v, need_sink, need_rw, need_rb = ctx.needs_input_grad[:6]
+        need_tq, need_tk, need_tv, need_tsink, need_trw, need_trb = ctx.needs_input_grad[6:12]
+
+        h_q, h_k, h_v, h_sink, h_rw, h_rb = launch_mps_flash_hvp(
+            q, k, v, out, lse, grad_t_out,
+            t_q, t_k, t_v, t_sink, t_rel_w, t_rel_bank,
+            t_out, mu_vec,
+            mask_u8, sink_f32, sink_dtype, q_sq, k_sq, cog_u8, cog_mask_bool, tuple(pos_tensors),
+            spec, scale, softclamp_value, window_size, mask_strides, pos,
+            need_q, need_k, need_v, need_sink, need_rw, need_rb
+        )
+
+        v_q = v_k = v_v = v_sink = v_rw = v_rb = None
+        if any((need_tq and exists(t_q), need_tk and exists(t_k), need_tv and exists(t_v), need_tsink and exists(t_sink), need_trw and exists(t_rel_w), need_trb and exists(t_rel_bank))):
+            v_q, v_k, v_v, v_sink, _, v_rw, v_rb, _ = _run_mps_flash_bwd(
+                q, k, v, out, lse, grad_t_out,
+                mask_u8, sink_f32, q_sq, k_sq, None, cog_u8, tuple(pos_tensors),
+                spec, scale, softclamp_value, window_size, mask_strides, sink_dtype, pos, score, cog_mask_bool,
+                need_tq and exists(t_q), need_tk and exists(t_k), need_tv and exists(t_v),
+                need_tsink and exists(t_sink), False, need_trw and exists(t_rel_w), need_trb and exists(t_rel_bank), False
+            )
 
         return (
-            grad_q, grad_k, grad_v, grad_sink, grad_pope_bias, grad_rel_w, grad_rel_bank, grad_curv,
+            h_q, h_k, h_v, h_sink, h_rw, h_rb,
+            v_q, v_k, v_v, v_sink, v_rw, v_rb,
             None, None, None, None, None, None, None, None, None, None
         )
+
+class MPSFlashAttentionBwd(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        q, k, v, sink_logits, rel_w, rel_bank, grad_out,
+        out, lse, mask_u8, sink_f32, q_sq, k_sq, cog_u8,
+        pos_tensors, spec, params, need_flags
+    ):
+        scale, softclamp_value, window_size, mask_strides, sink_dtype, pos, score, cog_mask_bool = params
+        need_q, need_k, need_v, need_sink, need_rw, need_rb = need_flags
+        gq, gk, gv, gsink, _, grw, grb, _ = _run_mps_flash_bwd(
+            q, k, v, out, lse, grad_out,
+            mask_u8, sink_f32, q_sq, k_sq, None, cog_u8, pos_tensors,
+            spec, scale, softclamp_value, window_size, mask_strides, sink_dtype, pos, score, cog_mask_bool,
+            need_q, need_k, need_v, need_sink, False, need_rw, need_rb, False
+        )
+        return gq, gk, gv, gsink, grw, grb
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (
+            q, k, v, sink_logits, rel_w, rel_bank, grad_out,
+            out, lse, mask_u8, sink_f32, q_sq, k_sq, cog_u8,
+            pos_tensors, spec, params, need_flags
+        ) = inputs
+        saved = (q, k, v, sink_logits, rel_w, rel_bank, grad_out, out, lse, mask_u8, sink_f32, q_sq, k_sq, cog_u8, *pos_tensors)
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
+        ctx.spec = spec
+        ctx.params = params
+        ctx.need_flags = need_flags
+
+    @staticmethod
+    def backward(ctx, ddq, ddk, ddv, ddsink, ddrw, ddrb):
+        from x_transformers.attend.mps_flash_ad import launch_mps_flash_hvp, launch_mps_flash_jvp
+
+        q, k, v, sink_logits, rel_w, rel_bank, grad_out, out, lse, mask_u8, sink_f32, q_sq, k_sq, cog_u8, *pos_tensors = ctx.saved_tensors
+        spec = ctx.spec
+        scale, softclamp_value, window_size, mask_strides, sink_dtype, pos, score, cog_mask_bool = ctx.params
+        need_q, need_k, need_v, need_sink, need_rw, need_rb, need_go = ctx.needs_input_grad[:7]
+
+        t_out, mu_vec = launch_mps_flash_jvp(
+            q, k, v, out, lse,
+            ddq, ddk, ddv, ddsink, ddrw, ddrb,
+            mask_u8, sink_f32, q_sq, k_sq, cog_u8, cog_mask_bool, tuple(pos_tensors),
+            spec, scale, softclamp_value, window_size, mask_strides, pos
+        )
+
+        h_q, h_k, h_v, h_sink, h_rw, h_rb = launch_mps_flash_hvp(
+            q, k, v, out, lse, grad_out,
+            ddq, ddk, ddv, ddsink, ddrw, ddrb,
+            t_out, mu_vec,
+            mask_u8, sink_f32, sink_dtype, q_sq, k_sq, cog_u8, cog_mask_bool, tuple(pos_tensors),
+            spec, scale, softclamp_value, window_size, mask_strides, pos,
+            need_q, need_k, need_v, need_sink, need_rw, need_rb
+        )
+        grad_go = t_out.to(grad_out.dtype) if need_go else None
+        return (
+            h_q, h_k, h_v, h_sink, h_rw, h_rb, grad_go,
+            None, None, None, None, None, None, None, None, None, None, None
+        )
+
+    @staticmethod
+    def jvp(ctx, tq, tk, tv, tsink, trw, trb, tgo, *_):
+        from x_transformers.attend.mps_flash_ad import launch_mps_flash_hvp, launch_mps_flash_jvp
+
+        q, k, v, sink_logits, rel_w, rel_bank, grad_out, out, lse, mask_u8, sink_f32, q_sq, k_sq, cog_u8, *pos_tensors = ctx.saved_for_forward
+        spec = ctx.spec
+        scale, softclamp_value, window_size, mask_strides, sink_dtype, pos, score, cog_mask_bool = ctx.params
+        need_q, need_k, need_v, need_sink, need_rw, need_rb = ctx.need_flags
+
+        h_q = h_k = h_v = h_sink = h_rw = h_rb = None
+        if any(exists(t) for t in (tq, tk, tv, tsink, trw, trb)):
+            t_out, mu_vec = launch_mps_flash_jvp(
+                q, k, v, out, lse,
+                tq, tk, tv, tsink, trw, trb,
+                mask_u8, sink_f32, q_sq, k_sq, cog_u8, cog_mask_bool, tuple(pos_tensors),
+                spec, scale, softclamp_value, window_size, mask_strides, pos
+            )
+            h_q, h_k, h_v, h_sink, h_rw, h_rb = launch_mps_flash_hvp(
+                q, k, v, out, lse, grad_out,
+                tq, tk, tv, tsink, trw, trb,
+                t_out, mu_vec,
+                mask_u8, sink_f32, sink_dtype, q_sq, k_sq, cog_u8, cog_mask_bool, tuple(pos_tensors),
+                spec, scale, softclamp_value, window_size, mask_strides, pos,
+                need_q, need_k, need_v, need_sink, need_rw, need_rb
+            )
+
+        if exists(tgo):
+            v_q, v_k, v_v, v_sink, _, v_rw, v_rb, _ = _run_mps_flash_bwd(
+                q, k, v, out, lse, tgo,
+                mask_u8, sink_f32, q_sq, k_sq, None, cog_u8, tuple(pos_tensors),
+                spec, scale, softclamp_value, window_size, mask_strides, sink_dtype, pos, score, cog_mask_bool,
+                need_q, need_k, need_v, need_sink, False, need_rw, need_rb, False
+            )
+            h_q, h_k, h_v, h_sink, h_rw, h_rb = (
+                add_optional(h, v) for h, v in zip((h_q, h_k, h_v, h_sink, h_rw, h_rb), (v_q, v_k, v_v, v_sink, v_rw, v_rb))
+            )
+
+        return h_q, h_k, h_v, h_sink, h_rw, h_rb
+
+class MPSFlashAttention(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        q, k, v, sink_logits, polar_bias, rel_w, rel_bank, curv_in,
+        mask_u8, is_full_mask, mask_strides,
+        causal, scale, softclamp_value, window_size, gqa_mod_layout,
+        pos: PreparedPosEmb, score: PreparedScoreMode, cog: PreparedCogSigned
+    ):
+        synced_pos_tensors, synced_curv_f32 = _sync_flash_pos_score(polar_bias, rel_w, rel_bank, curv_in, pos, score)
+        _, _, _, out, lse, sink_f32, q_sq, k_sq, _ = launch_flash_forward(
+            q, k, v, mask_u8, is_full_mask, mask_strides, sink_logits,
+            causal, scale, softclamp_value, window_size, gqa_mod_layout,
+            replace(pos, tensors = synced_pos_tensors), replace(score, curv_f32 = synced_curv_f32), cog
+        )
+        return out, lse.detach(), detach_optional(sink_f32), detach_optional(q_sq), detach_optional(k_sq)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (
+            q, k, v, sink_logits, polar_bias, rel_w, rel_bank, curv_in,
+            mask_u8, is_full_mask, mask_strides,
+            causal, scale, softclamp_value, window_size, gqa_mod_layout,
+            pos, score, cog
+        ) = inputs
+        out, lse, sink_f32, q_sq, k_sq = output
+        ctx.mark_non_differentiable(*filter(exists, (lse, sink_f32, q_sq, k_sq)))
+
+        _, _, _, dim_qk = shape(q, 'b h n d')
+        dim_v = v.shape[-1]
+        sink_per_query = exists(sink_logits) and sink_logits.ndim == 3
+        spec = FlashSpec(
+            dtype = q.dtype, dim_qk = dim_qk, dim_v = dim_v,
+            causal = causal, has_window = window_size > 0,
+            has_key_mask = exists(mask_u8) and not is_full_mask,
+            has_full_mask = exists(mask_u8) and is_full_mask,
+            has_softclamp = softclamp_value > 0.,
+            has_sink = exists(sink_logits), sink_per_query = sink_per_query,
+            gqa_mod_layout = gqa_mod_layout,
+            has_rotary = pos.has_rotary,
+            has_pope = pos.has_pope,
+            has_pope_bias = pos.has_pope_bias,
+            has_rel_proj = pos.has_rel_proj,
+            q_pos_batched = pos.q_pos_batched,
+            k_pos_batched = pos.k_pos_batched,
+            rel_r = pos.rel_r,
+            score_mode = score.score_mode,
+            curv_is_tensor = score.curv_is_tensor,
+            curv_per_head = score.curv_per_head,
+            cog_mode = cog.cog_mode
+        )
+        saved = (
+            q, k, v, sink_logits, polar_bias, rel_w, rel_bank, curv_in,
+            out, lse, mask_u8, sink_f32, q_sq, k_sq, score.curv_f32, cog.mask_u8, *pos.tensors
+        )
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
+        ctx.spec = spec
+        ctx.params = (
+            float(scale), float(softclamp_value), int(window_size), mask_strides,
+            sink_logits.dtype if exists(sink_logits) else None, pos, score, cog.mask_bool
+        )
+        ctx.extra = (is_full_mask, causal, gqa_mod_layout)
+
+    @staticmethod
+    def jvp(ctx, tq, tk, tv, tsink, tpope, trw, trb, tcurv, *_):
+        from x_transformers.attend.mps_flash_ad import (
+            can_use_mps_flash_ad_kernel,
+            launch_mps_flash_jvp,
+            mps_flash_tiled_forward
+        )
+
+        (
+            q, k, v, sink_logits, polar_bias, rel_w, rel_bank, curv_in,
+            out, lse, mask_u8, sink_f32, q_sq, k_sq, curv_f32, cog_u8, *pos_tensors
+        ) = ctx.saved_for_forward
+        spec = ctx.spec
+        scale, softclamp_value, window_size, mask_strides, sink_dtype, pos, score, cog_mask_bool = ctx.params
+        is_full_mask, causal, gqa_mod_layout = ctx.extra
+
+        if can_use_mps_flash_ad_kernel(spec):
+            pos_t, _ = _sync_flash_pos_score(polar_bias, rel_w, rel_bank, curv_in, pos, score)
+            if not needs_higher_order(q, k, v, sink_logits, rel_w, rel_bank, tq, tk, tv, tsink, trw, trb):
+                t_out, _ = launch_mps_flash_jvp(
+                    q, k, v, out, lse,
+                    tq, tk, tv, tsink, trw, trb,
+                    mask_u8, sink_f32, q_sq, k_sq, cog_u8, cog_mask_bool, pos_t,
+                    spec, scale, softclamp_value, window_size, mask_strides, pos
+                )
+                return t_out, None, None, None, None
+
+            t_out, _ = MPSFlashAttentionJVP.apply(
+                q, k, v, sink_logits, rel_w, rel_bank,
+                tq, tk, tv, tsink, trw, trb,
+                out, lse, mask_u8, sink_f32, q_sq, k_sq, cog_u8,
+                pos_t, spec, ctx.params
+            )
+            return t_out, None, None, None, None
+
+        def tiled_fn(q_i, k_i, v_i, s_i, pb_i, rw_i, rb_i, c_i):
+            return mps_flash_tiled_forward(
+                q_i, k_i, v_i, s_i, pb_i, rw_i, rb_i, c_i,
+                mask_u8, is_full_mask, causal, scale, softclamp_value, window_size, gqa_mod_layout,
+                pos, tuple(pos_tensors), score, spec.cog_mode, cog_mask_bool
+            )
+
+        t_out = eval_jvp_via_vjp(
+            tiled_fn,
+            (q, k, v, sink_logits, polar_bias, rel_w, rel_bank, curv_in),
+            (tq, tk, tv, tsink, tpope, trw, trb, tcurv),
+            out
+        )
+        return t_out, None, None, None, None
+
+    @staticmethod
+    def backward(ctx, grad_out, *_):
+        from x_transformers.attend.mps_flash_ad import (
+            can_use_mps_flash_ad_kernel,
+            mps_flash_tiled_forward
+        )
+
+        (
+            q, k, v, sink_logits, polar_bias, rel_w, rel_bank, curv_in,
+            out, lse, mask_u8, sink_f32, q_sq, k_sq, curv_f32, cog_u8, *pos_tensors
+        ) = ctx.saved_tensors
+        spec = ctx.spec
+        scale, softclamp_value, window_size, mask_strides, sink_dtype, pos, score, cog_mask_bool = ctx.params
+        is_full_mask, causal, gqa_mod_layout = ctx.extra
+        need_q, need_k, need_v, need_sink_in, need_pope_in, need_rw_in, need_rb_in, need_curv_in = ctx.needs_input_grad[:8]
+
+        if not needs_higher_order(q, k, v, sink_logits, polar_bias, rel_w, rel_bank, curv_in, grad_out):
+            pos_t, synced_curv = _sync_flash_pos_score(polar_bias, rel_w, rel_bank, curv_in, pos, score)
+            grads = _run_mps_flash_bwd(
+                q, k, v, out, lse, grad_out,
+                mask_u8, sink_f32, q_sq, k_sq, synced_curv, cog_u8, pos_t,
+                spec, scale, softclamp_value, window_size, mask_strides, sink_dtype, pos, score, cog_mask_bool,
+                need_q, need_k, need_v, need_sink_in, need_pope_in, need_rw_in, need_rb_in, need_curv_in
+            )
+            return (*grads, None, None, None, None, None, None, None, None, None, None, None)
+
+        if can_use_mps_flash_ad_kernel(spec):
+            pos_t, _ = _sync_flash_pos_score(polar_bias, rel_w, rel_bank, curv_in, pos, score)
+            need_flags = (need_q, need_k, need_v, need_sink_in, need_rw_in, need_rb_in)
+            gq, gk, gv, gsink, grw, grb = MPSFlashAttentionBwd.apply(
+                q, k, v, sink_logits, rel_w, rel_bank, grad_out,
+                out, lse, mask_u8, sink_f32, q_sq, k_sq, cog_u8,
+                pos_t, spec, ctx.params, need_flags
+            )
+            return (
+                gq, gk, gv, gsink, None, grw, grb, None,
+                None, None, None, None, None, None, None, None, None, None, None
+            )
+
+        def tiled_fn(q_i, k_i, v_i, s_i, pb_i, rw_i, rb_i, c_i):
+            return mps_flash_tiled_forward(
+                q_i, k_i, v_i, s_i, pb_i, rw_i, rb_i, c_i,
+                mask_u8, is_full_mask, causal, scale, softclamp_value, window_size, gqa_mod_layout,
+                pos, tuple(pos_tensors), score, spec.cog_mode, cog_mask_bool
+            )
+
+        grads = eval_vjp(
+            tiled_fn,
+            (q, k, v, sink_logits, polar_bias, rel_w, rel_bank, curv_in),
+            grad_out.to(q.dtype),
+            (need_q, need_k, need_v, need_sink_in, need_pope_in, need_rw_in, need_rb_in, need_curv_in)
+        )
+        return (*grads, None, None, None, None, None, None, None, None, None, None, None)
 
 # fused talking heads flash attention (metal / mps, zero O(N^2) hbm)
 # supports pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads, GQA, PoPE, sinks, softclamp
@@ -2406,7 +2821,7 @@ inline TalkingBwd talking_elem_bwd(
     threadgroup const float* smem_lse, uint stat_pos, uint stat_stride,
     device const float* W_pre, device const float* W_post, device const float* W_ps,
     float softclamp, float inv_softclamp,
-    device const uchar* key_mask, uint batch_idx, uint q_pos, uint k_pos, uint mask_sb, uint mask_sh, uint mask_sq
+    device const uchar* key_mask, device const uchar* cog_mask, uint batch_idx, uint q_pos, uint k_pos, uint mask_sb, uint mask_sh, uint mask_sq
 ) {{
     const float th_score_scale = HAS_SOFTCLAMP ? 1.0f : LOG2E_F;
     TalkingBwd out;
@@ -2425,7 +2840,7 @@ inline TalkingBwd talking_elem_bwd(
             continue;
         }}
         float s_mix = HAS_PRE ? talking_dot_row(h, s_raw, W_pre) : s_raw[h];
-        out.prob[h] = prob_and_sec2(s_mix, smem_lse[h * stat_stride + stat_pos], th_score_scale, softclamp, inv_softclamp, out.sec2[h]);
+        out.prob[h] = prob_and_sec2(s_mix, smem_lse[h * stat_stride + stat_pos], th_score_scale, softclamp, inv_softclamp, out.sec2[h], 0.0f, is_head_cog(h, cog_mask));
     }}
 
     for (uint h = 0; h < H_Q; ++h) {{
@@ -2461,7 +2876,7 @@ inline void talking_store_ds(
     for (uint h = 0; h < H_Q; ++h) ds[h] = bwd.ds_ps[h];
 
     for (uint u = 0; u < H_Q; ++u) {{
-        float d_st = bwd.prob[u] * (bwd.dA[u] - smem_delta[u * stat_stride + stat_pos]) * bwd.sec2[u];
+        float d_st = cog_ds(bwd.prob[u] * bwd.sec2[u], bwd.dA[u], smem_delta[u * stat_stride + stat_pos], COG_MODE != 0u);
         if (HAS_PRE) {{
             for (uint v = 0; v < H_Q; ++v) ds[v] = fma(W_pre[u * H_Q + v], d_st, ds[v]);
         }} else {{
@@ -2679,6 +3094,7 @@ kernel void talking_fwd_lse(
     device const float* W_pre [[buffer(3)]], device const uchar* key_mask [[buffer(4)]], device const float* sink [[buffer(5)]],
     device const float* Q_sq [[buffer(6)]], device const float* K_sq [[buffer(7)]], device const float* curv_ptr [[buffer(8)]],
     constant ulong4& dims [[buffer(9)]], constant ulong4& mask_cfg [[buffer(10)]], constant float4& f_cfg [[buffer(11)]],
+    device const uchar* cog_mask [[buffer(12)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]
 ) {{
     const uint N_q = (uint)dims.x, N_k = (uint)dims.y, H_kv = (uint)dims.z;
@@ -2699,7 +3115,8 @@ kernel void talking_fwd_lse(
     for (uint idx = tid; idx < H_Q * TH_BO; idx += TH_TG) {{
         uint h = idx / TH_BO, r = idx - h * TH_BO, q_row = q_start + r;
         if (HAS_SINK && q_row < N_q) {{
-            run_max[idx] = (SINK_PER_QUERY ? sink[(ulong)(batch_idx * H_Q + h) * N_q + q_row] : sink[h]) * LOG2E_F;
+            float sink_val = SINK_PER_QUERY ? sink[(ulong)(batch_idx * H_Q + h) * N_q + q_row] : sink[h];
+            run_max[idx] = cog_mag(sink_val, is_head_cog(h, cog_mask)) * LOG2E_F;
             run_sum[idx] = 1.0f;
         }} else {{
             run_max[idx] = -INFINITY;
@@ -2730,7 +3147,8 @@ kernel void talking_fwd_lse(
             for (uint h = 0; h < H_Q; ++h) {{
                 bool valid = base_valid && full_mask_ok(key_mask, batch_idx, h, gq, (uint)gk, mask_sb, mask_sh, mask_sq);
                 float s_mix = HAS_PRE ? talking_dot_row(h, s_raw, W_pre) : s_raw[h];
-                float val = valid ? score_log2(s_mix, th_score_scale, softclamp, inv_softclamp) : -INFINITY;
+                float sc = score_log2(s_mix, th_score_scale, softclamp, inv_softclamp);
+                float val = valid ? cog_mag(sc, is_head_cog(h, cog_mask)) : -INFINITY;
                 float old_max = run_max[h * TH_BO + r];
                 float new_max = max(old_max, talking_row_max(val));
                 float tile_sum = talking_row_sum((valid && new_max > -INFINITY) ? fast::exp2(val - new_max) : 0.0f);
@@ -2761,6 +3179,7 @@ kernel void talking_fwd_out(
     device const uchar* key_mask [[buffer(8)]],
     device const float* Q_sq [[buffer(9)]], device const float* K_sq [[buffer(10)]], device const float* curv_ptr [[buffer(11)]],
     constant ulong4& dims [[buffer(12)]], constant ulong4& mask_cfg [[buffer(13)]], constant float4& f_cfg [[buffer(14)]],
+    device const uchar* cog_mask [[buffer(15)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
@@ -2812,7 +3231,8 @@ kernel void talking_fwd_out(
                     continue;
                 }}
                 float s_mix = HAS_PRE ? talking_dot_row(h, s_raw, W_pre) : s_raw[h];
-                prob[h] = fast::exp2(score_log2(s_mix, th_score_scale, softclamp, inv_softclamp) - smem_lse[h * TH_BO + r]);
+                float sc = score_log2(s_mix, th_score_scale, softclamp, inv_softclamp);
+                prob[h] = cog_signed_prob(sc, smem_lse[h * TH_BO + r], is_head_cog(h, cog_mask));
             }}
 
             for (uint h = 0; h < H_Q; ++h) {{
@@ -2836,6 +3256,7 @@ kernel void talking_bwd_delta_dw(
     device float* dW_post_partials [[buffer(9)]], device float* dW_ps_partials [[buffer(10)]], device const uchar* key_mask [[buffer(11)]],
     device const float* Q_sq [[buffer(12)]], device const float* K_sq [[buffer(13)]], device const float* curv_ptr [[buffer(14)]],
     constant ulong4& dims [[buffer(15)]], constant ulong4& mask_cfg [[buffer(16)]], constant float4& f_cfg [[buffer(17)]],
+    device const uchar* cog_mask [[buffer(18)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]
 ) {{
     const uint N_q = (uint)dims.x, N_k = (uint)dims.y, H_kv = (uint)dims.z;
@@ -2880,7 +3301,7 @@ kernel void talking_bwd_delta_dw(
 
             float prob[H_Q], dA[H_Q];
             if (valid) {{
-                TalkingBwd bwd = talking_elem_bwd(smem_s, smem_dp, e, scale, smem_lse, r, TH_BO, W_pre, W_post, W_ps, softclamp, inv_softclamp, key_mask, batch_idx, gq, (uint)gk, mask_sb, mask_sh, mask_sq);
+                TalkingBwd bwd = talking_elem_bwd(smem_s, smem_dp, e, scale, smem_lse, r, TH_BO, W_pre, W_post, W_ps, softclamp, inv_softclamp, key_mask, cog_mask, batch_idx, gq, (uint)gk, mask_sb, mask_sh, mask_sq);
                 for (uint h = 0; h < H_Q; ++h) {{
                     prob[h] = bwd.prob[h];
                     dA[h] = bwd.dA[h];
@@ -2920,7 +3341,7 @@ kernel void talking_bwd_delta_dw(
                     for (uint h = 0; h < H_Q; ++h) smem_s[h * TH_ELEMS + e] = smem_dp[h * TH_ELEMS + e] = 0.0f;
                     continue;
                 }}
-                TalkingBwd bwd = talking_elem_bwd(smem_s, smem_dp, e, scale, smem_lse, r, TH_BO, W_pre, W_post, W_ps, softclamp, inv_softclamp, key_mask, batch_idx, gq, (uint)gk, mask_sb, mask_sh, mask_sq);
+                TalkingBwd bwd = talking_elem_bwd(smem_s, smem_dp, e, scale, smem_lse, r, TH_BO, W_pre, W_post, W_ps, softclamp, inv_softclamp, key_mask, cog_mask, batch_idx, gq, (uint)gk, mask_sb, mask_sh, mask_sq);
                 for (uint h = 0; h < H_Q; ++h) {{
                     smem_s[h * TH_ELEMS + e] = bwd.prob[h];
                     smem_dp[h * TH_ELEMS + e] = bwd.dA_tilde[h];
@@ -2951,6 +3372,7 @@ kernel void talking_bwd_dq(
     device const float* Q_sq [[buffer(12)]], device const float* K_sq [[buffer(13)]],
     device const float* curv_ptr [[buffer(14)]], device float* d_curv_partials [[buffer(15)]],
     constant ulong4& dims [[buffer(16)]], constant ulong4& mask_cfg [[buffer(17)]], constant float4& f_cfg [[buffer(18)]],
+    device const uchar* cog_mask [[buffer(19)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
@@ -3009,10 +3431,10 @@ kernel void talking_bwd_dq(
                 continue;
             }}
 
-            TalkingBwd bwd = talking_elem_bwd(smem_s, smem_dp, e, scale, smem_lse, r, TH_BO, W_pre, W_post, W_ps, softclamp, inv_softclamp, key_mask, batch_idx, gq, (uint)gk, mask_sb, mask_sh, mask_sq);
+            TalkingBwd bwd = talking_elem_bwd(smem_s, smem_dp, e, scale, smem_lse, r, TH_BO, W_pre, W_post, W_ps, softclamp, inv_softclamp, key_mask, cog_mask, batch_idx, gq, (uint)gk, mask_sb, mask_sh, mask_sq);
             if (HAS_PRE) {{
                 for (uint u = 0; u < H_Q; ++u)
-                    smem_dp[u * TH_ELEMS + e] = bwd.prob[u] * (bwd.dA[u] - smem_delta[u * TH_BO + r]) * bwd.sec2[u];
+                    smem_dp[u * TH_ELEMS + e] = cog_ds(bwd.prob[u] * bwd.sec2[u], bwd.dA[u], smem_delta[u * TH_BO + r], COG_MODE != 0u);
             }} else {{
                 talking_store_ds(bwd, smem_delta, r, TH_BO, W_pre, scale, smem_s, e);
             }}
@@ -3049,7 +3471,7 @@ kernel void talking_bwd_dq(
                     for (uint h = 0; h < H_Q; ++h) smem_s[h * TH_ELEMS + e] = 0.0f;
                     continue;
                 }}
-                TalkingBwd bwd = talking_elem_bwd(smem_s, smem_dp, e, scale, smem_lse, r, TH_BO, W_pre, W_post, W_ps, softclamp, inv_softclamp, key_mask, batch_idx, gq, (uint)gk, mask_sb, mask_sh, mask_sq);
+                TalkingBwd bwd = talking_elem_bwd(smem_s, smem_dp, e, scale, smem_lse, r, TH_BO, W_pre, W_post, W_ps, softclamp, inv_softclamp, key_mask, cog_mask, batch_idx, gq, (uint)gk, mask_sb, mask_sh, mask_sq);
                 talking_store_ds(bwd, smem_delta, r, TH_BO, W_pre, scale, smem_s, e);
             }}
             SYNC();
@@ -3120,6 +3542,7 @@ kernel void talking_bwd_dkv(
     device const uchar* key_mask [[buffer(11)]],
     device const float* Q_sq [[buffer(12)]], device const float* K_sq [[buffer(13)]], device const float* curv_ptr [[buffer(14)]],
     constant ulong4& dims [[buffer(15)]], constant ulong4& mask_cfg [[buffer(16)]], constant float4& f_cfg [[buffer(17)]],
+    device const uchar* cog_mask [[buffer(18)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
@@ -3169,7 +3592,7 @@ kernel void talking_bwd_dkv(
                 continue;
             }}
 
-            TalkingBwd bwd = talking_elem_bwd(smem_s, smem_dp, e, scale, smem_lse, c, TH_BK, W_pre, W_post, W_ps, softclamp, inv_softclamp, key_mask, batch_idx, q_col, k_row, mask_sb, mask_sh, mask_sq);
+            TalkingBwd bwd = talking_elem_bwd(smem_s, smem_dp, e, scale, smem_lse, c, TH_BK, W_pre, W_post, W_ps, softclamp, inv_softclamp, key_mask, cog_mask, batch_idx, q_col, k_row, mask_sb, mask_sh, mask_sq);
             for (uint h = 0; h < H_Q; ++h) smem_dp[h * TH_ELEMS + e] = bwd.a_hat[h];
             talking_store_ds(bwd, smem_delta, c, TH_BK, W_pre, scale, smem_s, e);
         }}
@@ -3227,156 +3650,255 @@ def launch_talking_heads_forward(
     sink_logits: Tensor | None,
     pre_talking_heads: Tensor | None, post_talking_heads: Tensor | None, pre_scale_post_talking_heads: Tensor | None,
     causal: bool, scale: float, softclamp_value: float, window_size: int, gqa_mod_layout: bool,
-    score: PreparedScoreMode
+    score: PreparedScoreMode, cog: PreparedCogSigned
 ):
-    q, k, v = (ensure_aligned(t) for t in (q, k, v))
-    batch, heads, q_len, dim_qk = shape(q, 'b h n d')
-    _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
-    assert 1 <= heads <= 32, f'mps_flash_attention with talking heads supports heads <= 32, got {heads}'
+    with raw_kernel_context():
+        q, k, v = (ensure_aligned(unwrap_primal(t)) for t in (q, k, v))
+        mask_u8, sink_logits = unwrap_optional_primal(mask_u8), unwrap_optional_primal(sink_logits)
+        pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads = (
+            unwrap_optional_primal(w) for w in (pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads)
+        )
+        batch, heads, q_len, dim_qk = shape(q, 'b h n d')
+        _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
+        assert 1 <= heads <= 32, f'mps_flash_attention with talking heads supports heads <= 32, got {heads}'
 
-    sink_f32, sink_per_query = normalize_sink(sink_logits, batch, heads, q_len, q.device)
-    pre_w, post_w, ps_w = (normalize_talking_heads(w, heads, q.device) for w in (pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads))
+        sink_f32, sink_per_query = normalize_sink(sink_logits, batch, heads, q_len, q.device)
+        pre_w, post_w, ps_w = (normalize_talking_heads(w, heads, q.device) for w in (pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads))
 
-    spec = TalkingHeadsSpec(
-        dtype = q.dtype, dim_qk = dim_qk, dim_v = dim_v,
-        causal = causal, has_window = window_size > 0,
-        has_key_mask = exists(mask_u8) and not is_full_mask,
-        has_full_mask = exists(mask_u8) and is_full_mask,
-        has_softclamp = softclamp_value > 0.,
-        has_sink = exists(sink_f32), sink_per_query = sink_per_query, gqa_mod_layout = gqa_mod_layout,
-        heads = heads, has_pre = exists(pre_w), has_post = exists(post_w), has_pre_scale_post = exists(ps_w),
-        score_mode = score.score_mode, curv_is_tensor = score.curv_is_tensor, curv_per_head = score.curv_per_head
-    )
-    kernels = compile_talking_heads_kernels(spec)
+        spec = TalkingHeadsSpec(
+            dtype = q.dtype, dim_qk = dim_qk, dim_v = dim_v,
+            causal = causal, has_window = window_size > 0,
+            has_key_mask = exists(mask_u8) and not is_full_mask,
+            has_full_mask = exists(mask_u8) and is_full_mask,
+            has_softclamp = softclamp_value > 0.,
+            has_sink = exists(sink_f32), sink_per_query = sink_per_query, gqa_mod_layout = gqa_mod_layout,
+            heads = heads, has_pre = exists(pre_w), has_post = exists(post_w), has_pre_scale_post = exists(ps_w),
+            score_mode = score.score_mode, curv_is_tensor = score.curv_is_tensor, curv_per_head = score.curv_per_head,
+            cog_mode = cog.cog_mode
+        )
+        kernels = compile_talking_heads_kernels(spec)
 
-    lse = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
-    out_f32 = torch.zeros((batch, heads, q_len, dim_v), dtype = torch.float32, device = q.device)
-    dummy_u8, dummy_f32 = dummy_buffers(q.device)
-    q_sq, k_sq = compute_qk_norm_sq(kernels.lib, q, k, PreparedPosEmb(), dummy_f32) if score.score_mode != SCORE_MODE_DOT else (None, None)
-    stat_bufs = (default(q_sq, dummy_f32), default(k_sq, dummy_f32), default(score.curv_f32, dummy_f32))
+        lse = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
+        out_f32 = torch.zeros((batch, heads, q_len, dim_v), dtype = torch.float32, device = q.device)
+        dummy_u8, dummy_f32 = dummy_buffers(q.device)
+        cog_buf = default(cog.mask_u8, dummy_u8)
+        q_sq, k_sq = compute_qk_norm_sq(kernels.lib, q, k, PreparedPosEmb(), dummy_f32) if score.score_mode != SCORE_MODE_DOT else (None, None)
+        stat_bufs = (default(q_sq, dummy_f32), default(k_sq, dummy_f32), default(score.curv_f32, dummy_f32))
 
-    q_launch = dict(threads = (ceil_div(q_len, kernels.block_outer) * kernels.threads, 1, batch), group_size = (kernels.threads, 1, 1))
-    dims_cfg = (q_len, k_len, kv_heads, 0)
-    mask_cfg = (int(window_size), *mask_strides)
-    f_cfg = (float(scale), float(softclamp_value), float(score.curv_scalar), 0.0)
+        q_launch = dict(threads = (ceil_div(q_len, kernels.block_outer) * kernels.threads, 1, batch), group_size = (kernels.threads, 1, 1))
+        dims_cfg = (q_len, k_len, kv_heads, 0)
+        mask_cfg = (int(window_size), *mask_strides)
+        f_cfg = (float(scale), float(softclamp_value), float(score.curv_scalar), 0.0)
 
-    kernels.lib.talking_fwd_lse(
-        q, k, lse, default(pre_w, dummy_f32), default(mask_u8, dummy_u8), default(sink_f32, dummy_f32),
-        *stat_bufs, dims_cfg, mask_cfg, f_cfg, **q_launch
-    )
-    kernels.lib.talking_fwd_out(
-        q, k, v, lse, out_f32,
-        default(pre_w, dummy_f32), default(post_w, dummy_f32), default(ps_w, dummy_f32), default(mask_u8, dummy_u8),
-        *stat_bufs, dims_cfg, mask_cfg, f_cfg, **q_launch
-    )
+        kernels.lib.talking_fwd_lse(
+            q, k, lse, default(pre_w, dummy_f32), default(mask_u8, dummy_u8), default(sink_f32, dummy_f32),
+            *stat_bufs, dims_cfg, mask_cfg, f_cfg, cog_buf, **q_launch
+        )
+        kernels.lib.talking_fwd_out(
+            q, k, v, lse, out_f32,
+            default(pre_w, dummy_f32), default(post_w, dummy_f32), default(ps_w, dummy_f32), default(mask_u8, dummy_u8),
+            *stat_bufs, dims_cfg, mask_cfg, f_cfg, cog_buf, **q_launch
+        )
 
-    return q, k, v, cast_tensor(out_f32, dtype = q.dtype), lse, mask_u8, sink_f32, pre_w, post_w, ps_w, q_sq, k_sq, spec
+        return q, k, v, cast_tensor(out_f32, dtype = q.dtype), lse, mask_u8, sink_f32, pre_w, post_w, ps_w, q_sq, k_sq, spec
 
 class MPSTalkingHeadsFlashAttention(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, q, k, v, mask_u8, is_full_mask, mask_strides, sink_logits,
+        q, k, v, mask_u8, is_full_mask, mask_strides, sink_logits,
         pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads, curv_in,
-        causal, scale, softclamp_value, window_size, gqa_mod_layout, score: PreparedScoreMode
+        causal, scale, softclamp_value, window_size, gqa_mod_layout, score: PreparedScoreMode, cog: PreparedCogSigned
     ):
-        q, k, v, out, lse, mask_u8, sink_f32, pre_w, post_w, ps_w, q_sq, k_sq, spec = launch_talking_heads_forward(
+        with raw_kernel_context():
+            synced_curv = ensure_aligned(unwrap_primal(curv_in).float().reshape(-1)) if (is_minkowski_score_mode(score.score_mode) and score.curv_is_tensor and exists(curv_in)) else score.curv_f32
+        _, _, _, out, lse, _, sink_f32, pre_w, post_w, ps_w, q_sq, k_sq, _ = launch_talking_heads_forward(
             q, k, v, mask_u8, is_full_mask, mask_strides, sink_logits,
             pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads,
-            causal, scale, softclamp_value, window_size, gqa_mod_layout, score
+            causal, scale, softclamp_value, window_size, gqa_mod_layout, replace(score, curv_f32 = synced_curv), cog
+        )
+        return (
+            out, lse.detach(), detach_optional(sink_f32), detach_optional(pre_w),
+            detach_optional(post_w), detach_optional(ps_w), detach_optional(q_sq), detach_optional(k_sq)
         )
 
-        ctx.save_for_backward(q, k, v, out, lse, mask_u8, sink_f32, pre_w, post_w, ps_w, q_sq, k_sq, score.curv_f32)
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (
+            q, k, v, mask_u8, is_full_mask, mask_strides, sink_logits,
+            pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads, curv_in,
+            causal, scale, softclamp_value, window_size, gqa_mod_layout, score, cog
+        ) = inputs
+        out, lse, sink_f32, pre_w, post_w, ps_w, q_sq, k_sq = output
+        ctx.mark_non_differentiable(*filter(exists, (lse, sink_f32, pre_w, post_w, ps_w, q_sq, k_sq)))
+
+        _, heads, _, dim_qk = shape(q, 'b h n d')
+        dim_v = v.shape[-1]
+        sink_per_query = exists(sink_logits) and sink_logits.ndim == 3
+        spec = TalkingHeadsSpec(
+            dtype = q.dtype, dim_qk = dim_qk, dim_v = dim_v,
+            causal = causal, has_window = window_size > 0,
+            has_key_mask = exists(mask_u8) and not is_full_mask,
+            has_full_mask = exists(mask_u8) and is_full_mask,
+            has_softclamp = softclamp_value > 0.,
+            has_sink = exists(sink_logits), sink_per_query = sink_per_query, gqa_mod_layout = gqa_mod_layout,
+            heads = heads, has_pre = exists(pre_talking_heads), has_post = exists(post_talking_heads),
+            has_pre_scale_post = exists(pre_scale_post_talking_heads),
+            score_mode = score.score_mode, curv_is_tensor = score.curv_is_tensor, curv_per_head = score.curv_per_head,
+            cog_mode = cog.cog_mode
+        )
+        saved = (
+            q, k, v, sink_logits, pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads, curv_in,
+            out, lse, mask_u8, sink_f32, pre_w, post_w, ps_w, q_sq, k_sq, score.curv_f32, cog.mask_u8
+        )
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
         ctx.spec = spec
         ctx.params = (
             float(scale), float(softclamp_value), int(window_size), mask_strides,
             sink_logits.dtype if exists(sink_logits) else None,
             *(tensor_meta(t) for t in (pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads)),
-            score
+            score, cog.mask_bool
         )
-        return out
+        ctx.extra = (is_full_mask, causal, gqa_mod_layout)
 
     @staticmethod
-    def backward(ctx, grad_out):
-        q, k, v, out, lse, mask_u8, sink_f32, pre_w, post_w, ps_w, q_sq, k_sq, curv_f32 = ctx.saved_tensors
+    def jvp(ctx, tq, tk, tv, _m, _fm, _ms, tsink, tpre, tpost, tps, tcurv, *_):
+        from x_transformers.attend.mps_flash_ad import mps_talking_heads_tiled_forward
+
+        (
+            q, k, v, sink_logits, pre_in, post_in, ps_in, curv_in,
+            out, lse, mask_u8, sink_f32, pre_w, post_w, ps_w, q_sq, k_sq, curv_f32, cog_u8
+        ) = ctx.saved_for_forward
         spec = ctx.spec
-        scale, softclamp_value, window_size, mask_strides, sink_dtype, pre_meta, post_meta, ps_meta, score = ctx.params
+        scale, softclamp_value, window_size, mask_strides, sink_dtype, pre_meta, post_meta, ps_meta, score, cog_mask_bool = ctx.params
+        is_full_mask, causal, gqa_mod_layout = ctx.extra
 
-        grad_out = ensure_aligned(grad_out.to(q.dtype))
-        batch, heads, q_len, dim_qk = shape(q, 'b h n d')
-        _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
-
-        kernels = compile_talking_heads_kernels(spec)
-        dummy_u8, dummy_f32 = dummy_buffers(q.device)
-        mask_buf = default(mask_u8, dummy_u8)
-        weights = (default(pre_w, dummy_f32), default(post_w, dummy_f32), default(ps_w, dummy_f32))
-        stat_bufs = (default(q_sq, dummy_f32), default(k_sq, dummy_f32), default(curv_f32, dummy_f32))
-
-        num_q_blocks = ceil_div(q_len, kernels.block_outer)
-        q_launch = dict(threads = (num_q_blocks * kernels.threads, 1, batch), group_size = (kernels.threads, 1, 1))
-        mask_cfg = (int(window_size), *mask_strides)
-        f_cfg = (float(scale), float(softclamp_value), float(score.curv_scalar), 0.0)
-
-        grad_q = grad_k = grad_v = grad_sink = grad_pre = grad_post = grad_ps = grad_curv = None
-
-        if spec.has_post or spec.has_pre_scale_post:
-            delta_vec = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
-            post_partials = torch.zeros((batch * num_q_blocks, heads, heads), dtype = torch.float32, device = q.device) if spec.has_post else dummy_f32
-            ps_partials = torch.zeros((batch * num_q_blocks, heads, heads), dtype = torch.float32, device = q.device) if spec.has_pre_scale_post else dummy_f32
-
-            kernels.lib.talking_bwd_delta_dw(
-                q, k, v, grad_out, lse, delta_vec, *weights, post_partials, ps_partials, mask_buf, *stat_bufs,
-                (q_len, k_len, kv_heads, 0), mask_cfg, f_cfg, **q_launch
+        def tiled_fn(q_i, k_i, v_i, s_i, pre_i, post_i, ps_i, c_i):
+            return mps_talking_heads_tiled_forward(
+                q_i, k_i, v_i, s_i, pre_i, post_i, ps_i, c_i,
+                mask_u8, is_full_mask, causal, scale, softclamp_value, window_size, gqa_mod_layout,
+                score, spec.cog_mode, cog_mask_bool
             )
 
-            if spec.has_post and ctx.needs_input_grad[8]:
-                grad_post = reduce_talking_heads_grad(post_partials, post_meta)
-            if spec.has_pre_scale_post and ctx.needs_input_grad[9]:
-                grad_ps = reduce_talking_heads_grad(ps_partials, ps_meta)
-        else:
-            delta_vec = (out.float() * grad_out.float()).sum(dim = -1).contiguous()
+        t_out = eval_jvp_via_vjp(
+            tiled_fn,
+            (q, k, v, sink_logits, pre_in, post_in, ps_in, curv_in),
+            (tq, tk, tv, tsink, tpre, tpost, tps, tcurv),
+            out
+        )
+        return (t_out,) + (None,) * 7
+
+    @staticmethod
+    def backward(ctx, grad_out, *_):
+        from x_transformers.attend.mps_flash_ad import mps_talking_heads_tiled_forward
+
+        (
+            q, k, v, sink_logits, pre_in, post_in, ps_in, curv_in,
+            out, lse, mask_u8, sink_f32, pre_w, post_w, ps_w, q_sq, k_sq, curv_f32, cog_u8
+        ) = ctx.saved_tensors
+        spec = ctx.spec
+        scale, softclamp_value, window_size, mask_strides, sink_dtype, pre_meta, post_meta, ps_meta, score, cog_mask_bool = ctx.params
+        is_full_mask, causal, gqa_mod_layout = ctx.extra
 
         need_q, need_k, need_v = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        need_sink = exists(sink_logits) and ctx.needs_input_grad[6]
         need_pre = spec.has_pre and ctx.needs_input_grad[7]
+        need_post = spec.has_post and ctx.needs_input_grad[8]
+        need_ps = spec.has_pre_scale_post and ctx.needs_input_grad[9]
         need_curv = is_minkowski_score_mode(spec.score_mode) and spec.curv_is_tensor and ctx.needs_input_grad[10]
 
-        if need_q or need_pre or need_curv:
-            dq_f32 = torch.zeros((batch, heads, q_len, dim_qk), dtype = torch.float32, device = q.device) if need_q else dummy_f32
-            pre_partials = torch.zeros((batch * num_q_blocks, heads, heads), dtype = torch.float32, device = q.device) if spec.has_pre else dummy_f32
-            d_curv_partials = torch.zeros((batch * num_q_blocks, heads), dtype = torch.float32, device = q.device) if need_curv else dummy_f32
-            dq_flags = int(need_q) | (int(need_curv) << 1)
+        if needs_higher_order(q, k, v, sink_logits, pre_in, post_in, ps_in, curv_in, grad_out):
+            def tiled_fn(q_i, k_i, v_i, s_i, pre_i, post_i, ps_i, c_i):
+                return mps_talking_heads_tiled_forward(
+                    q_i, k_i, v_i, s_i, pre_i, post_i, ps_i, c_i,
+                    mask_u8, is_full_mask, causal, scale, softclamp_value, window_size, gqa_mod_layout,
+                    score, spec.cog_mode, cog_mask_bool
+                )
 
-            kernels.lib.talking_bwd_dq(
-                q, k, v, grad_out, lse, delta_vec, dq_f32, *weights, pre_partials, mask_buf, *stat_bufs, d_curv_partials,
-                (q_len, k_len, kv_heads, dq_flags), mask_cfg, f_cfg, **q_launch
+            gq, gk, gv, gsink, gpre, gpost, gps, gcurv = eval_vjp(
+                tiled_fn,
+                (q, k, v, sink_logits, pre_in, post_in, ps_in, curv_in),
+                grad_out.to(q.dtype),
+                (need_q, need_k, need_v, need_sink, need_pre, need_post, need_ps, need_curv)
             )
+            return gq, gk, gv, None, None, None, gsink, gpre, gpost, gps, gcurv, None, None, None, None, None, None, None
 
-            if need_q:
-                grad_q = cast_tensor(dq_f32, dtype = q.dtype)
-            if need_pre:
-                grad_pre = reduce_talking_heads_grad(pre_partials, pre_meta)
-            if need_curv:
-                grad_curv = restore_curv_grad(d_curv_partials, score.curv_per_head, score.curv_meta)
+        with raw_kernel_context():
+            q, k, v, out = (ensure_aligned(unwrap_primal(t)) for t in (q, k, v, out))
+            grad_out = ensure_aligned(unwrap_primal(grad_out).to(q.dtype))
+            batch, heads, q_len, dim_qk = shape(q, 'b h n d')
+            _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
 
-        if need_k or need_v:
-            dk_f32 = torch.zeros((batch, kv_heads, k_len, dim_qk), dtype = torch.float32, device = q.device) if need_k else dummy_f32
-            dv_f32 = torch.zeros((batch, kv_heads, k_len, dim_v), dtype = torch.float32, device = q.device) if need_v else dummy_f32
-            dkv_flags = int(need_k) | (int(need_v) << 1)
+            synced_curv = ensure_aligned(unwrap_primal(curv_in).float().reshape(-1)) if (is_minkowski_score_mode(spec.score_mode) and spec.curv_is_tensor and exists(curv_in)) else curv_f32
+            kernels = compile_talking_heads_kernels(spec)
+            dummy_u8, dummy_f32 = dummy_buffers(q.device)
+            mask_buf = default(mask_u8, dummy_u8)
+            cog_buf = default(cog_u8, dummy_u8)
+            weights = (default(pre_w, dummy_f32), default(post_w, dummy_f32), default(ps_w, dummy_f32))
+            stat_bufs = (default(q_sq, dummy_f32), default(k_sq, dummy_f32), default(synced_curv, dummy_f32))
 
-            kernels.lib.talking_bwd_dkv(
-                q, k, v, grad_out, lse, delta_vec, dk_f32, dv_f32, *weights, mask_buf, *stat_bufs,
-                (q_len, k_len, kv_heads, dkv_flags), mask_cfg, f_cfg,
-                threads = (ceil_div(k_len, kernels.block_outer) * kernels.threads, 1, batch), group_size = (kernels.threads, 1, 1)
-            )
+            num_q_blocks = ceil_div(q_len, kernels.block_outer)
+            q_launch = dict(threads = (num_q_blocks * kernels.threads, 1, batch), group_size = (kernels.threads, 1, 1))
+            mask_cfg = (int(window_size), *mask_strides)
+            f_cfg = (float(scale), float(softclamp_value), float(score.curv_scalar), 0.0)
 
-            if need_k:
-                grad_k = cast_tensor(dk_f32, dtype = k.dtype)
-            if need_v:
-                grad_v = cast_tensor(dv_f32, dtype = v.dtype)
+            grad_q = grad_k = grad_v = grad_sink = grad_pre = grad_post = grad_ps = grad_curv = None
 
-        if exists(sink_f32) and ctx.needs_input_grad[6]:
-            grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, spec.sink_per_query, sink_dtype)
+            if spec.has_post or spec.has_pre_scale_post:
+                delta_vec = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
+                post_partials = torch.zeros((batch * num_q_blocks, heads, heads), dtype = torch.float32, device = q.device) if spec.has_post else dummy_f32
+                ps_partials = torch.zeros((batch * num_q_blocks, heads, heads), dtype = torch.float32, device = q.device) if spec.has_pre_scale_post else dummy_f32
 
-        return grad_q, grad_k, grad_v, None, None, None, grad_sink, grad_pre, grad_post, grad_ps, grad_curv, None, None, None, None, None, None
+                kernels.lib.talking_bwd_delta_dw(
+                    q, k, v, grad_out, lse, delta_vec, *weights, post_partials, ps_partials, mask_buf, *stat_bufs,
+                    (q_len, k_len, kv_heads, 0), mask_cfg, f_cfg, cog_buf, **q_launch
+                )
+
+                if need_post:
+                    grad_post = reduce_talking_heads_grad(post_partials, post_meta)
+                if need_ps:
+                    grad_ps = reduce_talking_heads_grad(ps_partials, ps_meta)
+            else:
+                delta_vec = (out.float() * grad_out.float()).sum(dim = -1).contiguous()
+
+            if need_q or need_pre or need_curv:
+                dq_f32 = torch.zeros((batch, heads, q_len, dim_qk), dtype = torch.float32, device = q.device) if need_q else dummy_f32
+                pre_partials = torch.zeros((batch * num_q_blocks, heads, heads), dtype = torch.float32, device = q.device) if spec.has_pre else dummy_f32
+                d_curv_partials = torch.zeros((batch * num_q_blocks, heads), dtype = torch.float32, device = q.device) if need_curv else dummy_f32
+                dq_flags = int(need_q) | (int(need_curv) << 1)
+
+                kernels.lib.talking_bwd_dq(
+                    q, k, v, grad_out, lse, delta_vec, dq_f32, *weights, pre_partials, mask_buf, *stat_bufs, d_curv_partials,
+                    (q_len, k_len, kv_heads, dq_flags), mask_cfg, f_cfg, cog_buf, **q_launch
+                )
+
+                if need_q:
+                    grad_q = cast_tensor(dq_f32, dtype = q.dtype)
+                if need_pre:
+                    grad_pre = reduce_talking_heads_grad(pre_partials, pre_meta)
+                if need_curv:
+                    grad_curv = restore_curv_grad(d_curv_partials, score.curv_per_head, score.curv_meta)
+
+            if need_k or need_v:
+                dk_f32 = torch.zeros((batch, kv_heads, k_len, dim_qk), dtype = torch.float32, device = q.device) if need_k else dummy_f32
+                dv_f32 = torch.zeros((batch, kv_heads, k_len, dim_v), dtype = torch.float32, device = q.device) if need_v else dummy_f32
+                dkv_flags = int(need_k) | (int(need_v) << 1)
+
+                kernels.lib.talking_bwd_dkv(
+                    q, k, v, grad_out, lse, delta_vec, dk_f32, dv_f32, *weights, mask_buf, *stat_bufs,
+                    (q_len, k_len, kv_heads, dkv_flags), mask_cfg, f_cfg, cog_buf,
+                    threads = (ceil_div(k_len, kernels.block_outer) * kernels.threads, 1, batch), group_size = (kernels.threads, 1, 1)
+                )
+
+                if need_k:
+                    grad_k = cast_tensor(dk_f32, dtype = k.dtype)
+                if need_v:
+                    grad_v = cast_tensor(dv_f32, dtype = v.dtype)
+
+            if exists(sink_f32) and need_sink:
+                grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, spec.sink_per_query, sink_dtype, spec.cog_mode, cog_mask_bool)
+
+            return grad_q, grad_k, grad_v, None, None, None, grad_sink, grad_pre, grad_post, grad_ps, grad_curv, None, None, None, None, None, None, None
 
 def mps_flash_attention(
     q: Tensor,
@@ -3398,6 +3920,7 @@ def mps_flash_attention(
     minkowski_curvature: float | Tensor | None = None,
     minkowski_geodesic: bool = False,
     minkowski_antipodal: bool = False,
+    cog_signed: CogSignedSpec = False,
     rotary_pos_emb: Tensor | tuple[Tensor, Tensor | float | None] | None = None,
     context_rotary_pos_emb: Tensor | tuple[Tensor, Tensor | float | None] | None = None,
     polar_pos_emb: Tensor | tuple[Tensor, Tensor | None] | None = None,
@@ -3421,6 +3944,7 @@ def mps_flash_attention(
         minkowski_antipodal = minkowski_antipodal,
         finalize = ensure_aligned
     )
+    cog = prepare_cog_signed(cog_signed, heads, q.device, finalize = ensure_aligned)
     curv_in = minkowski_curvature if torch.is_tensor(minkowski_curvature) else None
 
     _, polar_bias = unpack_polar_pair(polar_pos_emb)
@@ -3454,14 +3978,14 @@ def mps_flash_attention(
             out = launch_talking_heads_forward(
                 q, k, v, mask_u8, is_full_mask, mask_strides, sink_logits,
                 pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads,
-                causal, attn_scale, softclamp, window, gqa_mod_layout, score
+                causal, attn_scale, softclamp, window, gqa_mod_layout, score, cog
             )[3]
         else:
             out = MPSTalkingHeadsFlashAttention.apply(
                 q, k, v, mask_u8, is_full_mask, mask_strides, sink_logits,
                 pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads, curv_in,
-                causal, attn_scale, softclamp, window, gqa_mod_layout, score
-            )
+                causal, attn_scale, softclamp, window, gqa_mod_layout, score, cog
+            )[0]
 
         if exists(row_alive) and (exists(post_talking_heads) or exists(pre_scale_post_talking_heads)):
             out = out * row_alive
@@ -3477,14 +4001,14 @@ def mps_flash_attention(
     if not needs_autograd(q, k, v, sink_logits, polar_bias, rel_w, rel_bank, curv_in):
         return launch_flash_forward(
             q, k, v, mask_u8, is_full_mask, mask_strides, sink_logits,
-            causal, attn_scale, softclamp, window, gqa_mod_layout, pos, score
+            causal, attn_scale, softclamp, window, gqa_mod_layout, pos, score, cog
         )[3]
 
     return MPSFlashAttention.apply(
         q, k, v, sink_logits, polar_bias, rel_w, rel_bank, curv_in,
         mask_u8, is_full_mask, mask_strides,
-        causal, attn_scale, softclamp, window, gqa_mod_layout, pos, score
-    )
+        causal, attn_scale, softclamp, window, gqa_mod_layout, pos, score, cog
+    )[0]
 
 # lucid preconditioner (metal / mps, zero O(N^2) hbm, head_dim <= 128)
 
@@ -3853,65 +4377,63 @@ def launch_lucid_precond_forward(
     k: Tensor, v: Tensor, beta: Tensor | None, key_mask: Tensor | None,
     scale: float, chunk_size: int | None, eps: float
 ):
-    k, v = k.contiguous(), v.contiguous()
-    batch, kv_heads, seq_len, dim_k = shape(k, 'b hkv n d')
-    dim_v = size(v, 'b hkv n [dv]', b = batch, hkv = kv_heads, n = seq_len)
-    has_beta = exists(beta)
+    with raw_kernel_context():
+        k, v = unwrap_primal(k).contiguous(), unwrap_primal(v).contiguous()
+        beta = unwrap_optional_primal(beta)
+        key_mask = unwrap_optional_primal(key_mask)
+        batch, kv_heads, seq_len, dim_k = shape(k, 'b hkv n d')
+        dim_v = size(v, 'b hkv n [dv]', b = batch, hkv = kv_heads, n = seq_len)
+        has_beta = exists(beta)
 
-    if has_beta:
-        assert beta.device.type == 'mps'
-        shape(beta, 'b hkv n', b = batch, hkv = kv_heads, n = seq_len)
+        if has_beta:
+            assert beta.device.type == 'mps'
+            shape(beta, 'b hkv n', b = batch, hkv = kv_heads, n = seq_len)
 
-    beta_buf = beta.to(k.dtype).contiguous() if has_beta else k.new_empty(1)
-    key_mask_u8 = normalize_flash_mask(key_mask, None, batch, 1, 1, seq_len, k.device)[0]
-    dummy_u8 = dummy_buffers(k.device)[0]
+        beta_buf = beta.to(k.dtype).contiguous() if has_beta else k.new_empty(1)
+        key_mask_u8 = normalize_flash_mask(key_mask, None, batch, 1, 1, seq_len, k.device)[0]
+        dummy_u8 = dummy_buffers(k.device)[0]
 
-    spec = LucidSpec(
-        dtype = k.dtype,
-        dim_k_pad = round_up_multiple(dim_k, 8),
-        dim_v_pad = round_up_multiple(dim_v, 8),
-        has_beta = has_beta,
-        has_key_mask = exists(key_mask_u8)
-    )
-    kernels = compile_lucid_kernels(spec)
-
-    chunk_len = seq_len if (not exists(chunk_size) or chunk_size >= seq_len) else int(chunk_size)
-    assert chunk_len > 0
-
-    k_norm = torch.empty((batch, kv_heads, seq_len, dim_k), dtype = torch.float32, device = k.device)
-    inv_rms = torch.empty((batch, kv_heads, seq_len), dtype = torch.float32, device = k.device)
-    precond_f32 = torch.empty((batch, kv_heads, seq_len, dim_v), dtype = torch.float32, device = k.device)
-
-    kernels.lib.lucid_rmsnorm_k(
-        k, k_norm, inv_rms, seq_len, dim_k, kv_heads, float(eps),
-        threads = (seq_len * 32, kv_heads, batch), group_size = (32, 1, 1)
-    )
-    kernels.lib.lucid_tril_solve_fwd(
-        k_norm, v, beta_buf, default(key_mask_u8, dummy_u8), precond_f32,
-        seq_len, dim_k, dim_v, kv_heads, chunk_len, float(scale) * LOG2E, (float(dim_k) * float(scale)) * LOG2E,
-        threads = (ceil_div(seq_len, chunk_len) * kernels.solve_threads, kv_heads, batch),
-        group_size = (kernels.solve_threads, 1, 1)
-    )
-
-    return k_norm, inv_rms, precond_f32, v, beta_buf, key_mask_u8, chunk_len, spec
-
-class MPSLucidPrecondition(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, k, v, beta, key_mask, scale, chunk_size, eps):
-        k_norm, inv_rms, precond_f32, v_contig, beta_buf, key_mask_u8, chunk_len, spec = launch_lucid_precond_forward(
-            k, v, beta, key_mask, scale, chunk_size, eps
+        spec = LucidSpec(
+            dtype = k.dtype,
+            dim_k_pad = round_up_multiple(dim_k, 8),
+            dim_v_pad = round_up_multiple(dim_v, 8),
+            has_beta = has_beta,
+            has_key_mask = exists(key_mask_u8)
         )
-        ctx.save_for_backward(k_norm, inv_rms, precond_f32, v_contig if spec.has_beta else None, beta_buf, key_mask_u8)
-        ctx.spec = spec
-        ctx.params = (float(scale), chunk_len, v.dtype, beta.dtype if exists(beta) else k.dtype)
-        return cast_tensor(precond_f32, dtype = v.dtype)
+        kernels = compile_lucid_kernels(spec)
 
-    @staticmethod
-    def backward(ctx, grad_precond):
-        k_norm, inv_rms, precond_f32, v_saved, beta_buf, key_mask_u8 = ctx.saved_tensors
-        spec = ctx.spec
-        scale, chunk_len, v_dtype, beta_dtype = ctx.params
+        chunk_len = seq_len if (not exists(chunk_size) or chunk_size >= seq_len) else int(chunk_size)
+        assert chunk_len > 0
 
+        k_norm = torch.empty((batch, kv_heads, seq_len, dim_k), dtype = torch.float32, device = k.device)
+        inv_rms = torch.empty((batch, kv_heads, seq_len), dtype = torch.float32, device = k.device)
+        precond_f32 = torch.empty((batch, kv_heads, seq_len, dim_v), dtype = torch.float32, device = k.device)
+
+        kernels.lib.lucid_rmsnorm_k(
+            k, k_norm, inv_rms, seq_len, dim_k, kv_heads, float(eps),
+            threads = (seq_len * 32, kv_heads, batch), group_size = (32, 1, 1)
+        )
+        kernels.lib.lucid_tril_solve_fwd(
+            k_norm, v, beta_buf, default(key_mask_u8, dummy_u8), precond_f32,
+            seq_len, dim_k, dim_v, kv_heads, chunk_len, float(scale) * LOG2E, (float(dim_k) * float(scale)) * LOG2E,
+            threads = (ceil_div(seq_len, chunk_len) * kernels.solve_threads, kv_heads, batch),
+            group_size = (kernels.solve_threads, 1, 1)
+        )
+
+        return k_norm, inv_rms, precond_f32, v, beta_buf, key_mask_u8, chunk_len, spec
+
+def _run_mps_lucid_bwd(
+    k_norm: Tensor, inv_rms: Tensor, precond_f32: Tensor,
+    v_saved: Tensor | None, beta_buf: Tensor, key_mask_u8: Tensor | None,
+    grad_precond: Tensor, spec: LucidSpec, scale: float, chunk_len: int,
+    v_dtype: torch.dtype, beta_dtype: torch.dtype,
+    need_k: bool, need_v: bool, need_beta: bool
+):
+    with raw_kernel_context():
+        k_norm, inv_rms, precond_f32, beta_buf, grad_precond = (
+            unwrap_primal(t) for t in (k_norm, inv_rms, precond_f32, beta_buf, grad_precond)
+        )
+        v_saved, key_mask_u8 = unwrap_optional_primal(v_saved), unwrap_optional_primal(key_mask_u8)
         grad_precond = grad_precond.contiguous().to(v_dtype)
         batch, kv_heads, seq_len, dim_k = shape(k_norm, 'b hkv n dk')
         dim_v = size(precond_f32, 'b hkv n [dv]')
@@ -3929,17 +4451,15 @@ class MPSLucidPrecondition(torch.autograd.Function):
             group_size = (kernels.solve_threads, 1, 1)
         )
 
-        if ctx.needs_input_grad[1]:
+        if need_v:
             grad_v_f32 = grad_v_tilde_f32 * rearrange(beta_buf.float(), 'b h n -> b h n 1') if spec.has_beta else grad_v_tilde_f32
             grad_v_out = cast_tensor(grad_v_f32, dtype = v_dtype)
         else:
             grad_v_out = None
 
-        need_k = ctx.needs_input_grad[0]
-        need_beta = spec.has_beta and ctx.needs_input_grad[2]
-
-        if not (need_k or need_beta):
-            return None, grad_v_out, None, None, None, None, None
+        do_beta = spec.has_beta and need_beta
+        if not (need_k or do_beta):
+            return None, grad_v_out, None, grad_v_tilde_f32
 
         grad_k_buf = torch.empty((batch, kv_heads, seq_len, dim_k), dtype = v_dtype, device = precond_f32.device)
         grad_beta_buf = (
@@ -3956,16 +4476,209 @@ class MPSLucidPrecondition(torch.autograd.Function):
         )
 
         grad_beta_out = None
-        if need_beta:
+        if do_beta:
             grad_beta_f32 = grad_beta_buf + (grad_v_tilde_f32 * v_saved.float()).sum(dim = -1)
             grad_beta_out = grad_beta_f32.to(beta_dtype)
 
-        return (
-            grad_k_buf if need_k else None,
-            grad_v_out,
-            grad_beta_out,
-            None, None, None, None
+        return (grad_k_buf if need_k else None), grad_v_out, grad_beta_out, grad_v_tilde_f32
+
+class MPSLucidPreconditionJVP(torch.autograd.Function):
+    @staticmethod
+    def forward(k, v, beta, t_k, t_v, t_beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, spec, params):
+        from x_transformers.attend.mps_flash_ad import launch_mps_lucid_jvp
+
+        scale, chunk_len, v_dtype, beta_dtype = params
+        t_y, t_k_norm, alpha_k = launch_mps_lucid_jvp(
+            k_norm, inv_rms, precond_f32, v.contiguous() if spec.has_beta else None, beta_buf, key_mask_u8,
+            t_k, t_v, t_beta, spec, scale, chunk_len
         )
+        return cast_tensor(t_y, dtype = v_dtype), t_y.detach(), detach_optional(t_k_norm), detach_optional(alpha_k)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        k, v, beta, t_k, t_v, t_beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, spec, params = inputs
+        _, t_y_f32, t_k_norm, alpha_k = output
+        ctx.mark_non_differentiable(*filter(exists, (t_y_f32, t_k_norm, alpha_k)))
+        ctx.save_for_backward(k, v, beta, t_k, t_v, t_beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, t_y_f32, t_k_norm, alpha_k)
+        ctx.spec = spec
+        ctx.params = params
+
+    @staticmethod
+    def backward(ctx, grad_t_y, *_):
+        from x_transformers.attend.mps_flash_ad import launch_mps_lucid_hvp
+
+        k, v, beta, t_k, t_v, t_beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, t_y_f32, t_k_norm, alpha_k = ctx.saved_tensors
+        spec = ctx.spec
+        scale, chunk_len, v_dtype, beta_dtype = ctx.params
+        need_k, need_v, need_beta, need_tk, need_tv, need_tb = ctx.needs_input_grad[:6]
+
+        v_k, v_v, v_beta, grad_v_tilde_f32 = _run_mps_lucid_bwd(
+            k_norm, inv_rms, precond_f32, v.contiguous() if spec.has_beta else None, beta_buf, key_mask_u8,
+            grad_t_y, spec, scale, chunk_len, v_dtype, beta_dtype,
+            need_tk and exists(t_k), need_tv and exists(t_v), need_tb and exists(t_beta)
+        )
+        h_k, h_v, h_beta = launch_mps_lucid_hvp(
+            k_norm, inv_rms, precond_f32, grad_v_tilde_f32,
+            v.contiguous() if spec.has_beta else None, beta_buf, key_mask_u8,
+            t_k, t_v, t_beta, t_y_f32, t_k_norm, alpha_k,
+            spec, scale, chunk_len, v_dtype, beta_dtype,
+            need_k, need_v, need_beta
+        )
+        return h_k, h_v, h_beta, v_k, v_v, v_beta, None, None, None, None, None, None, None
+
+class MPSLucidPreconditionBwd(torch.autograd.Function):
+    @staticmethod
+    def forward(k, v, beta, grad_precond, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, spec, params, need_flags):
+        scale, chunk_len, v_dtype, beta_dtype = params
+        need_k, need_v, need_beta = need_flags
+        gk, gv, gb, grad_v_tilde_f32 = _run_mps_lucid_bwd(
+            k_norm, inv_rms, precond_f32, v.contiguous() if spec.has_beta else None, beta_buf, key_mask_u8,
+            grad_precond, spec, scale, chunk_len, v_dtype, beta_dtype,
+            need_k, need_v, need_beta
+        )
+        return gk, gv, gb, grad_v_tilde_f32.detach()
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        k, v, beta, grad_precond, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, spec, params, need_flags = inputs
+        _, _, _, grad_v_tilde_f32 = output
+        ctx.mark_non_differentiable(grad_v_tilde_f32)
+        saved = (k, v, beta, grad_precond, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, grad_v_tilde_f32)
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
+        ctx.spec = spec
+        ctx.params = params
+        ctx.need_flags = need_flags
+
+    @staticmethod
+    def backward(ctx, ddk, ddv, ddb, _):
+        from x_transformers.attend.mps_flash_ad import launch_mps_lucid_hvp, launch_mps_lucid_jvp
+
+        k, v, beta, grad_precond, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, grad_v_tilde_f32 = ctx.saved_tensors
+        spec = ctx.spec
+        scale, chunk_len, v_dtype, beta_dtype = ctx.params
+        need_k, need_v, need_beta, need_g = ctx.needs_input_grad[:4]
+
+        t_y, t_k_norm, alpha_k = launch_mps_lucid_jvp(
+            k_norm, inv_rms, precond_f32, v.contiguous() if spec.has_beta else None, beta_buf, key_mask_u8,
+            ddk, ddv, ddb, spec, scale, chunk_len
+        )
+        h_k, h_v, h_beta = launch_mps_lucid_hvp(
+            k_norm, inv_rms, precond_f32, grad_v_tilde_f32,
+            v.contiguous() if spec.has_beta else None, beta_buf, key_mask_u8,
+            ddk, ddv, ddb, t_y, t_k_norm, alpha_k,
+            spec, scale, chunk_len, v_dtype, beta_dtype,
+            need_k, need_v, need_beta
+        )
+        grad_g = cast_tensor(t_y, dtype = grad_precond.dtype) if need_g else None
+        return h_k, h_v, h_beta, grad_g, None, None, None, None, None, None, None, None
+
+    @staticmethod
+    def jvp(ctx, tk, tv, tb, tg, *_):
+        from x_transformers.attend.mps_flash_ad import launch_mps_lucid_hvp, launch_mps_lucid_jvp
+
+        k, v, beta, grad_precond, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, grad_v_tilde_f32 = ctx.saved_for_forward
+        spec = ctx.spec
+        scale, chunk_len, v_dtype, beta_dtype = ctx.params
+        need_k, need_v, need_beta = ctx.need_flags
+
+        h_k = h_v = h_beta = None
+        if exists(tk) or exists(tv) or exists(tb):
+            t_y, t_k_norm, alpha_k = launch_mps_lucid_jvp(
+                k_norm, inv_rms, precond_f32, v.contiguous() if spec.has_beta else None, beta_buf, key_mask_u8,
+                tk, tv, tb, spec, scale, chunk_len
+            )
+            h_k, h_v, h_beta = launch_mps_lucid_hvp(
+                k_norm, inv_rms, precond_f32, grad_v_tilde_f32,
+                v.contiguous() if spec.has_beta else None, beta_buf, key_mask_u8,
+                tk, tv, tb, t_y, t_k_norm, alpha_k,
+                spec, scale, chunk_len, v_dtype, beta_dtype,
+                need_k, need_v, need_beta
+            )
+
+        if exists(tg):
+            v_grads = _run_mps_lucid_bwd(
+                k_norm, inv_rms, precond_f32, v.contiguous() if spec.has_beta else None, beta_buf, key_mask_u8,
+                tg, spec, scale, chunk_len, v_dtype, beta_dtype,
+                need_k, need_v, need_beta
+            )[:3]
+            h_k, h_v, h_beta = (add_optional(h, v) for h, v in zip((h_k, h_v, h_beta), v_grads))
+
+        return h_k, h_v, h_beta, None
+
+class MPSLucidPrecondition(torch.autograd.Function):
+    @staticmethod
+    def forward(k, v, beta, key_mask, scale, chunk_size, eps):
+        k_norm, inv_rms, precond_f32, _, beta_buf, key_mask_u8, chunk_len, _ = launch_lucid_precond_forward(
+            k, v, beta, key_mask, scale, chunk_size, eps
+        )
+        return (
+            cast_tensor(precond_f32, dtype = v.dtype),
+            k_norm.detach(), inv_rms.detach(), precond_f32.detach(), beta_buf.detach(), detach_optional(key_mask_u8)
+        )
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        k, v, beta, key_mask, scale, chunk_size, eps = inputs
+        _, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8 = output
+        ctx.mark_non_differentiable(*filter(exists, (k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8)))
+
+        _, _, seq_len, dim_k = shape(k, 'b hkv n d')
+        dim_v = v.shape[-1]
+        chunk_len = seq_len if (not exists(chunk_size) or chunk_size >= seq_len) else int(chunk_size)
+        spec = LucidSpec(
+            dtype = k.dtype,
+            dim_k_pad = round_up_multiple(dim_k, 8),
+            dim_v_pad = round_up_multiple(dim_v, 8),
+            has_beta = exists(beta),
+            has_key_mask = exists(key_mask_u8)
+        )
+        saved = (k, v, beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8)
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
+        ctx.spec = spec
+        ctx.params = (float(scale), chunk_len, v.dtype, beta.dtype if exists(beta) else k.dtype)
+
+    @staticmethod
+    def jvp(ctx, t_k, t_v, t_beta, *_):
+        from x_transformers.attend.mps_flash_ad import launch_mps_lucid_jvp
+
+        k, v, beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8 = ctx.saved_for_forward
+        spec = ctx.spec
+        scale, chunk_len, v_dtype, beta_dtype = ctx.params
+
+        if not needs_higher_order(k, v, beta, t_k, t_v, t_beta):
+            t_y, _, _ = launch_mps_lucid_jvp(
+                k_norm, inv_rms, precond_f32, v.contiguous() if spec.has_beta else None, beta_buf, key_mask_u8,
+                t_k, t_v, t_beta, spec, scale, chunk_len
+            )
+            return cast_tensor(t_y, dtype = v_dtype), None, None, None, None, None
+
+        t_out = MPSLucidPreconditionJVP.apply(
+            k, v, beta, t_k, t_v, t_beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, spec, ctx.params
+        )[0]
+        return t_out, None, None, None, None, None
+
+    @staticmethod
+    def backward(ctx, grad_precond, *_):
+        k, v, beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8 = ctx.saved_tensors
+        spec = ctx.spec
+        scale, chunk_len, v_dtype, beta_dtype = ctx.params
+        need_k, need_v, need_beta = ctx.needs_input_grad[:3]
+
+        if not needs_higher_order(k, v, beta, grad_precond):
+            gk, gv, gb, _ = _run_mps_lucid_bwd(
+                k_norm, inv_rms, precond_f32, v.contiguous() if spec.has_beta else None, beta_buf, key_mask_u8,
+                grad_precond, spec, scale, chunk_len, v_dtype, beta_dtype,
+                need_k, need_v, need_beta
+            )
+            return gk, gv, gb, None, None, None, None
+
+        gk, gv, gb, _ = MPSLucidPreconditionBwd.apply(
+            k, v, beta, grad_precond, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8,
+            spec, ctx.params, (need_k, need_v, need_beta)
+        )
+        return gk, gv, gb, None, None, None, None
 
 def mps_lucid_precondition(
     k: Tensor,
@@ -3989,7 +4702,7 @@ def mps_lucid_precondition(
     if not needs_autograd(k, v, beta):
         return cast_tensor(launch_lucid_precond_forward(k, v, beta, key_mask, scale, chunk_size, eps)[2], dtype = v.dtype)
 
-    return MPSLucidPrecondition.apply(k, v, beta, key_mask, scale, chunk_size, float(eps))
+    return MPSLucidPrecondition.apply(k, v, beta, key_mask, scale, chunk_size, float(eps))[0]
 
 def mps_lucid_attention(
     q: Tensor,
@@ -4549,19 +5262,21 @@ def mps_distance_fwd(
     mode: int,
     eps: float
 ) -> Tensor:
-    batch, m, n = shape(dot, 'b m n')
-    out = torch.empty_like(dot)
-    num_groups = ceil_div(m * n, 256)
+    with raw_kernel_context():
+        dot, x_sq, y_sq, u_x, u_y, curv = (unwrap_primal(t).contiguous() for t in (dot, x_sq, y_sq, u_x, u_y, curv))
+        batch, m, n = shape(dot, 'b m n')
+        out = torch.empty_like(dot)
+        num_groups = ceil_div(m * n, 256)
 
-    compile_distance_lib().distance_fwd(
-        dot, x_sq, y_sq, u_x, u_y, curv, out,
-        (m, n, mode, 0),
-        (float(eps), 0.0, 0.0, 0.0),
-        threads = (num_groups * 256, batch),
-        group_size = (256, 1)
-    )
+        compile_distance_lib().distance_fwd(
+            dot, x_sq, y_sq, u_x, u_y, curv, out,
+            (m, n, mode, 0),
+            (float(eps), 0.0, 0.0, 0.0),
+            threads = (num_groups * 256, batch),
+            group_size = (256, 1)
+        )
 
-    return out
+        return out
 
 def mps_distance_bwd(
     grad_out: Tensor,
@@ -4575,20 +5290,24 @@ def mps_distance_bwd(
     eps: float,
     need_grad_c: bool
 ) -> tuple[Tensor, Tensor | None, Tensor | None]:
-    batch, m, n = shape(dot, 'b m n')
-    grad_dot = torch.empty_like(dot)
-    is_antipodal = mode in (DIST_MODE_ANTIPODAL_EUCLIDEAN, DIST_MODE_ANTIPODAL_MINKOWSKI)
-    grad_sq = torch.empty_like(dot) if is_antipodal else dot.new_empty(1)
-    num_groups = ceil_div(m * n, 256)
-    dc_partials = torch.empty((batch, num_groups), device = dot.device, dtype = torch.float32) if need_grad_c else dot.new_empty(1)
+    with raw_kernel_context():
+        grad_out, dot, x_sq, y_sq, u_x, u_y, curv = (
+            unwrap_primal(t).contiguous() for t in (grad_out, dot, x_sq, y_sq, u_x, u_y, curv)
+        )
+        batch, m, n = shape(dot, 'b m n')
+        grad_dot = torch.empty_like(dot)
+        is_antipodal = mode in (DIST_MODE_ANTIPODAL_EUCLIDEAN, DIST_MODE_ANTIPODAL_MINKOWSKI)
+        grad_sq = torch.empty_like(dot) if is_antipodal else dot.new_empty(1)
+        num_groups = ceil_div(m * n, 256)
+        dc_partials = torch.empty((batch, num_groups), device = dot.device, dtype = torch.float32) if need_grad_c else dot.new_empty(1)
 
-    compile_distance_lib().distance_bwd(
-        grad_out, dot, x_sq, y_sq, u_x, u_y, curv, grad_dot, grad_sq, dc_partials,
-        (m, n, mode, int(need_grad_c)),
-        (float(eps), 0.0, 0.0, 0.0),
-        threads = (num_groups * 256, batch),
-        group_size = (256, 1)
-    )
+        compile_distance_lib().distance_bwd(
+            grad_out, dot, x_sq, y_sq, u_x, u_y, curv, grad_dot, grad_sq, dc_partials,
+            (m, n, mode, int(need_grad_c)),
+            (float(eps), 0.0, 0.0, 0.0),
+            threads = (num_groups * 256, batch),
+            group_size = (256, 1)
+        )
 
-    grad_c = dc_partials.sum(dim = -1) if need_grad_c else None
-    return grad_dot, (grad_sq if is_antipodal else None), grad_c
+        grad_c = dc_partials.sum(dim = -1) if need_grad_c else None
+        return grad_dot, (grad_sq if is_antipodal else None), grad_c

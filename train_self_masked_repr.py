@@ -48,33 +48,52 @@ LossBreakdown = namedtuple('LossBreakdown', ['gen_loss', 'ssl_loss', 'ssl_loss_n
 def exists(v):
     return v is not None
 
-def default(v, d):
-    return v if exists(v) else d
+def default(*args):
+    for arg in args:
+        if exists(arg):
+            return arg
+    return None
 
 def divisible_by(num, den):
     return (num % den) == 0
 
-def resolve_align_layers(
+def resolve_layer_idx(
     depth: int,
-    student_layer: float | int = 0.3,
-    teacher_layer: float | int = 0.7
-) -> tuple[int, int]:
-    assert depth >= 2, 'model depth must be at least 2'
-
-    if isinstance(student_layer, float):
-        assert 0. < student_layer < 1.
-        student_idx = clamp(round(student_layer * depth) - 1, 0, depth - 2)
+    layer: float | int,
+    min_idx = 0,
+    max_idx = None
+) -> int:
+    max_idx = default(max_idx, depth - 1)
+    if isinstance(layer, float):
+        assert 0. < layer <= 1.
+        idx = clamp(round(layer * depth) - 1, min_idx, max_idx)
     else:
-        student_idx = student_layer
+        idx = layer
+    assert min_idx <= idx <= max_idx
+    return idx
 
-    if isinstance(teacher_layer, float):
-        assert 0. < teacher_layer <= 1.
-        teacher_idx = clamp(round(teacher_layer * depth) - 1, student_idx + 1, depth - 1)
-    else:
-        teacher_idx = teacher_layer
+def resolve_exec_orders(
+    base_order: tuple[int, ...],
+    len_block: int,
+    student_layer: float | int,
+    teacher_layer: float | int,
+    student_order: tuple[int, ...] | None = None,
+    teacher_order: tuple[int, ...] | None = None
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    step = len_block if divisible_by(len(base_order), len_block) else 1
+    depth = len(base_order) // step
+    shared = not exists(student_order) and not exists(teacher_order)
 
-    assert 0 <= student_idx < teacher_idx < depth
-    return student_idx, teacher_idx
+    if shared:
+        assert depth >= 2, 'model depth must be at least 2'
+
+    s_idx = resolve_layer_idx(depth, student_layer, max_idx = depth - 2 if shared else depth - 1) if not exists(student_order) else None
+    t_idx = resolve_layer_idx(depth, teacher_layer, min_idx = s_idx + 1 if shared else 0) if not exists(teacher_order) else None
+
+    student_order = tuple(student_order) if exists(student_order) else base_order[:step * (s_idx + 1)]
+    teacher_order = tuple(teacher_order) if exists(teacher_order) else base_order[:step * (t_idx + 1)]
+    assert len(student_order) > 0 and len(teacher_order) > 0
+    return student_order, teacher_order
 
 def mask_logits(logits: Tensor, mask_id: int | None) -> Tensor:
     if not exists(mask_id):
@@ -175,7 +194,8 @@ class SelfDistilledTraining(Module):
         max_mask_prob = 0.5,
         ema_beta = 0.99,
         ema_kwargs: dict = dict(),
-        kl_loss_weight = 0.1
+        kl_loss_weight = 0.1,
+        teacher_layers_execute_order: tuple[int, ...] | None = None
     ):
         super().__init__()
         self.student = AutoregressiveWrapper(net)
@@ -195,6 +215,7 @@ class SelfDistilledTraining(Module):
         self.max_mask_prob = max_mask_prob
         self.kl_loss_weight = kl_loss_weight
         self.has_ssl_loss = kl_loss_weight > 0.
+        self.teacher_exec_order = tuple(teacher_layers_execute_order) if exists(teacher_layers_execute_order) else None
 
         self.register_buffer('zero', tensor(0.), persistent = False)
 
@@ -206,18 +227,21 @@ class SelfDistilledTraining(Module):
         x,
         loss_weight_scale = 1.,
         use_ema = False,
+        layers_execute_order: tuple[int, ...] | None = None,
+        teacher_layers_execute_order: tuple[int, ...] | None = None,
         **kwargs
     ):
         inp, target = x[:, :-1], x[:, 1:]
 
         if not self.training:
             eval_net = self.teacher.ema_model if use_ema else self.student.net
-            loss = ar_cross_entropy(eval_net(inp, **kwargs), target, mask_id = self.mask_id)
+            eval_exec_order = default(teacher_layers_execute_order, layers_execute_order) if use_ema else layers_execute_order
+            loss = ar_cross_entropy(eval_net(inp, layers_execute_order = eval_exec_order, **kwargs), target, mask_id = self.mask_id)
             return loss, LossBreakdown(loss, self.zero, None)
 
         # clean generative pass (zero train-inference gap)
 
-        student_loss = ar_cross_entropy(self.student.net(inp, **kwargs), target, mask_id = self.mask_id)
+        student_loss = ar_cross_entropy(self.student.net(inp, layers_execute_order = layers_execute_order, **kwargs), target, mask_id = self.mask_id)
 
         eff_weight = self.kl_loss_weight * loss_weight_scale
         if not self.has_ssl_loss or eff_weight <= 0.:
@@ -229,10 +253,12 @@ class SelfDistilledTraining(Module):
         student_inp, student_kv_mask = corrupt_tokens(inp, student_mask, self.mask_id)
         teacher_inp, teacher_kv_mask = corrupt_tokens(inp, teacher_mask, self.mask_id)
 
-        student_logits = self.student.net(student_inp, self_attn_kv_mask = student_kv_mask, **kwargs)
+        student_logits = self.student.net(student_inp, self_attn_kv_mask = student_kv_mask, layers_execute_order = layers_execute_order, **kwargs)
+
+        teacher_exec_order = default(teacher_layers_execute_order, self.teacher_exec_order, layers_execute_order)
 
         with torch.no_grad(), temp_eval(self.teacher.ema_model):
-            teacher_logits = self.teacher.ema_model(teacher_inp, self_attn_kv_mask = teacher_kv_mask, **kwargs)
+            teacher_logits = self.teacher.ema_model(teacher_inp, self_attn_kv_mask = teacher_kv_mask, layers_execute_order = teacher_exec_order, **kwargs)
 
         # reverse KL divergence
 
@@ -256,6 +282,8 @@ class SelfMaskedRepTraining(Module):
         rep_loss_weight = 0.3,
         student_layer: float | int = 0.3,
         teacher_layer: float | int = 0.7,
+        student_layers_execute_order: tuple[int, ...] | None = None,
+        teacher_layers_execute_order: tuple[int, ...] | None = None,
         predict_next_teacher = False,
         predict_head_expansion = 4,
         loss_fn = cosine_sim_loss
@@ -281,15 +309,21 @@ class SelfMaskedRepTraining(Module):
         self.rep_loss_weight = rep_loss_weight
         self.has_ssl_loss = rep_loss_weight > 0.
 
-        depth = net.attn_layers.depth
-        len_block = net.attn_layers.len_default_block
+        self.len_block = net.attn_layers.len_default_block
+        self.student_layer = student_layer
+        self.teacher_layer = teacher_layer
+        self.has_custom_teacher_exec = exists(teacher_layers_execute_order)
 
-        self.student_layer, self.teacher_layer = resolve_align_layers(depth, student_layer, teacher_layer)
+        # early-exit or custom layer execution plans (~0.3D student, ~0.7D or more-looped teacher)
 
-        # early-exit layer execution plans (~0.3D for student, ~0.7D for teacher)
-
-        self.student_exec_order = tuple(range(len_block * (self.student_layer + 1)))
-        self.teacher_exec_order = tuple(range(len_block * (self.teacher_layer + 1)))
+        self.student_exec_order, self.teacher_exec_order = resolve_exec_orders(
+            net.attn_layers.layers_execute_order,
+            self.len_block,
+            student_layer,
+            teacher_layer,
+            student_layers_execute_order,
+            teacher_layers_execute_order
+        )
 
         self.predict_next_teacher = predict_next_teacher
         self.loss_fn = loss_fn
@@ -316,18 +350,22 @@ class SelfMaskedRepTraining(Module):
         x,
         loss_weight_scale = 1.,
         use_ema = False,
+        layers_execute_order: tuple[int, ...] | None = None,
+        student_layers_execute_order: tuple[int, ...] | None = None,
+        teacher_layers_execute_order: tuple[int, ...] | None = None,
         **kwargs
     ):
         inp, target = x[:, :-1], x[:, 1:]
 
         if not self.training:
             eval_net = self.teacher.ema_model if use_ema else self.student.net
-            loss = ar_cross_entropy(eval_net(inp, **kwargs), target, mask_id = self.mask_id)
+            eval_exec_order = default(teacher_layers_execute_order, layers_execute_order) if use_ema else layers_execute_order
+            loss = ar_cross_entropy(eval_net(inp, layers_execute_order = eval_exec_order, **kwargs), target, mask_id = self.mask_id)
             return loss, LossBreakdown(loss, self.zero, None)
 
         # clean AR generative pass (zero train-inference gap)
 
-        student_loss = ar_cross_entropy(self.student.net(inp, **kwargs), target, mask_id = self.mask_id)
+        student_loss = ar_cross_entropy(self.student.net(inp, layers_execute_order = layers_execute_order, **kwargs), target, mask_id = self.mask_id)
 
         eff_weight = self.rep_loss_weight * loss_weight_scale
         if not self.has_ssl_loss or eff_weight <= 0.:
@@ -346,26 +384,34 @@ class SelfMaskedRepTraining(Module):
         student_inp, student_kv_mask = corrupt_tokens(inp, student_mask, self.mask_id)
         teacher_inp, teacher_kv_mask = corrupt_tokens(inp, teacher_mask, self.mask_id)
 
-        # early-exit masked student pass (~0.3D)
+        # resolve student & teacher layer execution orders
+
+        student_exec_order = default(student_layers_execute_order, None if exists(layers_execute_order) else self.student_exec_order)
+        teacher_exec_order = default(teacher_layers_execute_order, self.teacher_exec_order if (self.has_custom_teacher_exec or not exists(layers_execute_order)) else None)
+
+        if exists(layers_execute_order):
+            student_exec_order, teacher_exec_order = resolve_exec_orders(tuple(layers_execute_order), self.len_block, self.student_layer, self.teacher_layer, student_exec_order, teacher_exec_order)
+
+        # masked student pass
 
         _, student_cache = self.student.net(
             student_inp,
-            return_intermediates = True,
+            return_embeddings_and_intermediates = True,
             self_attn_kv_mask = student_kv_mask,
-            layers_execute_order = self.student_exec_order,
+            layers_execute_order = student_exec_order,
             **kwargs
         )
 
         student_rep = student_cache.layer_hiddens[-1]
 
-        # early-exit cleaner EMA teacher pass (~0.7D)
+        # cleaner EMA teacher pass (can execute more loops / different layer order)
 
         with torch.no_grad(), temp_eval(self.teacher.ema_model):
             _, teacher_cache = self.teacher.ema_model(
                 x if self.predict_next_teacher else teacher_inp,
-                return_intermediates = True,
+                return_embeddings_and_intermediates = True,
                 self_attn_kv_mask = None if self.predict_next_teacher else teacher_kv_mask,
-                layers_execute_order = self.teacher_exec_order
+                layers_execute_order = teacher_exec_order
             )
 
             teacher_rep = teacher_cache.layer_hiddens[-1]
@@ -445,6 +491,10 @@ def train(
     dim = 384,
     depth = 8,
     heads = 6,
+    weight_tie_layers = False,
+    layers_execute_order = None,
+    student_layers_execute_order = None,
+    teacher_layers_execute_order = None,
     attn_flash = True,
     mask_ratio = 0.25,
     max_mask_prob = 0.5,
@@ -488,6 +538,8 @@ def train(
             dim = dim,
             depth = depth,
             heads = heads,
+            weight_tie_layers = weight_tie_layers,
+            layers_execute_order = tuple(layers_execute_order) if exists(layers_execute_order) else None,
             rotary_pos_emb = True,
             attn_flash = attn_flash
         )
@@ -507,6 +559,8 @@ def train(
             rep_loss_weight = rep_loss_weight,
             student_layer = student_layer,
             teacher_layer = teacher_layer,
+            student_layers_execute_order = student_layers_execute_order,
+            teacher_layers_execute_order = teacher_layers_execute_order,
             predict_next_teacher = predict_next_teacher,
             predict_head_expansion = predict_head_expansion
         )
@@ -517,7 +571,8 @@ def train(
             mask_ratio = mask_ratio,
             max_mask_prob = max_mask_prob,
             ema_beta = ema_beta,
-            kl_loss_weight = rep_loss_weight
+            kl_loss_weight = rep_loss_weight,
+            teacher_layers_execute_order = teacher_layers_execute_order
         )
 
     # enwik8 data

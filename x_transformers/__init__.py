@@ -77,27 +77,24 @@ from x_transformers.entropy_based_tokenizer import EntropyBasedTokenizer
 from x_transformers.attend import (
     Attend,
     Intermediates,
-    tri_dao_flash_attn
-)
-
-from x_transformers.hyperbolic_attend import (
-    HyperbolicAttend
-)
-
-from x_transformers.lucid_attend import (
+    tri_dao_flash_attn,
+    HyperbolicAttend,
+    LearnedDistanceMLP,
+    learned_distance_pairwise,
+    LearnedDistanceAttend,
     LucidAttend,
     LucidPreconditioner,
     lucid_kernel,
     lucid_precondition
 )
 
-from x_transformers.mps_flash import (
+from x_transformers.attend.mps_flash import (
     is_mps_flash_available,
     mps_flash_attention,
     mps_lucid_attention
 )
 
-from x_transformers.triton_flash import (
+from x_transformers.attend.triton_flash import (
     is_triton_flash_available,
     triton_flash_attention,
     triton_lucid_attention,
