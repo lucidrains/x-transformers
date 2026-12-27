@@ -2192,6 +2192,35 @@ def test_nar_custom_schedule():
     sampled = nar.generate()
     assert sampled.shape == (32,)
 
+@param('can_remask', (False, True))
+def test_nar_remask_retained_token(monkeypatch, can_remask):
+    from x_transformers.nonautoregressive_wrapper import NonAutoregressiveWrapper
+
+    model = TransformerWrapper(
+        num_tokens = 3,
+        max_seq_len = 4,
+        attn_layers = Encoder(dim = 16, depth = 1)
+    )
+
+    def predict(seq, **kwargs):
+        # Keep token 0 first, then favor token 1 there once context is available.
+        logits = torch.tensor([[[5., 0., -10.], [3., 0., -10.], [2., 0., -10.], [1., 0., -10.]]])
+        if (seq != 2).any():
+            logits[0, 0, :2] = torch.tensor([0., 5.])
+        return logits, None
+
+    monkeypatch.setattr(model, 'forward', predict)
+
+    nar = NonAutoregressiveWrapper(
+        model,
+        mask_id = 2,
+        steps = 4,
+        can_mask_prev_unmasked = can_remask
+    )
+
+    sampled = nar.generate(start_temperature = 0., filter_thres = None)
+    assert sampled.tolist() == [int(can_remask), 0, 0, 0]
+
 def test_qk_clip_attn():
     from x_transformers import Attention
 

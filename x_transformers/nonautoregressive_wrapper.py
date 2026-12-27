@@ -253,7 +253,7 @@ class NonAutoregressiveWrapper(Module):
                 scores = scores + noise_level_scale * gumbel_noise(scores) * annealing_scale
             else:
                 scores = 1 - logits.softmax(dim = -1)
-                scores = scores.gather(2, rearrange(sampled_ids, 'b n -> b n 1'))
+                scores = scores.gather(2, rearrange(seq, 'b n -> b n 1'))
                 scores = rearrange(scores, 'b n 1 -> b n')
 
             if mask_num_tokens == 0:
