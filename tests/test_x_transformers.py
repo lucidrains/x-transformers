@@ -2573,6 +2573,61 @@ def test_continuous_transformer_external_projects():
 
     assert logits.shape == (1, 16, 16)
 
+def test_continuous_transformer_return_mems():
+    from x_transformers.continuous import ContinuousTransformerWrapper
+
+    torch.manual_seed(0)
+
+    model = ContinuousTransformerWrapper(
+        dim_in = 8,
+        dim_out = 8,
+        max_seq_len = 32,
+        max_mem_len = 10,
+        attn_layers = Decoder(
+            dim = 16,
+            depth = 2,
+            heads = 2
+        )
+    )
+    model.eval()
+
+    x1 = torch.randn(2, 6, 8)
+    x2 = torch.randn(2, 6, 8)
+
+    out1, mems1 = model(x1, return_mems = True)
+    assert out1.shape == (2, 6, 8)
+    assert len(mems1) == 2
+    assert all(m.shape == (2, 6, 16) and not m.requires_grad for m in mems1)
+
+    out2, mems2 = model(x2, mems = mems1, return_mems = True)
+    assert out2.shape == (2, 6, 8)
+    assert all(m.shape == (2, 10, 16) and not m.requires_grad for m in mems2)
+    assert not torch.allclose(out2, model(x2))
+
+    out2_interm, interm2 = model(x2, mems = mems1, return_mems = True, return_intermediates = True)
+    assert torch.allclose(out2_interm, out2, atol = 1e-6)
+    assert interm2.mems is not None
+    expected_mems2 = [torch.cat((m, h), dim = -2)[:, -10:] for m, h in zip(mems1, interm2.hiddens)]
+    for got, expected, interm_mem in zip(mems2, expected_mems2, interm2.mems):
+        assert torch.allclose(got, expected, atol = 1e-6)
+        assert torch.allclose(interm_mem, expected, atol = 1e-6)
+        assert not interm_mem.requires_grad
+
+    model_no_mem = ContinuousTransformerWrapper(
+        dim_in = 8,
+        dim_out = 8,
+        max_seq_len = 32,
+        max_mem_len = 0,
+        attn_layers = Decoder(
+            dim = 16,
+            depth = 2,
+            heads = 2
+        )
+    )
+    _, empty_mems1 = model_no_mem(x1, return_mems = True)
+    _, empty_mems2 = model_no_mem(x2, mems = empty_mems1, return_mems = True)
+    assert all(m.shape == (2, 0, 16) for m in empty_mems2)
+
 @param('qkv_receive_diff_residuals', (False, True))
 def test_attn_aggregated_residuals(
     qkv_receive_diff_residuals
