@@ -2192,34 +2192,33 @@ def test_nar_custom_schedule():
     sampled = nar.generate()
     assert sampled.shape == (32,)
 
-@param('can_remask', (False, True))
-def test_nar_remask_retained_token(monkeypatch, can_remask):
-    from x_transformers.nonautoregressive_wrapper import NonAutoregressiveWrapper
+    # retained token remasking and critic labels on unmasked positions
 
-    model = TransformerWrapper(
-        num_tokens = 3,
-        max_seq_len = 4,
-        attn_layers = Encoder(dim = 16, depth = 1)
-    )
+    base_logits = torch.tensor([[[5., 0., -10.], [3., 0., -10.], [2., 0., -10.], [1., 0., -10.]]])
+    flip_logits = torch.tensor([[[0., 5., -10.], [3., 0., -10.], [2., 0., -10.], [1., 0., -10.]]])
 
-    def predict(seq, **kwargs):
-        # Keep token 0 first, then favor token 1 there once context is available.
-        logits = torch.tensor([[[5., 0., -10.], [3., 0., -10.], [2., 0., -10.], [1., 0., -10.]]])
-        if (seq != 2).any():
-            logits[0, 0, :2] = torch.tensor([0., 5.])
-        return logits, None
+    class StubNet(Module):
+        emb_dim, num_tokens, max_seq_len, output_is_log_prob = 4, 3, 4, False
+        def forward(self, seq, return_logits_and_embeddings = False, **kwargs):
+            logits = flip_logits if (seq != 2).any() else base_logits
+            return (logits, None) if return_logits_and_embeddings else logits
 
-    monkeypatch.setattr(model, 'forward', predict)
+    stub = StubNet()
 
-    nar = NonAutoregressiveWrapper(
-        model,
+    for can_remask in (False, True):
+        remask_nar = NonAutoregressiveWrapper(stub, mask_id = 2, steps = 4, can_mask_prev_unmasked = can_remask)
+        assert remask_nar.generate(start_temperature = 0.).tolist() == [int(can_remask), 0, 0, 0]
+
+    orig_seq = torch.ones((1, 4), dtype = torch.long)
+    critic_nar = NonAutoregressiveWrapper(
+        stub,
         mask_id = 2,
-        steps = 4,
-        can_mask_prev_unmasked = can_remask
+        schedule = lambda t: torch.full_like(t, 0.25),
+        token_critic = lambda x: torch.where(x != orig_seq, 10., -10.)[..., None],
+        use_simple_mdlm_loss_weight = False
     )
 
-    sampled = nar.generate(start_temperature = 0., filter_thres = None)
-    assert sampled.tolist() == [int(can_remask), 0, 0, 0]
+    assert critic_nar(orig_seq, only_train_critic = True, generator_sample_temperature = 1e-3).critic_loss < 1e-3
 
 def test_qk_clip_attn():
     from x_transformers import Attention

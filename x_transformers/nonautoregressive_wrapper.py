@@ -12,7 +12,7 @@ from torch.func import grad_and_value, vmap
 import torch.nn.functional as F
 
 import einx
-from einops import rearrange, repeat, pack, unpack
+from einops import rearrange
 
 from x_transformers.x_transformers import TransformerWrapper
 from torch_einops_utils import cross_entropy
@@ -174,7 +174,7 @@ class NonAutoregressiveWrapper(Module):
 
         if self_cond:
             self.null_embed = nn.Parameter(torch.randn(dim))
-            self.to_self_cond = nn.Linear(dim, dim, bias = False) if self_cond else None
+            self.to_self_cond = nn.Linear(dim, dim, bias = False)
             self.self_cond_train_prob = self_cond_train_prob
 
         # token critic
@@ -198,7 +198,7 @@ class NonAutoregressiveWrapper(Module):
         sample_one = not exists(batch_size)
         batch_size = default(batch_size, 1)
 
-        device = next(self.net.parameters()).device
+        device = getattr(next(self.net.parameters(), None), 'device', None)
 
         was_training = self.training
         self.eval()
@@ -235,15 +235,12 @@ class NonAutoregressiveWrapper(Module):
             if has_self_cond:
                 last_embed = embeds
 
-            if exists(filter_thres):
-                logits = top_k(logits, filter_thres)
+            filtered_logits = top_k(logits, filter_thres) if exists(filter_thres) else logits
 
             annealing_scale = steps_until_x0 / self.steps
             temperature = start_temperature * annealing_scale
 
-            probs = (logits / max(temperature, 1e-3)).softmax(dim = -1)
-
-            sampled_ids = gumbel_sample(logits, temperature = max(temperature, 1e-3))
+            sampled_ids = gumbel_sample(filtered_logits, temperature = max(temperature, 1e-3))
 
             seq = torch.where(mask, sampled_ids, seq)
 
@@ -252,12 +249,8 @@ class NonAutoregressiveWrapper(Module):
                 scores = rearrange(scores, 'b n 1 -> b n')
                 scores = scores + noise_level_scale * gumbel_noise(scores) * annealing_scale
             else:
-                scores = 1 - logits.softmax(dim = -1)
-                scores = scores.gather(2, rearrange(seq, 'b n -> b n 1'))
-                scores = rearrange(scores, 'b n 1 -> b n')
-
-            if mask_num_tokens == 0:
-                pass
+                probs = logits.softmax(dim = -1)
+                scores = 1. - einx.get_at('b n [l], b n -> b n', probs, seq)
 
             if not self.can_mask_prev_unmasked:
                 scores = scores.masked_fill(~mask, -torch.finfo(scores.dtype).max)
@@ -363,7 +356,7 @@ class NonAutoregressiveWrapper(Module):
         generated = torch.where(mask, sampled_ids, orig_seq)
 
         critic_logits = self.token_critic(generated)
-        critic_labels = (sampled_ids != orig_seq).float()
+        critic_labels = (generated != orig_seq).float()
 
         critic_loss = F.binary_cross_entropy_with_logits(
             rearrange(critic_logits, '... 1 -> ...'),
@@ -378,4 +371,4 @@ class NonAutoregressiveWrapper(Module):
         else:
             total_loss = loss + critic_loss * self.critic_loss_weight
 
-        return Losses(total_loss, loss,  critic_loss)
+        return Losses(total_loss, loss, critic_loss)
