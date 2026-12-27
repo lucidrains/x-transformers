@@ -232,13 +232,18 @@ class ContinuousTransformerWrapper(Module):
             variance = log_var.exp()
             out = stack((mean, variance))
 
-        if return_intermediates:
-            return out, intermediates
-
         if return_mems:
             hiddens = intermediates.hiddens
-            new_mems = tuple(slice_right_at_dim(t, self.max_mem_len, dim = -2).detach() for t in hiddens)
-            return out, new_mems
+            new_mems = [cat(pair, dim = -2) for pair in zip(mems, hiddens)] if exists(mems) else hiddens
+            new_mems = [slice_right_at_dim(t, self.max_mem_len, dim = -2).detach() for t in new_mems]
+
+            if not return_intermediates:
+                return out, new_mems
+
+            intermediates.mems = new_mems
+
+        if return_intermediates:
+            return out, intermediates
 
         if return_attn:
             attn_maps = tuple(t.post_softmax_attn for t in intermediates.attn_intermediates)
