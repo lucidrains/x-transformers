@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import partial
 import math
 from math import ceil
 from typing import Tuple, Callable
@@ -12,7 +13,7 @@ from torch.nn.utils.rnn import pad_sequence
 
 from einops import rearrange, repeat, pack, unpack
 
-from torch_einops_utils import masked_mean, pad_at_dim, lens_to_mask
+from torch_einops_utils import masked_mean, pad_at_dim, lens_to_mask, cross_entropy, tree_map_tensor, mask_after
 
 def exists(val):
     return val is not None
@@ -52,10 +53,15 @@ def gumbel_sample(logits, temperature = 1., eps = 1e-6):
 
 # function for modifying all the cached key / values
 
-def modify_cached_kv(cache, fn):
+def modify_cached_kv(cache, fn, modify_seq_cond = False, modify_cross_attn = False):
+    layer_types = ('a', 'c') if modify_cross_attn else ('a',)
+
     for inter in cache.attn_intermediates:
-        if inter.layer_type == 'a':
-            inter.cached_kv = [fn(t) for t in inter.cached_kv]
+        if inter.layer_type in layer_types:
+            inter.cached_kv = tree_map_tensor(fn, inter.cached_kv)
+
+    if modify_seq_cond and exists(cache.seq_cond_caches):
+        cache.seq_cond_caches = tree_map_tensor(fn, cache.seq_cond_caches)
 
 # for variable lengthed prefixes
 
@@ -95,7 +101,7 @@ def top_p(logits, thres = 0.9):
     sorted_indices_to_remove = F.pad(sorted_indices_to_remove, (1, -1), value = False)
 
     sorted_logits[sorted_indices_to_remove] = float('-inf')
-    return sorted_logits.scatter(1, sorted_indices, sorted_logits)
+    return sorted_logits.scatter(-1, sorted_indices, sorted_logits)
 
 # topk
 
@@ -107,7 +113,7 @@ def top_k(logits, frac_num_tokens = 0.1, k = None):
 
     val, ind = torch.topk(logits, k)
     probs = torch.full_like(logits, float('-inf'))
-    probs.scatter_(1, ind, val)
+    probs.scatter_(-1, ind, val)
     return probs
 
 # top_a
@@ -163,6 +169,7 @@ class AutoregressiveWrapper(Module):
         ignore_index = -100,
         pad_value = 0,
         mask_prob = 0.,
+        mask_id: int | None = None,
         add_attn_z_loss = False,
         next_embed_loss_weight = 0.1,
         looped_loss_threshold_exit = 0.05,
@@ -180,6 +187,7 @@ class AutoregressiveWrapper(Module):
 
         assert mask_prob < 1.
         self.mask_prob = mask_prob
+        self.mask_id = mask_id
 
         # whether to add router z-loss
 
@@ -214,8 +222,6 @@ class AutoregressiveWrapper(Module):
         cache_kv = True,
         **kwargs
     ):
-        assert not exists(eos_token), 'eos token not supported yet'
-
         max_seq_len, greedy, device = self.max_seq_len, temperature == 0., prompts.device
 
         prompts, packed_shape = pack([prompts], '* n')
@@ -300,6 +306,14 @@ class AutoregressiveWrapper(Module):
 
             next_scores = log_probs.gather(-1, samples)
 
+            # finished beams only continue with eos at zero incremental score
+
+            if exists(eos_token) and not is_first:
+                finished = out[:, -1:] == eos_token
+                samples.masked_fill_(finished, eos_token)
+                next_scores.masked_fill_(finished, -torch.inf)
+                next_scores[:, :1].masked_fill_(finished, 0.)
+
             # expand beam times
 
             scores = repeat(scores, 'b -> b beams', beams = beams)
@@ -308,20 +322,32 @@ class AutoregressiveWrapper(Module):
             out = repeat(out, 'b ... -> (b beams) ...', beams = beams)
             samples = rearrange(samples, 'b beams -> (b beams) 1')
 
-            if should_cache and is_first:
-                modify_cached_kv(cache, lambda t: repeat(t, 'b ... -> (b beams) ...', beams = beams))
+            if is_first:
+                def expand_beams(t, min_ndim = 1):
+                    if t.ndim < min_ndim or t.shape[0] != batch:
+                        return t
+                    return repeat(t, 'b ... -> (b beams) ...', beams = beams)
+
+                if should_cache:
+                    modify_cached_kv(cache, expand_beams, modify_seq_cond = True, modify_cross_attn = True)
+
+                if exists(seq_start_pos):
+                    seq_start_pos = expand_beams(seq_start_pos)
+
+                for key in ('context', 'context_mask', 'context_pos'):
+                    if key in kwargs:
+                        kwargs[key] = tree_map_tensor(partial(expand_beams, min_ndim = 2), kwargs[key])
 
             # concat sample
 
             out = torch.cat((out, samples), dim=-1)
 
             # sort by score and excise
-            # excise out the beams
 
             scores = rearrange(scores, '(b prev_beams) next_beams -> b (prev_beams next_beams)', b = batch)
             curr_num_beams = scores.shape[-1]
 
-            if curr_num_beams > beams:
+            if curr_num_beams > beams or (stochastic and not greedy and beams > 1):
                 scores, sort_indices = scores.sort(dim = -1, descending = True)
 
                 scores = scores[:, :beams]
@@ -333,39 +359,31 @@ class AutoregressiveWrapper(Module):
 
                 out = out[flattened_beam_indices]
 
-                if should_cache:
+                if should_cache and not is_first:
                     parent_beam_indices = flattened_beam_indices // beams
-                    modify_cached_kv(cache, lambda t: t[parent_beam_indices])
+                    modify_cached_kv(cache, lambda t: t[parent_beam_indices], modify_seq_cond = True)
 
             scores = rearrange(scores, 'b beams -> (b beams)')
 
-            if not exists(eos_token):
-                continue
-
-            is_eos_tokens = (out == eos_token)
-
-            if is_eos_tokens.any(dim = -1).all():
+            if exists(eos_token) and (out[:, -1] == eos_token).all():
                 break
 
+        out = out[:, orig_seq_len:]
+
         if exists(eos_token):
-            # mask out everything after the eos tokens
-            shifted_is_eos_tokens = F.pad(is_eos_tokens, (1, -1))
-            mask = shifted_is_eos_tokens.float().cumsum(dim = -1) >= 1
-            out = out.masked_fill(mask, self.pad_value)
+            # mask out everything after the first generated eos token
+            out = out.masked_fill(~mask_after(out, eos_token), self.pad_value)
 
-        # select out the top beam
+        # reshape beams and scores
 
-        out = rearrange(out, '(b beams) seq -> b beams seq', b = batch)
+        out = rearrange(out, '(b beams) n -> beams b n', b = batch)
+        scores = rearrange(scores, '(b beams) -> beams b', b = batch)
 
-        out = out[..., orig_seq_len:]
-
-        out, = unpack(out, packed_shape, '* beams n') # prompt may have no batch dimension
+        out, = unpack(out, packed_shape, 'beams * n') # prompt may have no batch dimension
+        scores, = unpack(scores, packed_shape, 'beams *')
 
         if not return_beams_and_scores:
-            return out[..., 0, :]
-
-        scores = rearrange(scores, '(b beams) -> beams b', b = batch)
-        out = rearrange(out, 'b beams n -> beams b n')
+            return out[0]
 
         return out, scores
 
@@ -516,21 +534,14 @@ class AutoregressiveWrapper(Module):
 
             out = torch.cat((out, sample), dim=-1)
 
-            if not exists(eos_token):
-                continue
-
-            is_eos_tokens = (out == eos_token)
-
-            if is_eos_tokens.any(dim = -1).all():
+            if exists(eos_token) and (out[:, t:] == eos_token).any(dim = -1).all():
                 break
 
-        if exists(eos_token):
-            # mask out everything after the eos tokens
-            shifted_is_eos_tokens = F.pad(is_eos_tokens, (1, -1))
-            mask = shifted_is_eos_tokens.float().cumsum(dim = -1) >= 1
-            out = out.masked_fill(mask, self.pad_value)
-
         out = out[:, t:]
+
+        if exists(eos_token) and out.shape[-1] > 0:
+            # mask out everything after the first generated eos token
+            out = out.masked_fill(~mask_after(out, eos_token), self.pad_value)
 
         out, = unpack(out, ps, '* n')
 
@@ -560,13 +571,16 @@ class AutoregressiveWrapper(Module):
         inp, target = x, x[:, 1:]
         inp = torch.where(inp == ignore_index, self.pad_value, inp)
 
-        if self.mask_prob > 0.:
+        if self.training and self.mask_prob > 0.:
             rand = torch.randn(inp.shape, device = x.device)
             rand[:, 0] = -torch.finfo(rand.dtype).max # first token should not be masked out
             num_mask = min(int(seq * self.mask_prob), seq - 1)
             indices = rand.topk(num_mask, dim = -1).indices
             mask = ~torch.zeros_like(inp).scatter(1, indices, 1.).bool()
             kwargs.update(self_attn_kv_mask = mask)
+
+            if exists(self.mask_id):
+                inp = inp.masked_fill(~mask, self.mask_id)
 
         out, cache = self.net(
             inp,
@@ -597,7 +611,7 @@ class AutoregressiveWrapper(Module):
 
         # loss function
 
-        loss_fn = F.cross_entropy if not self.net.output_is_log_prob else F.nll_loss
+        loss_fn = cross_entropy if not self.net.output_is_log_prob else F.nll_loss
 
         # losses - if looped
 

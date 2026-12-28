@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Callable
+from typing import Callable, Literal
 
 import math
 from copy import copy, deepcopy
@@ -17,23 +17,55 @@ import torch.nn.functional as F
 from torch import nn, einsum, tensor, Tensor, cat, stack, arange, is_tensor
 from torch.utils._pytree import tree_flatten, tree_unflatten, tree_map
 from torch.nn import Module, ModuleList, ModuleDict
+from torch.nn.attention.flex_attention import BlockMask
 
 from loguru import logger
 
-from x_transformers.attend import Attend, Intermediates, pack_one, unpack_one, log_prob_from_hard_attend, default_device
+from x_transformers.attend.flash_utils import has_cog_signed, unpack_rotary_pair, unpack_polar_pair
+from x_transformers.attend import (
+    Attend,
+    Intermediates,
+    HyperbolicAttend,
+    LearnedDistanceAttend,
+    LucidAttend,
+    LucidPreconditioner,
+    pack_one,
+    unpack_one,
+    log_prob_from_hard_attend,
+    default_device
+)
+from x_transformers.causal_seq_cond import apply_scale_offset, SeqCondRouter
+from x_transformers.spaces import (
+    TokenEmbedding,
+    TiedLinear,
+    MetricLinear,
+    EuclideanLinear,
+    MinkowskiLinear,
+    EMBED_SPACE_KWARGS,
+    LOGIT_SPACE_KWARGS,
+    resolve_spaces,
+    build_token_embedding,
+    build_logits_head
+)
 
 import einx
-from einops.layers.torch import Rearrange
+from einops.layers.torch import Rearrange, Reduce
 from einops import rearrange, repeat, reduce, pack, unpack
 
 from torch_einops_utils import (
     masked_mean,
     pad_at_dim,
+    pad_left_at_dim,
+    pad_or_truncate_at_dim,
+    parallel_component,
     safe_cat,
+    slice_left_at_dim,
     slice_right_at_dim,
     tree_flatten_with_inverse,
     tree_map_tensor
 )
+
+from torch_einops_utils.shape import shape, size
 
 from torch_einops_utils.nn import Sequential, Lambda, Identity
 
@@ -69,6 +101,7 @@ class LayerIntermediates:
     exit_indices:           Tensor | None = None
     looped_prompt_kv_cache: tuple[Tensor, Tensor] | None = None
     block_hiddens:          list[Tensor] | None = None
+    seq_cond_caches:        list | None = None
     cache_length:           int = 0
 
     def __copy__(self):
@@ -80,6 +113,9 @@ class LayerIntermediates:
         if exists(self.block_hiddens):
             out.block_hiddens = copy(self.block_hiddens)
 
+        if exists(self.seq_cond_caches):
+            out.seq_cond_caches = copy(self.seq_cond_caches)
+
         return out
 
 from x_transformers.autoregressive_wrapper import AutoregressiveWrapper
@@ -90,6 +126,23 @@ LinearNoBias = partial(nn.Linear, bias = False)
 
 def exists(val):
     return val is not None
+
+def first_param_dtype(module: Module):
+    param = next(module.parameters(), None)
+    return param.dtype if exists(param) else None
+
+def call_logits_head(head, x, **kwargs):
+    needs_fp64 = (
+        isinstance(head, Module) and
+        not isinstance(head, MetricLinear) and
+        first_param_dtype(head) == torch.float64
+    )
+
+    if needs_fp64:
+        with autocast(x.device.type, enabled = False):
+            return head(x.double(), **kwargs).to(x.dtype)
+
+    return head(x, **kwargs)
 
 def disable_autocast(fn):
     @wraps(fn)
@@ -170,6 +223,75 @@ def layer_schedule(start, end, depth, schedule = 'cosine'):
 
     return tuple(schedule(start, end, l / (depth - 1)) for l in range(depth))
 
+# variable-width transformer - https://arxiv.org/abs/2606.18246
+# x-shaped widths, parameter matched to a constant-width baseline of `dim`
+
+def variable_width_schedule(
+    dim,
+    depth,
+    bottleneck_layer_ratio = 0.75,
+    bottleneck_width_ratio = 0.3,
+    expansion_factor = 4,
+    num_mlp_projections = 3,
+    round_to = 32
+):
+    assert depth >= 3, 'variable width schedules need at least 3 blocks'
+    assert 0. < bottleneck_layer_ratio < 1.
+    assert 0. < bottleneck_width_ratio < 1.
+    assert round_to >= 1
+
+    bottleneck_ind = round(bottleneck_layer_ratio * (depth - 1))
+    bottleneck_ind = min(max(bottleneck_ind, 1), depth - 2)
+
+    # block parameter count ~ num_projections * d_l^2, plus unused endpoint projections
+
+    num_projections = 4 + num_mlp_projections * expansion_factor
+    endpoint_correction = 3 + expansion_factor
+
+    def factors(alpha):
+        right_ratio = alpha ** (-bottleneck_ind / (depth - 1 - bottleneck_ind))
+
+        return tuple(
+            alpha ** l if l <= bottleneck_ind else alpha ** bottleneck_ind * right_ratio ** (l - bottleneck_ind)
+            for l in range(depth)
+        )
+
+    def parameter_matched_endpoint(factors):
+        sum_sq = sum(f * f for f in factors)
+        uncorrected = dim * math.sqrt(depth / sum_sq)
+
+        if uncorrected <= dim:
+            return uncorrected
+
+        # appendix a quadratic, corrected for unused qkv / mlp endpoint projections
+
+        a = num_projections * sum_sq - endpoint_correction
+        b = endpoint_correction * dim
+        c = -depth * num_projections * dim * dim
+        return (-b + math.sqrt(b * b - 4 * a * c)) / (2 * a)
+
+    target = bottleneck_width_ratio * dim
+
+    # solve the early-layer shrink rate
+
+    lo, hi = 1e-6, 1.
+
+    for _ in range(100):
+        alpha = math.sqrt(lo * hi)
+        fs = factors(alpha)
+        bottleneck = parameter_matched_endpoint(fs) * fs[bottleneck_ind]
+
+        if bottleneck < target:
+            lo = alpha
+        else:
+            hi = alpha
+
+    alpha = math.sqrt(lo * hi)
+    factors = factors(alpha)
+    endpoint = parameter_matched_endpoint(factors)
+
+    return tuple(max(round_to, round(endpoint * f / round_to) * round_to) for f in factors)
+
 # recurrent depth related
 
 LayerRange = int | tuple[int, int]
@@ -238,21 +360,13 @@ def or_reduce(masks):
         head = head | rest
     return head
 
-def orthog_project(x, y):
-    x, packed_shape = pack([x], 'b *')
-    y, _ = pack([y], 'b *')
-
+@disable_autocast
+def orthog_project(x, y, gate = 1.):
     dtype = x.dtype
+    precision = torch.float32 if x.device.type == 'mps' else torch.float64
 
-    if x.device.type != 'mps':
-        x, y = x.double(), y.double()
-
-    unit = F.normalize(y, dim = -1)
-
-    parallel = (x * unit).sum(dim = -1, keepdim = True) * unit
-    orthog = x - parallel
-
-    orthog, = unpack(orthog, packed_shape, 'b *')
+    x, y = x.to(precision), y.to(precision)
+    orthog = x - parallel_component(x, y) * gate
 
     return orthog.to(dtype)
 
@@ -305,10 +419,11 @@ def calc_z_loss(
 
 # init helpers
 
-def init_zero_(layer):
+def init_zero_(layer, bias = 0.):
     nn.init.constant_(layer.weight, 0.)
     if exists(layer.bias):
-        nn.init.constant_(layer.bias, 0.)
+        nn.init.constant_(layer.bias, bias)
+    return layer
 
 def init_depth_scaled_(projection, layer_depth):
     # depth scaling of the residual branch output projection, as in the olmo 'mitchell' init
@@ -318,8 +433,9 @@ def init_depth_scaled_(projection, layer_depth):
 
 # keyword argument helpers
 
-def pick_and_pop(keys, d):
-    values = tuple(d.pop(key) for key in  keys)
+def pick_and_pop(keys, d, strict = True):
+    keys = [key for key in keys if strict or key in d]
+    values = tuple(d.pop(key) for key in keys)
     return dict(zip(keys, values))
 
 def group_dict_by_key(cond, d):
@@ -385,23 +501,13 @@ class SoLU(Module):
         activated = x.softmax(dim = -1) * x
         return self.norm(activated)
 
-# embedding
+# soft clamped gelu / swish, as in the situ-glu of kimi k3 - https://arxiv.org/abs/2607.24653
 
-class TokenEmbedding(Module):
-    def __init__(self, dim, num_tokens, l2norm_embed = False):
-        super().__init__()
-        self.l2norm_embed = l2norm_embed
-        self.emb = nn.Embedding(num_tokens, dim)
+def softclamp_gelu(t, value):
+    return softclamp(t, value) * torch.special.ndtr(t)  # ndtr - the nonlinearity of gelu
 
-    def forward(self, x):
-        token_emb = self.emb(x.long())
-        return l2norm(token_emb) if self.l2norm_embed else token_emb
-
-    def init_(self):
-        if self.l2norm_embed:
-            nn.init.normal_(self.emb.weight, std=1e-5)
-            return
-        nn.init.kaiming_normal_(self.emb.weight)
+def softclamp_silu(t, value):
+    return softclamp(t, value) * t.sigmoid()
 
 # positional embeddings
 
@@ -805,7 +911,7 @@ class RelativeProjPositionalBias(Module):
 
         self.distance_bank = nn.Parameter(torch.randn(num_distance_basis, max_dist) * 0.02)
 
-    def forward(self, x, seq_len_k = None):
+    def forward(self, x, seq_len_k = None, weights = None):
         b, n, device, h = x.shape[0], x.shape[1], x.device, self.heads
         seq_len_k = default(seq_len_k, n)
 
@@ -817,7 +923,8 @@ class RelativeProjPositionalBias(Module):
         valid_mask = (rel_dist >= 0) & (rel_dist < self.max_dist)
         clamped_dist = rel_dist.clamp(0, self.max_dist - 1)
 
-        weights = self.to_distance_weights(x)
+        if not exists(weights):
+            weights = self.to_distance_weights(x)
 
         curves = einsum('b h n d, d r -> b h n r', weights, self.distance_bank)
 
@@ -875,7 +982,8 @@ class RotaryEmbedding(Module):
         if not exists(self.scale):
             return freqs, 1.
 
-        power = (t - (max_pos // 2)) / self.scale_base
+        mid_pos = (t.min() + t.max() + 1) // 2
+        power = (t - mid_pos) / self.scale_base
         scale = self.scale ** rearrange(power, '... n -> ... n 1')
         scale = stack((scale, scale), dim = -1)
         scale = rearrange(scale, '... d r -> ... (d r)')
@@ -889,24 +997,51 @@ def rotate_half(x):
     return rearrange(x, '... d r -> ... (d r)')
 
 @disable_autocast
-def apply_rotary_pos_emb(t, freqs, scale = 1):
+def apply_rotary_pos_emb(t, freqs, scale = 1, inverse = False):
     rot_dim, seq_len, orig_dtype = freqs.shape[-1], t.shape[-2], t.dtype
 
-    freqs = freqs[:, -seq_len:, :]
-    scale = scale[:, -seq_len:, :] if is_tensor(scale) else scale
+    freqs = freqs[..., -seq_len:, :]
+    scale = scale[..., -seq_len:, :] if is_tensor(scale) else scale
 
-    if t.ndim == 4 and freqs.ndim == 3:
-        freqs = rearrange(freqs, 'b n d -> b 1 n d')
+    if t.ndim == 4:
+        if freqs.ndim == 3:
+            freqs = rearrange(freqs, 'b n d -> b 1 n d')
 
-        if is_tensor(scale):
+        if is_tensor(scale) and scale.ndim == 3:
             scale = rearrange(scale, 'b n d -> b 1 n d')
 
     # partial rotary embeddings, Wang et al. GPT-J
     t, t_unrotated = t[..., :rot_dim], t[..., rot_dim:]
-    t = (t * freqs.cos() * scale) + (rotate_half(t) * freqs.sin() * scale)
+
+    cos, sin = freqs.cos() * scale, freqs.sin() * scale
+    sin = -sin if inverse else sin
+
+    t = (t * cos) + (rotate_half(t) * sin)
     out = cat((t, t_unrotated), dim = -1)
 
     return out.type(orig_dtype)
+
+def apply_rotary_pos_emb_inverse(t, freqs, rotate_num_heads = None):
+    if not exists(rotate_num_heads) or rotate_num_heads == size(t, 'b [h] n d'):
+        return apply_rotary_pos_emb(t, freqs, inverse = True)
+
+    t_rest, t_rot = t[:, :-rotate_num_heads], t[:, -rotate_num_heads:]
+    return cat((t_rest, apply_rotary_pos_emb(t_rot, freqs, inverse = True)), dim = 1)
+
+def apply_rotary_to_qk(q, k, rotary_pos_emb, context_rotary_pos_emb = None, prefix_kv = 0):
+    q_freqs, q_xpos_scale = unpack_rotary_pair(rotary_pos_emb)
+    q = apply_rotary_pos_emb(q, q_freqs, q_xpos_scale)
+
+    kv_freqs, k_xpos_scale = unpack_rotary_pair(default(context_rotary_pos_emb, rotary_pos_emb))
+    k_scale = (k_xpos_scale ** -1.) if is_tensor(k_xpos_scale) or k_xpos_scale != 1. else 1.
+
+    if prefix_kv == 0:
+        return q, apply_rotary_pos_emb(k, kv_freqs, k_scale)
+
+    k_prefix = slice_left_at_dim(k, prefix_kv, dim = -2)
+    k_seq = slice_right_at_dim(k, size(k, '... [n] d') - prefix_kv, dim = -2)
+    k = cat((k_prefix, apply_rotary_pos_emb(k_seq, kv_freqs, k_scale)), dim = -2)
+    return q, k
 
 class PolarEmbedding(Module):
     """ https://arxiv.org/abs/2509.10534 """
@@ -925,32 +1060,53 @@ class PolarEmbedding(Module):
         self.learned_bias = nn.Parameter(torch.zeros(heads, 1, dim))
 
         if bias_uniform_init:
-            self.learned_bias.uniform_(-2. * math.pi, 0.)
+            nn.init.uniform_(self.learned_bias, -2. * math.pi, 0.)
 
     @disable_autocast
     def forward(self, t, offset = 0):
-        max_pos = t.max() + 1
-
         if t.ndim == 1:
             t = rearrange(t, 'n -> 1 n')
 
         freqs = torch.einsum('b i , j -> b i j', t.type_as(self.inv_freq), self.inv_freq)
+        freqs = rearrange(freqs, 'b n d -> b 1 n d')
 
         bias = self.learned_bias.clamp(-2. * math.pi, 0.)
 
         return freqs, bias
 
 @disable_autocast
-def apply_polar_pos_emb(t, freqs):
-    rot_dim, seq_len, orig_dtype = freqs.shape[-1], t.shape[-2], t.dtype
-    freqs = freqs[:, -seq_len:]
+def apply_polar_pos_emb(t, freqs = None, bias = None):
+    seq_len, orig_dtype = t.shape[-2], t.dtype
 
-    t = t.float()
+    t = F.softplus(t.float())
 
-    t = F.softplus(t)
+    if not exists(freqs) and not exists(bias):
+        return pad_at_dim(t, (0, t.shape[-1])).type(orig_dtype)
+
+    freqs = freqs[..., -seq_len:, :] if exists(freqs) else 0.
+
+    if is_tensor(freqs) and t.ndim == 4 and freqs.ndim == 3:
+        freqs = rearrange(freqs, 'b n d -> b 1 n d')
+
+    if exists(bias):
+        bias = rearrange(bias, 'h d -> h 1 d') if bias.ndim == 2 else bias
+        freqs = freqs + bias
+
     out = cat((t * freqs.cos(), t * freqs.sin()), dim = -1)
 
     return out.type(orig_dtype)
+
+def apply_polar_to_qk(q, k, polar_pos_emb, prefix_kv = 0):
+    freqs, bias = unpack_polar_pair(polar_pos_emb)
+    q = apply_polar_pos_emb(q, freqs, -bias if exists(bias) else None) # -bias on q for gqa and phase-0 mem_k
+
+    if prefix_kv == 0:
+        return q, apply_polar_pos_emb(k, freqs)
+
+    k_prefix = slice_left_at_dim(k, prefix_kv, dim = -2)
+    k_seq = slice_right_at_dim(k, size(k, '... [n] d') - prefix_kv, dim = -2)
+    k = cat((apply_polar_pos_emb(k_prefix), apply_polar_pos_emb(k_seq, freqs)), dim = -2)
+    return q, k
 
 # lora
 
@@ -984,6 +1140,79 @@ class LoRALinear(Module):
 
     def forward(self, x):
         return self.up(self.maybe_activation(self.down(x)))
+
+# grouped linear
+
+class GroupedLinear(Module):
+    """
+    x: (..., groups * dim_in) -> (..., groups * dim_out)
+    or with group_dim set (e.g. 0): (groups, ..., dim_in) -> (..., groups * dim_out)
+
+    each group is projected by its own weight.
+    """
+
+    def __init__(
+        self,
+        dim,
+        dim_out = None,
+        groups = 1,
+        bias = True,
+        group_dim = None,
+        device = None,
+        dtype = None
+    ):
+        super().__init__()
+        dim_out = default(dim_out, dim)
+
+        assert groups >= 1, 'groups must be at least 1'
+        assert divisible_by(dim, groups), f'dim ({dim}) must be divisible by groups ({groups})'
+        assert divisible_by(dim_out, groups), f'dim_out ({dim_out}) must be divisible by groups ({groups})'
+
+        self.in_features = dim
+        self.out_features = dim_out
+        self.groups = groups
+        self.group_dim = group_dim
+        self.dim_in_per_group = dim // groups
+        self.dim_out_per_group = dim_out // groups
+
+        # one weight matrix per group
+
+        self.weight = nn.Parameter(torch.empty(groups, self.dim_out_per_group, self.dim_in_per_group, device = device, dtype = dtype))
+        self.bias = nn.Parameter(torch.empty(dim_out, device = device, dtype = dtype)) if bias else None
+
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        bound = self.dim_in_per_group ** -0.5
+        nn.init.uniform_(self.weight, -bound, bound)
+
+        if exists(self.bias):
+            nn.init.uniform_(self.bias, -bound, bound)
+
+    def extra_repr(self):
+        return f'in_features={self.in_features}, out_features={self.out_features}, groups={self.groups}, bias={exists(self.bias)}'
+
+    def forward(self, x):
+        if exists(self.group_dim):
+            x = x.movedim(self.group_dim, -2)
+        else:
+            x = rearrange(x, '... (g i) -> ... g i', g = self.groups)
+
+        shape(x, '... g i', g = self.groups, i = self.dim_in_per_group)
+
+        out = einsum('... g i, g o i -> ... g o', x, self.weight)
+        out = rearrange(out, '... g o -> ... (g o)')
+
+        if exists(self.bias):
+            out = out + self.bias
+
+        return out
+
+def maybe_grouped_linear(dim_in, dim_out, groups = 1, bias = True, group_dim = None):
+    if groups > 1:
+        return GroupedLinear(dim_in * groups, dim_out, groups = groups, bias = bias, group_dim = group_dim)
+
+    return nn.Linear(dim_in, dim_out, bias = bias)
 
 # helper modules
 
@@ -1248,10 +1477,12 @@ class MVSplitResidualUpdate(Module):
         init_alpha = 0.,
         init_beta = 0.03,
         learned = False,
+        causal = False,
         **kwargs
     ):
         super().__init__()
         self.learned = learned
+        self.causal = causal
 
         if learned:
             self.to_alpha = nn.Linear(dim, dim)
@@ -1269,9 +1500,20 @@ class MVSplitResidualUpdate(Module):
     def prepare(self, residual):
         return residual, residual, dict()
 
+    def seq_mean(self, t, mask = None):
+        if not self.causal:
+            return masked_mean(t, mask = mask, dim = -2, keepdim = True)
+
+        # causal prefix mean - each token only averages over itself and the past
+
+        mask = default(mask, lambda: torch.ones(t.shape[:-1], device = t.device, dtype = torch.bool))
+        mask = rearrange(mask, 'b n -> b n 1')
+
+        return (t * mask).cumsum(dim = -2) / mask.cumsum(dim = -2).clamp(min = 1)
+
     def forward(self, x, residual, mask = None, **kwargs):
-        mean_x = masked_mean(x, mask = mask, dim = -2, keepdim = True)
-        mean_residual = masked_mean(residual, mask = mask, dim = -2, keepdim = True)
+        mean_x = self.seq_mean(x, mask = mask)
+        mean_residual = self.seq_mean(residual, mask = mask)
 
         alpha = self.to_alpha(mean_x) if self.learned else self.alpha
         beta = self.to_beta(mean_x) if self.learned else self.beta
@@ -1287,20 +1529,29 @@ class AttentionResidual(Module):
     Attention over all preceding hiddens, with the query conditioned on the latest hidden
     through a low-rank residual, so that the pooling stays sensitive to the current state.
 
+    When `heads > 1`, each head attends independently over depth, producing per-head mixes
+    routed into downstream grouped linear projections.
+
     https://arxiv.org/abs/2601.21582
     https://arxiv.org/abs/2603.15031
+    https://arxiv.org/abs/2607.27230
     """
 
     def __init__(
         self,
         dim,
         num_views = 1,
+        heads = 1,
         lora_rank = DEFAULT_ATTN_RESIDUAL_LORA_RANK,
         lora_activation = None,
         **kwargs
     ):
         super().__init__()
         self.scale = dim ** -0.5
+
+        assert heads >= 1, 'heads must be at least 1'
+        self.heads = heads
+        self.multiple_heads = heads > 1
 
         self.num_views = num_views
         self.multiple_views = num_views > 1
@@ -1312,7 +1563,8 @@ class AttentionResidual(Module):
 
         self.to_query = nn.Sequential(
             nn.RMSNorm(dim),
-            LoRALinear(dim, dim_out = dim * num_views, dim = lora_rank, activation = lora_activation)
+            LoRALinear(dim, dim_out = dim * num_views * heads, dim = lora_rank, activation = lora_activation),
+            Rearrange('... (v h d) -> v h ... d', v = num_views, h = heads)
         )
 
         self.norm = nn.RMSNorm(dim)
@@ -1335,16 +1587,17 @@ class AttentionResidual(Module):
 
         latest = stacked[-1]
 
-        query = rearrange(latest, '... d -> 1 ... d')
-        query_delta = rearrange(self.to_query(latest), '... (v d) -> v ... d', v = self.num_views)
-
-        query = self.norm(query + query_delta)
+        query = rearrange(latest, '... d -> 1 1 ... d')
+        query = self.norm(query + self.to_query(latest))
         keys = self.to_keys(stacked)
 
-        logits = einsum('v b ... d, l b ... d -> v l b ...', query, keys) * self.scale
-        weights = logits.softmax(dim = 1)
+        logits = einsum('v h b ... d, l b ... d -> v h l b ...', query, keys) * self.scale
+        weights = logits.softmax(dim = 2)
 
-        out = einsum('v l b ..., l b ... d -> v b ... d', weights, stacked)
+        out = einsum('v h l b ..., l b ... d -> v h b ... d', weights, stacked)
+
+        if not self.multiple_heads:
+            out = rearrange(out, 'v 1 ... -> v ...')
 
         if not self.multiple_views:
             out = rearrange(out, '1 ... -> ...')
@@ -1725,29 +1978,41 @@ class GLU(Module):
         dim_out,
         activation: Callable,
         mult_bias = False,
-        softclamp_value = None,
-        gate_softclamp_value = None
+        softclamp = False,
+        gate_softclamp_value = 4.,
+        up_softclamp_value = 25.
     ):
         super().__init__()
+
+        # forward the gate soft clamping to the specialized gelu / swish
+
+        if softclamp:
+            assert isinstance(activation, (nn.GELU, nn.SiLU)), 'soft clamping of the glu gate is only supported for the gelu and swish activations'
+
+            softclamped = softclamp_gelu if isinstance(activation, nn.GELU) else softclamp_silu
+            activation = partial(softclamped, value = gate_softclamp_value)
+
         self.act = activation
+        self.up_softclamp_value = up_softclamp_value if softclamp else None
         self.proj = nn.Linear(dim_in, dim_out * 2)
         self.mult_bias = nn.Parameter(torch.ones(dim_out)) if mult_bias else 1.
 
-        # deepseek v4 softclamping of feedforward
+    def forward(
+        self,
+        x,
+        scale_offset = None
+    ):
+        proj = self.proj(x)
 
-        self.softclamp_value = softclamp_value
-        self.gate_softclamp_value = gate_softclamp_value
+        if exists(scale_offset):
+            proj = apply_scale_offset(proj, *scale_offset)
 
-    def forward(self, x):
-        x, gate = self.proj(x).chunk(2, dim = -1)
+        up, gate = proj.chunk(2, dim = -1)
 
-        if exists(self.softclamp_value):
-            x = softclamp(x, self.softclamp_value)
+        if exists(self.up_softclamp_value):
+            up = softclamp(up, self.up_softclamp_value)
 
-        if exists(self.gate_softclamp_value):
-            gate = softclamp(gate, self.gate_softclamp_value)
-
-        return x * self.act(gate) * self.mult_bias
+        return up * self.act(gate) * self.mult_bias
 
 class FeedForward(Module):
     def __init__(
@@ -1768,7 +2033,9 @@ class FeedForward(Module):
         zero_init_output = False,
         output_proj_depth = None,
         softclamp_value = None,
-        glu_gate_softclamp_value = None,
+        glu_softclamp = False,            # soft clamps the linear factor of the glu branches, as in situ-glu
+        glu_gate_softclamp_value = 4.,    # b_g
+        glu_up_softclamp_value = 25.,     # b_u
     ):
         super().__init__()
         inner_dim = int(dim * mult)
@@ -1788,7 +2055,15 @@ class FeedForward(Module):
             activation = nn.GELU()
 
         if glu:
-            proj_in = GLU(dim, inner_dim, activation, mult_bias = glu_mult_bias, softclamp_value = softclamp_value, gate_softclamp_value = glu_gate_softclamp_value)
+            proj_in = GLU(
+                dim,
+                inner_dim,
+                activation,
+                mult_bias = glu_mult_bias,
+                softclamp = glu_softclamp,
+                gate_softclamp_value = glu_gate_softclamp_value,
+                up_softclamp_value = glu_up_softclamp_value
+            )
         else:
             proj_in = Sequential(
                 nn.Linear(dim, inner_dim, bias = not no_bias),
@@ -1827,9 +2102,16 @@ class FeedForward(Module):
     def forward(
         self,
         x,
-        deep_embed = None
+        deep_embed = None,
+        cond_scale_offset = None,
+        mask = None # only used by token shifting, so padding is not shifted into the sequence
     ):
-        out = self.ff(x)
+        if not exists(cond_scale_offset):
+            out = self.ff(x)
+        else:
+            proj_in, rest_ff = self.ff[0], self.ff[1:]
+            out = proj_in(x, scale_offset = cond_scale_offset) if isinstance(proj_in, GLU) else proj_in[1:](apply_scale_offset(proj_in[0](x), *cond_scale_offset))
+            out = rest_ff(out)
 
         if exists(deep_embed):
             out = out * deep_embed
@@ -1847,6 +2129,7 @@ class Attention(Module):
         heads = 8,
         causal = False,
         flash = False,
+        flash_fn: Callable | None = None,
         pre_talking_heads = False,
         post_talking_heads = False,
         pre_scale_post_talking_heads = False,
@@ -1877,7 +2160,33 @@ class Attention(Module):
         qk_rmsnorm = False,
         k_rmsnorm = False,
         value_rmsnorm = False,      # used in alphagenome and bytedance's GR3 for further stability
+        silu_values = False,        # https://arxiv.org/abs/2611.02145
+        value_activation: Callable | Module | None = None,
         l2_distance = False,
+        l2_distance_antipodal = False,
+        hyperbolic = False,                         # https://arxiv.org/abs/2610.20009 (Minkowski / Lorentz hyperboloid)
+        hyperbolic_geodesic = False,                # geodesic distance -d_H(q, k; c) on H^d_c
+        hyperbolic_antipodal = False,               # antipodal geodesic d_H(q, k^-) - d_H(q, k) on H^d_c
+        hyperbolic_curvature = None,
+        hyperbolic_learned_curvature = False,
+        learned_distance = False,                   # learned MLP(q - k) subtraction attention (Zhao, Jia & Koltun, CVPR 2020 - https://arxiv.org/abs/2004.13621)
+        learned_distance_expansion = 2.,
+        learned_distance_depth = 2,
+        learned_distance_hidden_dim = None,
+        learned_distance_hidden_dims = None,
+        learned_distance_activation = 'silu',
+        learned_distance_bias = True,
+        learned_distance_final_bias = False,
+        learned_distance_per_head = True,
+        learned_distance_negate = False,
+        learned_distance_mlp: Module | None = None,
+        lucid = False,                              # https://arxiv.org/abs/2602.10410
+        lucid_beta = False,                         # DeltaNet-style per-token per-kv-head beta in (0, 2)
+        lucid_chunk_size: int | None = None,        # optional block-diagonal chunk size for O(N C d) preconditioning
+        lucid_eps = 1e-6,
+        lucid_kernel_fn: Callable | None = None,    # swap key-key similarity kernel in LUCID preconditioner
+        lucid_key_norm_fn: Callable | None = None,  # swap key normalization in LUCID preconditioner
+        value_preconditioner: Callable | Module | None = None, # custom (k, v) -> y value preconditioner
         sigmoid = False,
         gumbel_softmax = False,
         gumbel_softmax_temp = 1.,
@@ -1885,6 +2194,7 @@ class Attention(Module):
         selective = False,
         cog_signed = False,
         custom_attn_fn: Callable | None = None,
+        custom_attend: Module | None = None,
         hybrid_module: Module | None = None,
         hybrid_mask_kwarg: str | None = None,
         hybrid_fold_axial_dim: int | None = None,
@@ -1894,8 +2204,13 @@ class Attention(Module):
         value_dim_head = None,
         dim_out = None,
         add_zero_kv = False,         # same as add_zero_attn in pytorch
-        head_learned_sink = False,
+        head_learned_sink = False,   # gpt-oss style learned per-head sink
+        # scaled sink attention - https://openreview.net/forum?id=a5yCiLOjGB
+        head_learned_sink_input_dependent = False,   # per-token sink logit from hidden state
+        head_learned_sink_add_gain = False,          # add back the gain on surviving attention
+        head_learned_sink_reference_mass = 0.2,      # surviving mass at which gain = 1
         rotate_num_heads = None,
+        qkvo_rope = False,           # rotate values forward, then inverse rotate output (RoPER)
         data_dependent_alibi = False,
         data_dependent_alibi_per_row = False,
         data_dependent_alibi_per_row_dim_head = 8,
@@ -1910,11 +2225,14 @@ class Attention(Module):
         softclamp_logits = False,
         logit_softclamp_value = 50.,
         learned_value_residual_mix = False,
-        orthog_projected_values = False,  # https://openreview.net/forum?id=Ard2QzPAUK
+        orthog_projected_values = False,              # https://openreview.net/forum?id=Ard2QzPAUK
         orthog_projected_values_per_head = False,
-        laser = False,                    # https://arxiv.org/abs/2411.03493v1
+        orthog_projected_values_learned_gate = False, # https://djdumpling.github.io/2026/05/27/modded-nanoGPT-WR.html
+        laser = False,                                # https://arxiv.org/abs/2411.03493v1
         laser_softclamp_value = 15.,
         qkv_receive_diff_residuals = False,
+        res_heads = 1,
+        kv_res_heads = None,
         project_out = None,
         use_latent_q = False,
         dim_latent_q = None,
@@ -1933,7 +2251,22 @@ class Attention(Module):
         super().__init__()
         dim_kv = default(dim_context, dim)
 
-        self.scale = dim_head ** -0.5
+        # scaled sink attention variants
+
+        assert not (head_learned_sink_input_dependent and not head_learned_sink)
+        assert not (head_learned_sink_add_gain and not head_learned_sink)
+        assert not (head_learned_sink_input_dependent and flash and flash_pack_seq and not exists(flash_fn)), 'head_learned_sink_input_dependent is not compatible with flash_pack_seq'
+        assert not (head_learned_sink_input_dependent and inverted_attention)
+        assert not (head_learned_sink_input_dependent and (sigmoid or hard or exists(sparse_topk) or gumbel_softmax or exists(custom_attn_fn)))
+
+        self.sink_gain = None
+        if head_learned_sink_add_gain:
+            assert 0. < head_learned_sink_reference_mass <= 1.
+            self.sink_gain = 1. / head_learned_sink_reference_mass
+
+        self.to_sink = init_zero_(LinearNoBias(dim, heads)) if head_learned_sink_input_dependent else None
+
+        self.scale = (2. ** -0.5) if l2_distance_antipodal else (dim_head ** -0.5)
 
         self.heads = heads
         self.causal = causal
@@ -1975,7 +2308,22 @@ class Attention(Module):
             self.to_latent_kv = LinearNoBias(dim, dim_latent_kv)
             dim_kv_input = dim_latent_kv
 
+        assert res_heads >= 1 and divisible_by(heads, res_heads), f'heads ({heads}) must be divisible by res_heads ({res_heads})'
+        kv_res_heads = default(kv_res_heads, 1 if exists(dim_context) else math.gcd(kv_heads, res_heads))
+        assert kv_res_heads >= 1 and divisible_by(kv_heads, kv_res_heads) and divisible_by(res_heads, kv_res_heads), f'kv_res_heads ({kv_res_heads}) must divide both kv_heads ({kv_heads}) and res_heads ({res_heads})'
+
+        self.res_heads = res_heads
+        self.kv_res_heads = kv_res_heads
+        self.has_res_heads = res_heads > 1
+
+        self.reduce_q_res_heads = Reduce('g b n d -> b n d', 'mean') if self.has_res_heads else Identity()
+
+        self.reduce_kv_res_heads = Identity()
+        if kv_res_heads < res_heads:
+            self.reduce_kv_res_heads = Reduce('g b n d -> b n d', 'mean') if kv_res_heads == 1 else Reduce('(g r) b n d -> g b n d', 'mean', g = kv_res_heads)
+
         if exists(latent_rope_subheads):
+            assert not self.has_res_heads, 'latent_rope_subheads is not compatible with multi-head attention residuals'
             assert not exists(rotate_num_heads), '`rotate_num_heads` cannot be set when multi-latent attention is being used'
             rotate_num_heads = latent_rope_subheads
 
@@ -1989,9 +2337,9 @@ class Attention(Module):
 
         # query key projection
 
-        self.to_q = LinearNoBias(dim_q_input, q_dim)
-        self.to_k = LinearNoBias(dim_kv_input, k_dim)
-        self.to_v = LinearNoBias(dim_kv_input, v_dim)
+        self.to_q = maybe_grouped_linear(dim_q_input, q_dim, groups = res_heads, bias = False, group_dim = 0)
+        self.to_k = maybe_grouped_linear(dim_kv_input, k_dim, groups = kv_res_heads, bias = False, group_dim = 0)
+        self.to_v = maybe_grouped_linear(dim_kv_input, v_dim, groups = kv_res_heads, bias = False, group_dim = 0)
 
         # split and merge of attention heads
 
@@ -2000,6 +2348,7 @@ class Attention(Module):
         self.split_v_heads = Rearrange('b n (h d) -> b h n d', d = value_dim_head)
 
         self.merge_heads = Rearrange('b h n d -> b n (h d)')
+        self.to_head_space = Rearrange('b n h -> b h n 1')
 
         # whether qkv receives different residual stream combinations from hyper connections or lime
 
@@ -2024,22 +2373,24 @@ class Attention(Module):
 
         gate_activation = F.silu if low_rank_silu_gates else None
 
-        self.to_v_gate = LoRALinear(dim, heads if gate_values_headwise else out_dim, dim = gate_values_rank, activation = gate_activation) if gate_values else None
+        v_gate_dim = heads if gate_values_headwise else out_dim
+
+        self.to_v_gate = None
+        if gate_values:
+            if not exists(gate_values_rank):
+                self.to_v_gate = init_zero_(maybe_grouped_linear(dim, v_gate_dim, groups = res_heads, bias = False, group_dim = 0))
+            else:
+                self.to_v_gate = LoRALinear(dim, v_gate_dim, dim = gate_values_rank, activation = gate_activation)
+                if self.has_res_heads:
+                    self.to_v_gate = Sequential(self.reduce_q_res_heads, self.to_v_gate)
         self.to_output_gate = LoRALinear(out_dim, heads if output_gate_headwise else out_dim, dim = output_gate_rank, activation = gate_activation) if output_gate else None
 
-        self.to_head_space_headwise = Rearrange('b n h -> b h n 1')
-        self.to_head_space_dimwise = Rearrange('b n (h d) -> b h n d', h = heads)
-
-        self.to_v_gate_head_space = self.to_head_space_headwise if gate_values_headwise else self.to_head_space_dimwise
-        self.to_output_gate_head_space = self.to_head_space_headwise if output_gate_headwise else self.to_head_space_dimwise
+        self.to_v_gate_head_space = self.to_head_space if gate_values_headwise else self.split_q_heads
+        self.to_output_gate_head_space = self.to_head_space if output_gate_headwise else self.split_q_heads
 
         # add per head gating of the output values, from 'Attend to nothing' paper
 
-        self.to_v_head_gate = None
-        if gate_value_heads:
-            self.to_v_head_gate = nn.Linear(dim, heads)
-            nn.init.constant_(self.to_v_head_gate.weight, 0)
-            nn.init.constant_(self.to_v_head_gate.bias, 10)
+        self.to_v_head_gate = init_zero_(maybe_grouped_linear(dim, heads, groups = res_heads, group_dim = 0), bias = 10.) if gate_value_heads else None
 
         # cosine sim attention
 
@@ -2070,9 +2421,13 @@ class Attention(Module):
         self.q_rmsnorm = MultiheadRMSNorm(dim_head, heads = heads) if qk_rmsnorm else None
         self.k_rmsnorm = MultiheadRMSNorm(dim_head, heads = kv_heads) if (qk_rmsnorm or k_rmsnorm) else None
 
-        # value rmsnorm
+        # value rmsnorm - values have their own head dimension and the key / value heads
 
-        self.value_rmsnorm = MultiheadRMSNorm(dim_head, heads = heads) if value_rmsnorm else None
+        self.value_rmsnorm = MultiheadRMSNorm(value_dim_head, heads = kv_heads) if value_rmsnorm else None
+
+        assert not (silu_values and exists(value_activation))
+        value_activation = nn.SiLU() if silu_values else value_activation
+        self.value_activation = deepcopy(value_activation) if isinstance(value_activation, Module) else value_activation
 
         # contextual positional encoding
         # https://arxiv.org/html/2405.18719v2
@@ -2112,7 +2467,7 @@ class Attention(Module):
 
         if use_rel_proj_pos_bias:
             self.rel_proj_pos_bias = RelativeProjPositionalBias(
-                dim = dim,
+                dim = dim_q_input,
                 heads = heads,
                 num_distance_basis = rel_proj_num_distance_basis,
                 max_dist = rel_proj_max_dist
@@ -2120,37 +2475,128 @@ class Attention(Module):
 
         # attend class - includes core attention algorithm + talking heads
 
-        self.attend = Attend(
+        use_value_precond = any((lucid, lucid_beta, exists(value_preconditioner), exists(lucid_kernel_fn), exists(lucid_key_norm_fn)))
+        self.is_lucid = False
+        self.to_lucid_beta = None
+
+        use_hyperbolic = hyperbolic or hyperbolic_geodesic or hyperbolic_antipodal or hyperbolic_learned_curvature
+        use_learned_distance = learned_distance or exists(learned_distance_mlp)
+        self.use_learned_distance = use_learned_distance
+
+        common_attend_kwargs = dict(
             heads = heads,
             causal = causal,
+            dropout = dropout,
+            qk_norm = qk_norm,
+            flash = flash,
+            flash_fn = flash_fn,
             pre_talking_heads = pre_talking_heads,
             post_talking_heads = post_talking_heads,
             pre_scale_post_talking_heads = pre_scale_post_talking_heads,
-            dropout = dropout,
+            softclamp_logits = softclamp_logits,
+            logit_softclamp_value = logit_softclamp_value,
+            head_learned_sink = head_learned_sink and not head_learned_sink_input_dependent,
+            add_zero_kv = add_zero_kv,
+            sigmoid = sigmoid,
+            hard = hard,
             sparse_topk = sparse_topk,
             sparse_topk_straight_through = sparse_topk_straight_through,
-            hard = hard,
-            qk_norm = qk_norm,
-            scale = qk_norm_scale if qk_norm else self.scale,
-            l2_distance = l2_distance,
-            sigmoid = sigmoid,
             gumbel_softmax = gumbel_softmax,
             gumbel_softmax_temp = gumbel_softmax_temp,
             gumbel_softmax_hard = gumbel_softmax_hard,
             selective = selective,
             cog_signed = cog_signed,
             custom_attn_fn = custom_attn_fn,
-            add_zero_kv = add_zero_kv,
-            head_learned_sink = head_learned_sink,
-            flash = flash,
-            softclamp_logits = softclamp_logits,
-            logit_softclamp_value = logit_softclamp_value,
             cope = cope,
             onnxable = onnxable,
             inverted_attention = inverted_attention,
             sdp_kwargs = attend_sdp_kwargs,
-            flash_pack_seq=flash_pack_seq,
         )
+
+        if exists(custom_attend):
+            self.attend = deepcopy(custom_attend)
+        elif use_hyperbolic:
+            assert not (l2_distance or l2_distance_antipodal)
+            assert not use_learned_distance, 'cannot combine hyperbolic and learned_distance attention'
+            assert not use_value_precond, 'cannot combine value preconditioning and hyperbolic attention'
+            assert not flash_pack_seq, 'hyperbolic attention is not compatible with flash_pack_seq'
+            self.attend = HyperbolicAttend(
+                dim_head = dim_head,
+                geodesic = hyperbolic_geodesic,
+                antipodal = hyperbolic_antipodal,
+                curvature = hyperbolic_curvature,
+                learned_curvature = hyperbolic_learned_curvature,
+                scale = qk_norm_scale if qk_norm else (None if (hyperbolic_geodesic or hyperbolic_antipodal) else self.scale),
+                **common_attend_kwargs
+            )
+        elif use_learned_distance:
+            assert not (l2_distance or l2_distance_antipodal), 'cannot combine l2_distance and learned_distance attention'
+            assert not use_value_precond, 'cannot combine value preconditioning and learned_distance attention'
+            assert not flash_pack_seq, 'learned_distance attention is not compatible with flash_pack_seq'
+            assert not any((data_dependent_alibi, data_dependent_alibi_per_row, use_cope, qkvo_rope)), 'learned_distance attention is only compatible with relative projection positional bias (`use_rel_proj_pos_bias = True`)'
+            self.attend = LearnedDistanceAttend(
+                dim_head = dim_head,
+                expansion = learned_distance_expansion,
+                depth = learned_distance_depth,
+                hidden_dim = learned_distance_hidden_dim,
+                hidden_dims = learned_distance_hidden_dims,
+                activation = learned_distance_activation,
+                bias = learned_distance_bias,
+                final_bias = learned_distance_final_bias,
+                per_head = learned_distance_per_head,
+                negate = learned_distance_negate,
+                mlp = deepcopy(learned_distance_mlp) if exists(learned_distance_mlp) else None,
+                scale = qk_norm_scale if qk_norm else 1.,
+                **common_attend_kwargs
+            )
+        elif use_value_precond:
+            self.is_lucid = True
+            assert not self.use_latent_kv, 'value preconditioning is not compatible with multi-latent attention'
+            assert not (l2_distance or l2_distance_antipodal), 'cannot combine value preconditioning and l2_distance'
+            assert not qkvo_rope, 'value preconditioning is not compatible with qkvo_rope'
+            assert not any((
+                exists(custom_attn_fn), hard, sigmoid, gumbel_softmax,
+                selective, has_cog_signed(cog_signed), add_zero_kv, head_learned_sink,
+                head_learned_sink_input_dependent, use_cope, softclamp_logits, inverted_attention,
+                laser
+            )), 'unsupported attend modifier combined with value preconditioning'
+
+            if lucid_beta:
+                self.to_lucid_beta = init_zero_(nn.Linear(dim_kv_input, kv_heads))
+
+            maybe_copy = lambda m: deepcopy(m) if isinstance(m, Module) else m
+
+            if exists(value_preconditioner):
+                preconditioner = maybe_copy(value_preconditioner)
+            else:
+                assert causal, 'lucid attention currently requires causal = True'
+                preconditioner = LucidPreconditioner(
+                    chunk_size = lucid_chunk_size,
+                    eps = lucid_eps,
+                    kernel_fn = maybe_copy(lucid_kernel_fn),
+                    key_norm_fn = maybe_copy(lucid_key_norm_fn)
+                )
+
+            self.attend = LucidAttend(
+                heads = heads,
+                causal = causal,
+                scale = qk_norm_scale if qk_norm else self.scale,
+                dropout = dropout,
+                flash = flash,
+                flash_fn = flash_fn,
+                pre_talking_heads = pre_talking_heads,
+                post_talking_heads = post_talking_heads,
+                pre_scale_post_talking_heads = pre_scale_post_talking_heads,
+                preconditioner = preconditioner
+            )
+        else:
+            self.attend = Attend(
+                scale = qk_norm_scale if qk_norm else self.scale,
+                l2_distance = l2_distance,
+                l2_distance_antipodal = l2_distance_antipodal,
+                flash_pack_seq = flash_pack_seq,
+                **common_attend_kwargs
+            )
 
         # head scaling
 
@@ -2172,10 +2618,10 @@ class Attention(Module):
         # maybe learned value residual mixer per token
 
         self.to_value_residual_mix = nn.Sequential(
-            nn.Linear(dim, heads),
+            nn.Linear(dim, kv_heads),
             nn.Sigmoid(),
             Rearrange('b n h -> b h n 1')
-         ) if learned_value_residual_mix else always(0.5)
+        ) if learned_value_residual_mix else always(0.5)
 
         # attention on attention
 
@@ -2187,7 +2633,17 @@ class Attention(Module):
         self.orthog_projected_values = orthog_projected_values
         self.orthog_projected_values_per_head = orthog_projected_values_per_head
 
-        out_dim *= max(1, int(orthog_projected_values) + int(orthog_projected_values_per_head))
+        num_orthog_projs = int(orthog_projected_values) + int(orthog_projected_values_per_head)
+        self.has_orthog_proj = num_orthog_projs > 0
+
+        self.orthog_gate_splits = (int(orthog_projected_values), heads * int(orthog_projected_values_per_head))
+
+        self.to_orthog_proj_gates = nn.Sequential(
+            init_zero_(nn.Linear(dim, sum(self.orthog_gate_splits))),
+            nn.Tanh()
+        ) if (self.has_orthog_proj and orthog_projected_values_learned_gate) else None
+
+        out_dim *= max(1, num_orthog_projs)
 
         # hybrid module, in same vein as hymba https://www.arxiv.org/abs/2411.13676
 
@@ -2213,7 +2669,7 @@ class Attention(Module):
 
         dim_out = default(dim_out, dim)
 
-        need_project_out = default(project_out, heads > 1 or dim != dim_out or on_attn)
+        need_project_out = default(project_out, heads > 1 or dim != dim_out or out_dim != dim_out or on_attn)
 
         if need_project_out:
             self.to_out = nn.Sequential(LinearNoBias(out_dim, dim_out * 2), nn.GLU()) if on_attn else LinearNoBias(out_dim, dim_out)
@@ -2234,9 +2690,11 @@ class Attention(Module):
 
         self.rotate_num_heads = rotate_num_heads
 
+        self.qkvo_rope = qkvo_rope
+
         # whether parent can kv cache
 
-        self.can_cache_kv = not selective
+        self.can_cache_kv = not selective and not data_dependent_alibi
 
         # init output projection 0
 
@@ -2258,20 +2716,65 @@ class Attention(Module):
 
         attn_logit_maxes = reduce(pre_softmax_attn, 'b h i j -> h', 'max')
 
-        qk_weight_scale = (tau / attn_logit_maxes).clamp(max = 1.).sqrt()
+        q_scale = (tau / attn_logit_maxes.clamp(min = 1e-6)).clamp(max = 1.).sqrt()
+        k_scale = reduce(q_scale, '(r kvh) -> kvh', 'min', kvh = self.kv_heads)
 
-        q_weight = self.to_q.weight
-        k_weight = self.to_k.weight
+        self.to_q.weight.view(self.heads, -1).mul_(rearrange(q_scale, 'h -> h 1'))
 
-        qk_dim, heads = q_weight.shape[0], qk_weight_scale.numel()
+        if exists(self.to_rotateable_k):
+            k_scale, rot_k_scale = k_scale[:-self.rotate_num_heads], k_scale[-self.rotate_num_heads:]
+            self.to_rotateable_k.weight.view(self.rotate_num_heads, -1).mul_(rearrange(rot_k_scale, 'h -> h 1'))
 
-        qk_weight_scale = repeat(qk_weight_scale, 'h -> (h expand)', expand = qk_dim // heads)
-
-        q_weight.mul_(qk_weight_scale)
-        k_weight.mul_(qk_weight_scale)
+        if self.to_k is not self.to_q:
+            self.to_k.weight.view(k_scale.numel(), -1).mul_(rearrange(k_scale, 'h -> h 1'))
 
     def muon_parameters(self):
         return chain(self.to_v.parameters(), self.to_out.parameters())
+
+    def resolve_pos_emb(
+        self,
+        q, k, v,
+        *,
+        q_input,
+        seq_len_k,
+        num_prefix_kv,
+        mask,
+        attn_bias,
+        rotary_pos_emb,
+        context_rotary_pos_emb,
+        polar_pos_emb,
+        can_try_fuse
+    ):
+        rel_proj_x = self.reduce_q_res_heads(q_input) if exists(self.rel_proj_pos_bias) else None
+        rel_proj_weights = self.rel_proj_pos_bias.to_distance_weights(rel_proj_x) if exists(self.rel_proj_pos_bias) else None
+        rel_proj_pos_bias = (rel_proj_weights, self.rel_proj_pos_bias.distance_bank) if exists(rel_proj_weights) else None
+
+        if not any(exists(t) for t in (rotary_pos_emb, polar_pos_emb, rel_proj_pos_bias)):
+            return q, k, attn_bias, dict()
+
+        pos_emb_kwargs = dict(
+            rotary_pos_emb = rotary_pos_emb,
+            context_rotary_pos_emb = context_rotary_pos_emb if exists(rotary_pos_emb) else None,
+            polar_pos_emb = polar_pos_emb,
+            rel_proj_pos_bias = rel_proj_pos_bias,
+            pos_emb_prefix_kv = num_prefix_kv
+        )
+
+        if can_try_fuse and hasattr(self.attend, 'can_fuse_pos_emb') and self.attend.can_fuse_pos_emb(q, k, v, mask = mask, attn_bias = attn_bias, **pos_emb_kwargs):
+            return q, k, attn_bias, pos_emb_kwargs
+
+        if exists(rotary_pos_emb):
+            q, k = apply_rotary_to_qk(q, k, rotary_pos_emb, context_rotary_pos_emb, prefix_kv = num_prefix_kv)
+
+        if exists(polar_pos_emb):
+            q, k = apply_polar_to_qk(q, k, polar_pos_emb, prefix_kv = num_prefix_kv)
+
+        if exists(rel_proj_weights):
+            rel_proj_bias = self.rel_proj_pos_bias(rel_proj_x, seq_len_k = seq_len_k, weights = rel_proj_weights)
+            rel_proj_bias = pad_left_at_dim(rel_proj_bias, num_prefix_kv)
+            attn_bias = rel_proj_bias if not exists(attn_bias) else (attn_bias + rel_proj_bias)
+
+        return q, k, attn_bias, dict()
 
     def forward(
         self,
@@ -2300,25 +2803,50 @@ class Attention(Module):
         v_delta = None,
         o_delta = None,
         attn_delta = None,
+        cond_scale_offset = None,
         flash_pack_seq_kwargs = None,
         causal = None,
+        cache_pos: int | None = None,
     ):
-        b, n, h, kv_h, head_scale, num_mem_kv, device, has_context, qkv_receive_diff_residuals, is_multi_latent_attn = x.shape[0], x.shape[1], self.heads, self.kv_heads, self.head_scale, self.num_mem_kv, x.device, exists(context), self.qkv_receive_diff_residuals, self.use_latent_kv
+        b, n, h, kv_h, head_scale, num_mem_kv, device, has_context, qkv_receive_diff_residuals, is_multi_latent_attn = x.shape[-3], x.shape[-2], self.heads, self.kv_heads, self.head_scale, self.num_mem_kv, x.device, exists(context), self.qkv_receive_diff_residuals, self.use_latent_kv
 
         causal = default(causal, self.causal)
+
+        rotate_num_heads = self.rotate_num_heads
+        partial_rotate_heads = rotate_num_heads < h
+
+        assert not (self.qkvo_rope and not has_context and not exists(rotary_pos_emb)), 'qkvo_rope requires rotary_pos_emb'
+        assert not (self.use_learned_distance and any(map(exists, (rotary_pos_emb, context_rotary_pos_emb, polar_pos_emb, rel_pos)))), 'learned_distance attention is only compatible with relative projection positional bias (`use_rel_proj_pos_bias = True`)'
 
         # an interesting possibility with hyper connections
         # having queries, keys, values be routed from different layers
 
         assert not (qkv_receive_diff_residuals and has_context), 'qkv receiving different sequences can only be used for self attention'
+        assert not (self.has_orthog_proj and has_context), 'orthogonal projected values can only be used for self attention'
 
         if qkv_receive_diff_residuals:
-            assert x.ndim == 4 and x.shape[0] == 3
-
+            assert x.shape[0] == 3
             q_input, k_input, v_input = x
         else:
             kv_input = default(context, x)
             q_input, k_input, v_input = x, kv_input, kv_input
+
+        # multi-head attention residual input handling
+
+        kv_has_res_heads = not has_context and self.kv_res_heads > 1
+        orig_q_input = q_input
+        x = self.reduce_q_res_heads(q_input)
+
+        if self.has_res_heads:
+            shape(q_input, 'g b n d', g = self.res_heads)
+
+            if has_context:
+                if self.kv_res_heads > 1:
+                    k_input = v_input = context.expand(self.kv_res_heads, -1, -1, -1)
+            else:
+                k_input, v_input = map(self.reduce_kv_res_heads, (k_input, v_input))
+        else:
+            shape(q_input, 'b n d')
 
         # done for free transformer
 
@@ -2327,8 +2855,10 @@ class Attention(Module):
             v_input = v_input + kv_input_residual
 
         if exists(mem):
-            k_input, mem_packed_shape = pack([mem, k_input], 'b * d')
-            v_input, _ = pack([mem, v_input], 'b * d')
+            kv_mem = repeat(mem, 'b m d -> g b m d', g = self.kv_res_heads) if kv_has_res_heads else mem
+            mem_pack_pattern = 'g b * d' if kv_has_res_heads else 'b * d'
+            k_input, mem_packed_shape = pack([kv_mem, k_input], mem_pack_pattern)
+            v_input, _ = pack([kv_mem, v_input], mem_pack_pattern)
 
         # multi-latent attention logic
         # https://arxiv.org/abs/2405.04434 - Deepseek-AI team
@@ -2363,8 +2893,12 @@ class Attention(Module):
         # query, key, value projection
 
         q = self.to_q(q_input)
-        k = self.to_k(k_input)
+        k = q if (self.to_k is self.to_q and q_input is k_input) else self.to_k(k_input)
         v = self.to_v(v_input)
+
+        if exists(cond_scale_offset):
+            assert not is_multi_latent_attn, 'sequence conditioning is not compatible with multi-latent attention'
+            q, k, v = tuple(apply_scale_offset(t, *scale_offset) for t, scale_offset in zip((q, k, v), cond_scale_offset))
 
         # allow for modulation, https://arxiv.org/abs/2605.12357
 
@@ -2377,8 +2911,9 @@ class Attention(Module):
         if exists(v_delta):
             v = v + v_delta
 
+        same_qk = q is k
         q = self.split_q_heads(q)
-        k = self.split_k_heads(k)
+        k = q if same_qk else self.split_k_heads(k)
         v = self.split_v_heads(v)
 
         # take care of decoupled rope from multi-latent attention
@@ -2393,7 +2928,7 @@ class Attention(Module):
         # https://arxiv.org/abs/2410.17897v1
 
         if exists(value_residual):
-            value_residual_mix = self.to_value_residual_mix(q_input)
+            value_residual_mix = self.to_value_residual_mix(x)
             v = value_residual.lerp(v, value_residual_mix)
 
         # qk normalization
@@ -2413,10 +2948,23 @@ class Attention(Module):
         # maybe value rmsnorm
 
         v = maybe(self.value_rmsnorm)(v)
+        v = maybe(self.value_activation)(v)
+
+        # capture self values for orthogonal projection
+        # slice to current sequence length in case XL memories or cached MLA latents were prepended
+
+        self_values = slice_right_at_dim(v, n, dim = -2) if self.has_orthog_proj else None
 
         # take care of caching
 
-        if not is_multi_latent_attn:
+        lucid_cached_k = lucid_cached_y = None
+
+        if self.is_lucid:
+            cached_kv = None
+            if exists(cache):
+                assert not exists(mem) and num_mem_kv == 0 and not exists(additional_key_values), 'lucid cached decoding does not support mem, num_mem_kv, or additional_key_values'
+                lucid_cached_k, lucid_cached_y = cache.cached_kv
+        elif not is_multi_latent_attn:
             if exists(cache):
                 ck, cv = cache.cached_kv
 
@@ -2435,35 +2983,41 @@ class Attention(Module):
                 mem_len = mem.shape[-2] if exists(mem) else 0
                 cached_kv = (k[..., mem_len:, :], v[..., mem_len:, :])
 
-        if exists(rotary_pos_emb):
-            rotate_num_heads = self.rotate_num_heads
-            partial_rotate_heads = rotate_num_heads < h
+        # apply rotary / polar early when required before preconditioning, v-rotation, or external kv
 
-            freqs, xpos_scale = rotary_pos_emb
-            q_xpos_scale, k_xpos_scale = (xpos_scale, xpos_scale ** -1.) if exists(xpos_scale) else (1., 1.)
+        ctx_rotary = context_rotary_pos_emb if has_context else None
+        applied_rotary = False
+        applied_polar = False
+
+        if exists(rotary_pos_emb) and (self.is_lucid or self.qkvo_rope or partial_rotate_heads):
+            q_freqs, _ = unpack_rotary_pair(rotary_pos_emb)
 
             if partial_rotate_heads:
                 q_rest, q = q[:, :-rotate_num_heads], q[:, -rotate_num_heads:]
                 k_rest, k = k[:, :-rotate_num_heads], k[:, -rotate_num_heads:]
 
-            q = apply_rotary_pos_emb(q, freqs, q_xpos_scale)
+                if self.qkvo_rope:
+                    v_rest, v = v[:, :-rotate_num_heads], v[:, -rotate_num_heads:]
 
-            if has_context:
-                # override with `context_rotary_pos_emb` if provided
+            q, k = apply_rotary_to_qk(q, k, rotary_pos_emb, ctx_rotary)
 
-                freqs, xpos_scale = context_rotary_pos_emb
-                _, k_xpos_scale = (xpos_scale, xpos_scale ** -1.) if exists(xpos_scale) else (1., 1.)
-
-            k = apply_rotary_pos_emb(k, freqs, k_xpos_scale)
+            if self.qkvo_rope:
+                kv_freqs = unpack_rotary_pair(ctx_rotary)[0] if exists(ctx_rotary) else q_freqs
+                assert v.shape[-1] >= kv_freqs.shape[-1], 'qkvo rope requires value head dim >= rotary dim'
+                v = apply_rotary_pos_emb(v, kv_freqs)
 
             if partial_rotate_heads:
                 q = cat((q_rest, q), dim = 1)
                 k = cat((k_rest, k), dim = 1)
 
-        if exists(polar_pos_emb):
-            freqs, bias = polar_pos_emb
-            q = apply_polar_pos_emb(q, freqs)
-            k = apply_polar_pos_emb(k, freqs + bias)
+                if self.qkvo_rope:
+                    v = cat((v_rest, v), dim = 1)
+
+            applied_rotary = True
+
+        if exists(polar_pos_emb) and (self.is_lucid or exists(additional_key_values)):
+            q, k = apply_polar_to_qk(q, k, polar_pos_emb)
+            applied_polar = True
 
         input_mask = context_mask
 
@@ -2480,9 +3034,10 @@ class Attention(Module):
                 else:
                     input_mask = cat((mem_mask, input_mask), dim = -1)
 
-        # i, j determined for relative positional bias, excluding memory key / values
+        # i, j determined for relative positional bias, excluding prefix key / values
 
-        i, j = tuple(t.shape[-2] for t in (q, k))
+        lucid_past_len = size(lucid_cached_k, 'b h [n] d') if exists(lucid_cached_k) else 0
+        i, j = size(q, 'b h [i] d'), size(k, 'b h [j] d') + lucid_past_len
 
         # maybe append memory key / values
 
@@ -2492,6 +3047,9 @@ class Attention(Module):
             if self.qk_norm:
                 mem_k = qk_l2norm(mem_k)
                 mem_k = mem_k * self.qk_norm_k_scale
+
+            if applied_polar:
+                mem_k = apply_polar_pos_emb(mem_k) # position 0
 
             k = cat((mem_k, k), dim = -2)
             v = cat((mem_v, v), dim = -2)
@@ -2525,6 +3083,10 @@ class Attention(Module):
                 else:
                     input_mask = cat((additional_key_value_mask, input_mask), dim = -1)
 
+        # number of key / values prepended to the sequence
+
+        num_prefix_kv = size(k, 'b h [j] d') + lucid_past_len - j
+
         # determine masking
 
         mask_value = max_neg_value(q)
@@ -2535,7 +3097,10 @@ class Attention(Module):
             input_mask = rearrange(input_mask, 'b j -> b 1 1 j')
             masks.append(~input_mask)
 
-        if exists(attn_mask):
+        if isinstance(attn_mask, BlockMask):
+            assert len(masks) == 0 and not exists(self.max_attend_past), 'BlockMask cannot be combined with dense masks'
+            final_attn_mask = attn_mask
+        elif exists(attn_mask):
             assert 2 <= attn_mask.ndim <= 4, 'attention mask must have greater than 2 dimensions but less than or equal to 4'
             if attn_mask.ndim == 2:
                 attn_mask = rearrange(attn_mask, 'i j -> 1 1 i j')
@@ -2548,13 +3113,15 @@ class Attention(Module):
             range_k = arange(j, device = device)
             dist = einx.subtract('i, j -> 1 1 i j', range_q, range_k)
             max_attend_past_mask = dist > self.max_attend_past
-            max_attend_past_mask = pad_at_dim(max_attend_past_mask, (num_mem_kv, 0), value = False, dim = -1) # handle memory key / values
+            max_attend_past_mask = pad_at_dim(max_attend_past_mask, (num_prefix_kv, 0), value = False, dim = -1)
             masks.append(max_attend_past_mask)
 
         if len(masks) > 0:
             final_attn_mask = ~or_reduce(masks)
 
-        # prepare relative positional bias, if needed
+        # prepare relative positional biases, if needed
+
+        pos_bias = None
 
         if exists(rel_pos):
             assert not exists(attn_bias)
@@ -2562,27 +3129,43 @@ class Attention(Module):
             if exists(pos):
                 assert isinstance(rel_pos, AlibiPositionalBias), 'only alibi allowed for custom positions at the moment'
                 # allow for custom positions to be passed in
-                attn_bias = rel_pos.forward_custom_pos(pos)
+                pos_bias = rel_pos.forward_custom_pos(pos)
             else:
-                attn_bias = rel_pos(i, j)
-
-            attn_bias = pad_at_dim(attn_bias, (num_mem_kv, 0)) # handle memory key / values
+                pos_bias = rel_pos(i, j)
 
         # prepare data dependent alibi from forgetting transformers paper, if needed
 
         if exists(self.data_dependent_alibi):
-            attn_bias = self.data_dependent_alibi(x)
+            assert not exists(pos_bias)
+            pos_bias = self.data_dependent_alibi(x)
 
-            attn_bias = pad_at_dim(attn_bias, (num_mem_kv, 0))
+        if exists(pos_bias):
+            pos_bias = pad_left_at_dim(pos_bias, num_prefix_kv)
+            attn_bias = pos_bias if not exists(attn_bias) else (attn_bias + pos_bias)
 
-        # relative projection positional bias (Inkling)
+        is_qkvo = self.qkvo_rope and exists(rotary_pos_emb)
+        num_unrotated_kv = num_prefix_kv if is_qkvo else 0
+        split_qkvo_values = num_unrotated_kv > 0
 
-        if exists(self.rel_proj_pos_bias):
-            seq_len_k = k.shape[-2]
-            rel_proj_bias = self.rel_proj_pos_bias(q_input, seq_len_k = seq_len_k)
-            attn_bias = rel_proj_bias if not exists(attn_bias) else (attn_bias + rel_proj_bias)
+        can_try_fuse = (
+            num_unrotated_kv == 0
+            and not exists(attn_delta)
+            and not exists(prev_attn)
+            and not (exists(lucid_cached_k) and exists(final_attn_mask))
+        )
 
-            attn_bias = pad_at_dim(attn_bias, (num_mem_kv, 0))
+        q, k, attn_bias, attend_kwargs = self.resolve_pos_emb(
+            q, k, v,
+            q_input = q_input,
+            seq_len_k = j,
+            num_prefix_kv = num_prefix_kv,
+            mask = final_attn_mask,
+            attn_bias = attn_bias,
+            rotary_pos_emb = None if applied_rotary else rotary_pos_emb,
+            context_rotary_pos_emb = ctx_rotary,
+            polar_pos_emb = None if applied_polar else polar_pos_emb,
+            can_try_fuse = can_try_fuse
+        )
 
         # laser
 
@@ -2590,23 +3173,72 @@ class Attention(Module):
             v = softclamp(v, self.laser_softclamp_value)
             v = v.exp()
 
+        # scaled sink attention
+
+        sink_logits = None
+        if exists(self.to_sink):
+            sink_logits = rearrange(self.to_sink(x), 'b n h -> b h n')
+
         # attention is all we need
 
-        out, intermediates = self.attend(
+        if self.is_lucid:
+            lucid_beta = None
+
+            if exists(self.to_lucid_beta):
+                beta_input = k_input[0] if k_input.ndim == 4 else k_input
+                lucid_beta = rearrange(2. * self.to_lucid_beta(beta_input).sigmoid(), 'b n h -> b h n')
+
+                if num_prefix_kv > 0:
+                    lucid_beta = pad_left_at_dim(lucid_beta, num_prefix_kv, value = 1.)
+
+            attend_kwargs.update(
+                beta = lucid_beta,
+                cached_kv = (lucid_cached_k, lucid_cached_y) if exists(lucid_cached_k) else None,
+                cache_pos = cache_pos,
+                key_mask = rearrange(input_mask, 'b 1 1 j -> b j') if exists(input_mask) else None
+            )
+
+        out = self.attend(
             q, k, v,
             mask = final_attn_mask,
             attn_bias = attn_bias,
             prev_attn = prev_attn,
             attn_delta = attn_delta,
             row_mask = mask,
+            sink_logits = sink_logits,
             flash_pack_seq_kwargs = flash_pack_seq_kwargs,
             causal = causal,
+            num_unrotated_kv = num_unrotated_kv,
+            **attend_kwargs
         )
+
+        out, intermediates = (out, Intermediates()) if is_tensor(out) else out
+
+        if self.is_lucid and return_intermediates:
+            if exists(lucid_cached_k):
+                cached_kv = (cat((lucid_cached_k, k), dim = -2), cat((lucid_cached_y, intermediates.values), dim = -2))
+            else:
+                offset = num_prefix_kv + (size(mem, '... [n] d') if exists(mem) else 0)
+                cached_kv = (k[..., offset:, :], intermediates.values[..., offset:, :])
+
+        # inverse-rotate only values that were rotated forward
+
+        if split_qkvo_values:
+            content = apply_rotary_pos_emb_inverse(out, q_freqs, rotate_num_heads)
+            out = intermediates.value_prefix_out + content
+
+        # scaled sink gain
+
+        if exists(self.sink_gain):
+            out = out * self.sink_gain
 
         # laser
 
         if self.laser:
             out = log(out)
+
+        if is_qkvo and not split_qkvo_values:
+            out = apply_rotary_pos_emb_inverse(out, q_freqs, rotate_num_heads)
 
         # store the values for resformer
 
@@ -2620,8 +3252,8 @@ class Attention(Module):
         # per head gating, from https://arxiv.org/abs/2306.12929
 
         if exists(self.to_v_head_gate):
-            head_gate = self.to_v_head_gate(x)
-            out = einx.multiply('b n h, b h n d ->b h n d', head_gate.sigmoid(), out)
+            head_gate = self.to_head_space(self.to_v_head_gate(orig_q_input))
+            out = out * head_gate.sigmoid()
 
         # if exists hybrid module, must do a normalization
 
@@ -2667,8 +3299,7 @@ class Attention(Module):
             hybrid_out = hybrid_out_norm(hybrid_out)
 
             if exists(self.hybrid_mix):
-                mix = self.hybrid_mix(x)
-                mix = rearrange(mix, 'b n h -> b h n 1')
+                mix = self.to_head_space(self.hybrid_mix(x))
                 out = out.lerp(hybrid_out, mix.sigmoid())
             else:
                 out = 0.5 * (out + hybrid_out)
@@ -2691,30 +3322,36 @@ class Attention(Module):
             gate_logits = 0.
 
             if exists(self.to_v_gate):
-                gate_logits = gate_logits + self.to_v_gate_head_space(self.to_v_gate(x))
+                gate_logits = gate_logits + self.to_v_gate_head_space(self.to_v_gate(orig_q_input))
 
             if exists(self.to_output_gate):
                 gate_logits = gate_logits + self.to_output_gate_head_space(self.to_output_gate(out))
 
-            out = self.to_head_space_dimwise(out) * self.to_v_gate_activation(gate_logits)
+            out = self.split_q_heads(out) * self.to_v_gate_activation(gate_logits)
 
             out = self.merge_heads(out)
 
         # maybe orthogonal projected weighted values - "belief" attention
 
-        if self.orthog_projected_values or self.orthog_projected_values_per_head:
+        if self.has_orthog_proj:
             orthog_projected = []
-            v_for_proj = repeat(orig_values, 'b h n d -> b n (g h d)', g = self.groups)
+            v_per_head = repeat(self_values, 'b kvh n d -> b (g kvh) n d', g = h // self_values.shape[1])
+
+            gate = head_gate = 1.
+
+            if exists(self.to_orthog_proj_gates):
+                gate, head_gate = self.to_orthog_proj_gates(x).split(self.orthog_gate_splits, dim = -1)
+                head_gate = self.to_head_space(head_gate)
 
             if self.orthog_projected_values:
-                projected = orthog_project(out, v_for_proj)
+                v_merged = self.merge_heads(v_per_head)
+                projected = orthog_project(out, v_merged, gate)
                 orthog_projected.append(projected)
 
             if self.orthog_projected_values_per_head:
-                v_for_proj = rearrange(v_for_proj, 'b n (h d) -> b n h d', h = h)
-                out = rearrange(out, 'b n (h d) -> b n h d', h = h)
-                projected = orthog_project(out, v_for_proj)
-                projected = rearrange(projected, 'b n h d -> b n (h d)')
+                out_per_head = self.split_q_heads(out)
+                projected = orthog_project(out_per_head, v_per_head, head_gate)
+                projected = self.merge_heads(projected)
                 orthog_projected.append(projected)
 
             out = cat(orthog_projected, dim = -1)
@@ -2727,7 +3364,9 @@ class Attention(Module):
 
         out = maybe(self.sublayer_dropout)(out)
 
-        if exists(mask) and not exists(cache):
+        if exists(mask):
+            seq_len = size(out, 'b n d -> n')
+            mask = slice_right_at_dim(mask, seq_len, dim = -1)
             out = einx.where('b n, b n d, -> b n d', mask, out, 0.)
 
         if not return_intermediates:
@@ -2744,6 +3383,7 @@ class AttentionLayers(Module):
         depth = None,
         heads = 8,
         causal = False,
+        variable_width = None,
         cross_attend = False,
         only_cross = False,
         only_attn = False, # Ndubuaku et al., https://arxiv.org/abs/2607.18363
@@ -2776,6 +3416,7 @@ class AttentionLayers(Module):
         rotary_xpos_scale_base = 512,
         rotary_base_rescale_factor = 1.,
         rotate_num_heads = None,
+        qkvo_rope = False,           # rotate values forward, then inverse rotate output (RoPER)
         polar_pos_emb = False,
         polar_bias_uniform_init = False,
         weight_tie_layers = False,
@@ -2788,8 +3429,10 @@ class AttentionLayers(Module):
         macaron = False,
         pre_norm = True,
         pre_norm_has_final_norm = True,
+        final_norm: Module | Callable[[int], Module] | None = None,
         pre_and_post_norm = False,
         attn_aggregated_residuals = False, # https://www.youtube.com/watch?v=iw1VF8HOCrk
+        attn_aggregated_residual_heads = 1, # https://arxiv.org/abs/2607.27230
         attn_aggregated_residual_kwargs: dict = dict(),
         gate_residual = False,
         orthog_residual = False,
@@ -2820,6 +3463,9 @@ class AttentionLayers(Module):
         rel_pos_kwargs: dict = dict(),
         residual_fn_kwargs: dict = dict(),
         hyper_conn_sinkhorn_iters = 5,
+        seq_cond: Module | tuple[Module | None, Module | None] | None = None,
+        seq_cond_every = 1,
+        seq_cond_scale_groups = 4,
         verbose = True,
         **kwargs
     ):
@@ -2830,10 +3476,31 @@ class AttentionLayers(Module):
         attn_kwargs, kwargs = groupby_prefix_and_trim('attn_', kwargs)
         cross_attn_kwargs, kwargs = groupby_prefix_and_trim('cross_attn_', kwargs)
 
+        attn_seq_cond = attn_kwargs.pop('seq_cond', None)
+        ff_seq_cond = ff_kwargs.pop('seq_cond', None)
+        attn_seq_cond_every = attn_kwargs.pop('seq_cond_every', None)
+        ff_seq_cond_every = ff_kwargs.pop('seq_cond_every', None)
+        attn_seq_cond_scale_groups = attn_kwargs.pop('seq_cond_scale_groups', None)
+        ff_seq_cond_scale_groups = ff_kwargs.pop('seq_cond_scale_groups', None)
+
         dim_head = attn_kwargs.get('dim_head', DEFAULT_DIM_HEAD)
         data_dependent_alibi = attn_kwargs.get('data_dependent_alibi', False)
         flash_pack_seq = attn_kwargs.get('flash_pack_seq', False)
         assert len(kwargs) == 0, f'unrecognized kwargs passed in {kwargs.keys()}'
+
+        # multi-head attention residuals (Luo et al., https://arxiv.org/abs/2607.27230)
+
+        assert not (integrate_layers and attn_aggregated_residuals), 'integrate_layers and attn_aggregated_residuals are mutually exclusive'
+
+        attn_aggregated_residual_kwargs = dict(attn_aggregated_residual_kwargs)
+        attn_aggregated_residual_heads = default(attn_aggregated_residual_kwargs.pop('heads', None), attn_aggregated_residual_heads)
+
+        if attn_aggregated_residuals:
+            attn_kwargs.setdefault('res_heads', attn_aggregated_residual_heads)
+            cross_attn_kwargs.setdefault('res_heads', attn_aggregated_residual_heads)
+        else:
+            all_res_heads = (attn_aggregated_residual_heads, *cast_tuple(attn_kwargs.get('res_heads', 1)), *cast_tuple(cross_attn_kwargs.get('res_heads', 1)))
+            assert all(h == 1 for h in all_res_heads), 'multi-head attention residuals require `attn_aggregated_residuals = True`'
 
         self.dim = dim
         self.causal = causal
@@ -2854,7 +3521,6 @@ class AttentionLayers(Module):
         has_hyper_connections = num_residual_streams > 1 and not gated_multi_residual
 
         self.num_residual_streams = num_residual_streams
-        self.stream_emb = nn.Parameter(torch.zeros(num_residual_streams, dim)) if num_residual_streams > 1 else None
 
         assert not (has_hyper_connections and (gate_residual or orthog_residual or mv_split_residual))
 
@@ -2868,7 +3534,15 @@ class AttentionLayers(Module):
 
         # positions related
 
-        self.disable_abs_pos_emb = default(disable_abs_pos_emb, (rel_pos_bias or rotary_pos_emb or polar_pos_emb))
+        use_rel_proj_pos_bias = attn_kwargs.get('use_rel_proj_pos_bias', False)
+        self.disable_abs_pos_emb = default(disable_abs_pos_emb, (rel_pos_bias or rotary_pos_emb or polar_pos_emb or use_rel_proj_pos_bias))
+
+        has_learned_distance = any(
+            any(cast_tuple(kw.get(key, False)))
+            for kw in (attn_kwargs, cross_attn_kwargs)
+            for key in ('learned_distance', 'learned_distance_mlp')
+        )
+        assert not (has_learned_distance and any((rotary_pos_emb, polar_pos_emb, rel_pos_bias, dynamic_pos_bias, alibi_pos_bias, data_dependent_alibi))), 'learned_distance attention is only compatible with relative projection positional bias (`attn_use_rel_proj_pos_bias = True`)'
 
         rotary_emb_dim = default(rotary_emb_dim, dim_head // 2)
 
@@ -2880,6 +3554,16 @@ class AttentionLayers(Module):
         assert at_most_one_of(rotary_pos_emb, polar_pos_emb), f'either rotary positional embedding or polar positional embedding can be turned on'
         assert not (rotary_xpos and not causal), 'rotary xpos is not compatible with bidirectional attention'
         assert not flash_pack_seq or rotary_pos_emb, 'block masking only tested for rotary positional embeddings'
+
+        # self and cross attention, per-layer kwargs override
+
+        if qkvo_rope:
+            attn_kwargs = {'qkvo_rope': True, **attn_kwargs}
+            cross_attn_kwargs = {'qkvo_rope': True, **cross_attn_kwargs}
+
+        self.qkvo_rope = attn_kwargs.get('qkvo_rope', False) or cross_attn_kwargs.get('qkvo_rope', False)
+        assert not self.qkvo_rope or rotary_pos_emb, 'qkvo_rope requires rotary_pos_emb'
+
         self.rotary_pos_emb = RotaryEmbedding(rotary_emb_dim, use_xpos = rotary_xpos, scale_base = rotary_xpos_scale_base, interpolation_factor = rotary_interpolation_factor, base_rescale_factor = rotary_base_rescale_factor) if rotary_pos_emb else None
 
         # polar positional embedding (PoPE) - https://arxiv.org/abs/2509.10534
@@ -2891,7 +3575,7 @@ class AttentionLayers(Module):
 
         # relative positional bias
 
-        flash_attn = attn_kwargs.get('flash', False)
+        flash_attn = attn_kwargs.get('flash', False) or exists(attn_kwargs.get('flash_fn', None))
         assert at_most_one_of(rel_pos_bias, dynamic_pos_bias, alibi_pos_bias), 'you can only choose up to one of t5, alibi, or dynamic positional bias'
 
         self.rel_pos = None
@@ -2967,11 +3651,16 @@ class AttentionLayers(Module):
         else:
             norm_class = LayerNorm
 
-        norm_fn = partial(norm_class, dim)
+        def norm_fn_for_dim(layer_dim):
+            fn = partial(norm_class, layer_dim)
 
-        if not norm_need_condition and norm_add_unit_offset:
-            # researcher Ohad Rubin shares in a blog post by adding an offset to gammas, they can be subjected to weight decay safely
-            norm_fn = partial(norm_fn, unit_offset = True)
+            if not norm_need_condition and norm_add_unit_offset:
+                # researcher Ohad Rubin shares in a blog post by adding an offset to gammas, they can be subjected to weight decay safely
+                fn = partial(fn, unit_offset = True)
+
+            return fn
+
+        norm_fn = norm_fn_for_dim(dim)
 
         self.norm_need_condition = norm_need_condition
         self.dim_condition = dim_condition
@@ -3078,6 +3767,64 @@ class AttentionLayers(Module):
         self.layer_types = layer_types
         self.layers_execute_order = default(layers_execute_order, tuple(range(len(layer_types))))
 
+        # variable width - each block reads from / writes to a prefix of a shared residual stream
+        # https://arxiv.org/abs/2606.18246
+
+        self.has_variable_width = exists(variable_width) and variable_width is not False
+        num_blocks = len(layer_types) // len_default_block
+
+        if not self.has_variable_width:
+            self.layer_dims = (dim,) * len(layer_types)
+            self.residual_dim = dim
+        else:
+            assert not weight_tie_layers, 'variable width cannot be used with `weight_tie_layers`'
+            assert not unet_skips, 'variable width cannot be used with `unet_skips`'
+            assert not integrate_layers, 'variable width cannot be used with `integrate_layers`'
+            assert not attn_aggregated_residuals, 'variable width cannot be used with `attn_aggregated_residuals`'
+            assert not add_value_residual, 'variable width cannot be used with `add_value_residual`'
+            assert not residual_attn, 'variable width cannot be used with `residual_attn`'
+            assert not cross_residual_attn, 'variable width cannot be used with `cross_residual_attn`'
+            assert not qkv_receive_diff_residuals, 'variable width cannot be used with `qkv_receive_diff_residuals`'
+            assert not sandwich_coef, 'variable width cannot be used with `sandwich_coef`'
+            assert not exists(attn_kwargs.get('dim_out')), 'variable width cannot be used with `attn_dim_out`'
+            assert not exists(cross_attn_kwargs.get('dim_out')), 'variable width cannot be used with `cross_attn_dim_out`'
+            assert not exists(ff_kwargs.get('dim_out')), 'variable width cannot be used with `ff_dim_out`'
+
+            if isinstance(variable_width, (tuple, list)):
+                config = dict()
+                widths = variable_width
+            else:
+                assert variable_width is True or isinstance(variable_width, dict), 'variable_width must be a bool, dict, or tuple of block widths'
+                config = variable_width if isinstance(variable_width, dict) else dict()
+                widths = config.get('widths')
+
+            if not exists(widths):
+                ff_mult = ff_kwargs.get('mult', 4)
+                ff_glu = ff_kwargs.get('glu', False)
+
+                assert not isinstance(ff_mult, (tuple, list)), 'variable width cannot be used with a schedule of ff multipliers'
+                assert not isinstance(ff_glu, (tuple, list)), 'variable width cannot be used with a schedule of ff glu settings'
+
+                widths = variable_width_schedule(
+                    dim = dim,
+                    depth = num_blocks,
+                    bottleneck_layer_ratio = config.get('bottleneck_layer_ratio', 0.75),
+                    bottleneck_width_ratio = config.get('bottleneck_width_ratio', 0.3),
+                    expansion_factor = ff_mult,
+                    num_mlp_projections = 3 if ff_glu else 2,
+                    round_to = default(config.get('round_to'), dim_head)
+                )
+
+            widths = tuple(widths)
+
+            assert len(widths) == num_blocks, f'expected {num_blocks} block widths but received {len(widths)}'
+            assert all(w > 0 and divisible_by(w, dim_head) for w in widths), f'all widths must be divisible by the attention head dimension {dim_head}'
+
+            self.layer_dims = tuple(w for w in widths for _ in range(len_default_block))
+            self.residual_dim = max(dim, *widths)
+
+        self.stream_emb = nn.Parameter(torch.zeros(num_residual_streams, self.residual_dim)) if num_residual_streams > 1 else None
+
         assert all([i < len(self.layer_types) for i in self.layers_execute_order])
 
         self.num_attn_layers = len(list(filter(equals('a'), layer_types)))
@@ -3133,12 +3880,17 @@ class AttentionLayers(Module):
 
         keep_final_norm = (pre_norm and pre_norm_has_final_norm) or gated_multi_residual
 
-        self.final_norm = norm_fn() if keep_final_norm else Identity()
+        if exists(final_norm):
+            self.final_norm = final_norm if isinstance(final_norm, Module) else final_norm(dim)
+        else:
+            self.final_norm = norm_fn() if keep_final_norm else Identity()
+
+        self.final_norm_need_condition = norm_need_condition and isinstance(self.final_norm, (AdaptiveLayerNorm, AdaptiveRMSNorm))
 
         # whether unet or not
 
         self.unet_skips = unet_skips
-        num_skips = self.depth // len_default_block
+        num_skips = num_blocks // 2
 
         assert not (unet_skips and num_skips == 0), 'must have depth of at least 2 for unet skip connections'
 
@@ -3149,8 +3901,8 @@ class AttentionLayers(Module):
         # whether there is reinjection of input at every layer
 
         self.reinject_input = reinject_input
-        self.reinject_input_proj = nn.Linear(dim, dim, bias = False) if reinject_input else None
-        self.learned_reinject_input_gate = nn.Linear(dim, 1, bias = False) if learned_reinject_input_gate else None
+        self.reinject_input_proj = nn.Linear(self.residual_dim, self.residual_dim, bias = False) if reinject_input else None
+        self.learned_reinject_input_gate = nn.Linear(self.residual_dim, 1, bias = False) if learned_reinject_input_gate else None
 
         # add the value from the first self attention block to all latter projected self attention values as a residual
 
@@ -3177,7 +3929,7 @@ class AttentionLayers(Module):
         def create_layer_kwargs_iter(kwargs, length):
             return iter([{k: (v[i] if isinstance(v, tuple) and len(v) == length else v) for k, v in kwargs.items()} for i in range(length)])
 
-        attn_kwargs_for_cross = {k: v for k, v in attn_kwargs.items() if not (isinstance(v, tuple) and len(v) == self.num_attn_layers)}
+        attn_kwargs_for_cross = {k: v for k, v in attn_kwargs.items() if not k.startswith('orthog_projected_values') and not (isinstance(v, tuple) and len(v) == self.num_attn_layers)}
         cross_attn_kwargs_merged = {**attn_kwargs_for_cross, **cross_attn_kwargs}
 
         attn_kwargs_iter = create_layer_kwargs_iter(attn_kwargs, self.num_attn_layers)
@@ -3194,6 +3946,11 @@ class AttentionLayers(Module):
             block_begin = divisible_by(ind, len_default_block)
             block_ind = ind // len_default_block
 
+            # per-block width
+
+            layer_dim = self.layer_dims[ind]
+            layer_heads = heads if not self.has_variable_width else layer_dim // dim_head
+
             # depth of the current residual branch, for the depth scaled output projection init
 
             output_proj_depth = (block_ind + 1) if depth_scale_branch_output else None
@@ -3205,18 +3962,26 @@ class AttentionLayers(Module):
             if layer_type == 'a':
                 self_attn_learned_value_residual = learned_value_residual_mix and not is_first_self_attn
 
-                layer = Attention(dim, heads = heads, causal = causal, qkv_receive_diff_residuals = layer_qkv_receives_diff_view, learned_value_residual_mix = self_attn_learned_value_residual, rotate_num_heads = rotate_num_heads, output_proj_depth = output_proj_depth, **next(attn_kwargs_iter))
+                layer = Attention(layer_dim, heads = layer_heads, causal = causal, qkv_receive_diff_residuals = layer_qkv_receives_diff_view, learned_value_residual_mix = self_attn_learned_value_residual, rotate_num_heads = rotate_num_heads, output_proj_depth = output_proj_depth, **next(attn_kwargs_iter))
                 is_first_self_attn = False
 
             elif layer_type == 'c':
-                layer = Attention(dim, heads = heads, inverted_attention = next(cross_attn_inverted_attention_iter), output_proj_depth = output_proj_depth, **next(cross_attn_kwargs_iter))
+                layer_cross_attn_kwargs = next(cross_attn_kwargs_iter)
+
+                if self.has_variable_width:
+                    # cross attention reads the base-width context unless explicitly overridden
+                    layer_cross_attn_kwargs = dict(dim_context = self.dim, **layer_cross_attn_kwargs)
+
+                layer = Attention(layer_dim, heads = layer_heads, inverted_attention = next(cross_attn_inverted_attention_iter), output_proj_depth = output_proj_depth, **dict(layer_cross_attn_kwargs, kv_res_heads = 1))
 
             elif layer_type == 'f':
-                layer = FeedForward(dim, output_proj_depth = output_proj_depth, **next(ff_kwargs_iter))
+                layer = FeedForward(layer_dim, output_proj_depth = output_proj_depth, **next(ff_kwargs_iter))
                 layer = layer if not macaron else Scale(0.5, layer)
 
             else:
                 raise Exception(f'invalid layer type {layer_type}')
+
+            layer_res_heads = layer.res_heads if isinstance(layer, Attention) else 1
 
             if layer_shift_tokens > 0:
                 shift_range_upper = layer_shift_tokens + 1
@@ -3224,7 +3989,7 @@ class AttentionLayers(Module):
                 layer = ShiftTokens(range(shift_range_lower, shift_range_upper), layer)
 
             if exists(post_branch_fn):
-                layer = post_branch_fn(layer)
+                layer = partial(post_branch_fn, dim = layer_dim)(layer)
 
             layer = maybe_scale_output(layer)
 
@@ -3234,13 +3999,14 @@ class AttentionLayers(Module):
                 num_layer_hiddens = ind + 1
                 layer_integrate_num_view = 3 if layer_qkv_receives_diff_view else 1
 
-                layer_integrate = DynamicLIMe(dim, num_layer_hiddens, num_views = layer_integrate_num_view, use_softmax = layer_integrate_use_softmax)
+                layer_integrate = DynamicLIMe(layer_dim, num_layer_hiddens, num_views = layer_integrate_num_view, use_softmax = layer_integrate_use_softmax)
 
             elif attn_aggregated_residuals:
                 layer_integrate_num_view = 3 if layer_qkv_receives_diff_view else 1
                 layer_integrate = AttentionResidual(
-                    dim,
+                    layer_dim,
                     num_views = layer_integrate_num_view,
+                    heads = layer_res_heads,
                     **attn_aggregated_residual_kwargs
                 )
 
@@ -3261,25 +4027,27 @@ class AttentionLayers(Module):
             elif orthog_residual:
                 residual_fn = OrthogonalResidualUpdate
             elif mv_split_residual:
-                residual_fn = MVSplitResidualUpdate
+                residual_fn = partial(MVSplitResidualUpdate, causal = causal)
             else:
                 residual_fn = Residual
 
-            residual = residual_fn(dim, layer_index = ind, scale_residual = scale_residual, scale_residual_constant = scale_residual_constant, **residual_fn_kwargs)
+            residual = residual_fn(layer_dim, layer_index = ind, scale_residual = scale_residual, scale_residual_constant = scale_residual_constant, **residual_fn_kwargs)
 
             # handle unet skip connection
 
             skip_combine = None
-            is_latter_half = block_begin and block_ind >= (self.depth / 2)
+            is_latter_half = block_begin and block_ind >= (num_blocks / 2)
 
             if self.unet_skips and is_latter_half:
                 skip_combine = ConcatCombine(dim, skip_indices.pop())
 
             # all normalizations of the layer
 
-            pre_branch_norm = norm_fn() if pre_norm else None
-            post_branch_norm = norm_fn() if sandwich_norm else None
-            post_main_norm = norm_fn() if (not pre_norm or self.pre_and_post_norm) else None
+            layer_norm_fn = norm_fn_for_dim(layer_dim)
+
+            pre_branch_norm = layer_norm_fn() if pre_norm else None
+            post_branch_norm = layer_norm_fn() if sandwich_norm else None
+            post_main_norm = layer_norm_fn() if (not pre_norm or self.pre_and_post_norm) else None
 
             norms = ModuleList([
                 pre_branch_norm,
@@ -3297,9 +4065,34 @@ class AttentionLayers(Module):
                 residual
             ]))
 
+        # optional causal sequence conditioners (`x_transformers/causal_seq_cond.py`)
+
+        has_seq_cond = any(map(exists, (seq_cond, attn_seq_cond, ff_seq_cond)))
+        assert not (has_seq_cond and not causal), 'sequence conditioners are only supported for causal `Decoder` layers'
+
+        self.seq_cond_router = SeqCondRouter(
+            layers = self.layers,
+            layer_types = self.layer_types,
+            layer_dims = self.layer_dims,
+            len_default_block = len_default_block,
+            seq_cond = seq_cond,
+            attn_seq_cond = attn_seq_cond,
+            ff_seq_cond = ff_seq_cond,
+            every = seq_cond_every,
+            attn_every = attn_seq_cond_every,
+            ff_every = ff_seq_cond_every,
+            scale_groups = seq_cond_scale_groups,
+            attn_scale_groups = attn_seq_cond_scale_groups,
+            ff_scale_groups = ff_seq_cond_scale_groups
+        ) if has_seq_cond else None
+
         # determine whether can cache kv
 
         self.can_cache_kv = all([module.can_cache_kv for module in self.modules() if isinstance(module, Attention)])
+
+        # causal mv split residual needs the prefix mean, which is not part of the kv cache
+
+        self.can_cache_kv &= not (mv_split_residual and causal)
 
     def attn_qk_clip_(
         self,
@@ -3367,12 +4160,43 @@ class AttentionLayers(Module):
         flash_pack_seq_kwargs = None,
         flash_pack_seq_context_kwargs = None,
         causal = None,
-        transform_block_inputs: dict[int, Callable] | Callable | None = None
+        transform_block_inputs: dict[int, Callable] | Callable | None = None,
+        cross_attn_mask = None,
+        cross_attn_attn_mask = None
     ):
         assert not (self.cross_attend ^ exists(context)), 'context must be passed in if cross_attend is set to True'
         assert not (exists(condition) ^ self.need_condition), 'condition needs to be passed in if using adaptive layernorm or vice versa'
         assert not (exists(flash_pack_seq_kwargs) and (exists(attn_mask) or exists(mask))), 'attn_mask or mask cannot be used with flash block masking'
         assert not (exists(flash_pack_seq_context_kwargs) and (exists(context_mask))), 'context_mask cannot be used with flash block masking'
+        assert not (self.training and self.cross_attn_tokens_dropout > 0. and exists(context_pos)), 'context_pos cannot be used with cross_attn_tokens_dropout'
+
+        # variable width - pad input to the global residual stream width
+
+        if self.has_variable_width:
+            x = pad_or_truncate_at_dim(x, self.residual_dim)
+
+            if exists(mems):
+                mems = [pad_or_truncate_at_dim(mem, self.residual_dim) for mem in mems]
+
+        # expand per cross attention layer values - broadcast if not a tuple / list
+        # keyed by layer index so reordering and layer dropout cannot misalign them
+
+        def expand_cross_attn_values(values, name = 'values'):
+            values = tuple(values) if isinstance(values, (list, tuple)) else (values,) * self.num_cross_attn_layers
+            assert len(values) == self.num_cross_attn_layers, f'expected {self.num_cross_attn_layers} cross attention {name}, received {len(values)}'
+
+            return dict(zip((ind for ind, layer_type in enumerate(self.layer_types) if layer_type == 'c'), values))
+
+        contexts = expand_cross_attn_values(context, 'contexts') if exists(context) else None
+        context_masks = expand_cross_attn_values(context_mask, 'context masks') if exists(context_mask) else None
+
+        if exists(contexts) and (self.cross_residual_attn or self.add_value_residual):
+            context_lens = {size(t, 'b n d -> n') for t in contexts.values()}
+            assert len(context_lens) == 1, 'cross attention contexts must have the same length when using cross residual attention or value residual'
+
+        cross_attn_masks = expand_cross_attn_values(cross_attn_mask, 'masks')
+        cross_attn_attn_masks = expand_cross_attn_values(cross_attn_attn_mask, 'attn masks')
+        flash_pack_seq_context_kwargs_by_layer = expand_cross_attn_values(flash_pack_seq_context_kwargs, 'flash pack seq context kwargs') if exists(flash_pack_seq_context_kwargs) else None
 
         return_hiddens |= return_gumbel_log_probs
 
@@ -3420,10 +4244,16 @@ class AttentionLayers(Module):
         mems = mems.copy() if exists(mems) else [None] * self.num_attn_layers
         mem_masks = mem_masks.copy() if exists(mem_masks) else [None] * self.num_attn_layers
 
+        # keep positions monotonic even when a sliding-window kv cache was truncated
+
+        pos_start = 0
+        if exists(cache):
+            pos_start = max(0, cache.cache_length - (x.shape[1] + seq_pos_offset - cache_age))
+
         # handle left padded sequences
 
         if exists(seq_start_pos):
-            seq_arange = arange(x.shape[-2] + seq_pos_offset, device = x.device, dtype = torch.long)
+            seq_arange = arange(pos_start, pos_start + x.shape[-2] + seq_pos_offset, device = x.device, dtype = torch.long)
             left_pad_mask = seq_arange >= seq_start_pos[..., None]
 
             if exists(self_attn_kv_mask):
@@ -3431,39 +4261,49 @@ class AttentionLayers(Module):
             else:
                 self_attn_kv_mask = left_pad_mask
 
+        # rotary or polar positions
+
+        needs_rotary = exists(self.rotary_pos_emb) and not exists(rotary_pos_emb)
+        needs_polar = exists(self.polar_pos_emb) and not exists(polar_pos_emb)
+
+        seq_pos = pos
+
+        if (needs_rotary or needs_polar) and not exists(seq_pos):
+            maybe_mem = first(mems, None) # todo - handle edge case where different layers get different memory lengths. don't think this will ever come up but who knows
+            mem_len = maybe_mem.shape[1] if exists(maybe_mem) else 0
+
+            seq_pos = arange(pos_start - mem_len, pos_start + x.shape[1] + seq_pos_offset, device = x.device)
+
+            if exists(seq_start_pos):
+                seq_pos = seq_pos - seq_start_pos[..., None]
+
         # rotary positions
 
-        cross_attn_rotary_pos_emb = dict()
+        cross_attn_rotary_pos_embs = dict()
 
         if exists(self.rotary_pos_emb):
-            if not exists(rotary_pos_emb):
-                maybe_mem = first(mems, None) # todo - handle edge case where different layers get different memory lengths. don't think this will ever come up but who knows
-                mem_len = maybe_mem.shape[1] if exists(maybe_mem) else 0
-
-                if not exists(pos):
-                    pos = arange(x.shape[1] + mem_len + seq_pos_offset, device = x.device) - mem_len
-
-                rotary_pos_emb = self.rotary_pos_emb(pos)
+            if needs_rotary:
+                rotary_pos_emb = self.rotary_pos_emb(seq_pos)
 
             # allow for rotary positions for context if provided
 
             if exists(context_pos):
                 assert self.cross_attend
-                context_rotary_pos_emb = self.rotary_pos_emb(context_pos)
 
-                cross_attn_rotary_pos_emb.update(
-                    rotary_pos_emb = rotary_pos_emb,
-                    context_rotary_pos_emb = context_rotary_pos_emb
-                )
+                context_positions = expand_cross_attn_values(context_pos, 'context positions')
+
+                cross_attn_rotary_pos_embs = {
+                    ind: dict(
+                        rotary_pos_emb = rotary_pos_emb,
+                        context_rotary_pos_emb = self.rotary_pos_emb(layer_context_pos)
+                    )
+                    for ind, layer_context_pos in context_positions.items()
+                }
 
         # polar positions
 
-        if exists(self.polar_pos_emb):
-            if not exists(polar_pos_emb):
-                if not exists(pos):
-                    pos = arange(x.shape[1] + seq_pos_offset, device = x.device)
-
-                polar_pos_emb = self.polar_pos_emb(pos)
+        if needs_polar:
+            polar_pos_emb = self.polar_pos_emb(seq_pos)
 
         # assume cached key / values
 
@@ -3476,8 +4316,8 @@ class AttentionLayers(Module):
 
             prev_cache_length = cache.cache_length
 
-            if exists(context):
-                context = context[:, :0]
+            if exists(contexts):
+                contexts = {ind: t[:, :0] for ind, t in contexts.items()}
 
             if cache_age > 0:
                 x = x[:, -cache_age:] # for spec decoding, may be greater than 1
@@ -3519,7 +4359,8 @@ class AttentionLayers(Module):
             self.skip_combines,
             self.layers,
             self.layer_dropouts,
-            self.layer_integrators
+            self.layer_integrators,
+            self.layer_dims
         )
 
         # able to override the layers execution order on forward, for trying to depth extrapolate
@@ -3593,12 +4434,16 @@ class AttentionLayers(Module):
         first_self_attn_inter = None
         first_cross_attn_inter = None
 
+        # sequence conditioner state
+
+        step_seq_cond, next_seq_cond_caches = self.seq_cond_router.init_forward(cache) if exists(self.seq_cond_router) else (None, None)
+
         # go through the attention and feedforward layers
 
         block_hiddens = []
 
-        for ind, (layer_type, skip_combine, (norm, block, residual_fn), layer_dropout, layer_integrator) in enumerate(zip(*layer_variables)):
-            is_last = ind == (len(self.layers) - 1)
+        for ind, (layer_type, skip_combine, (norm, block, residual_fn), layer_dropout, layer_integrator, layer_dim) in enumerate(zip(*layer_variables)):
+            is_last = ind == (len(layers_execute_order) - 1)
 
             block_begin = divisible_by(ind, self.len_default_block)
             block_ind = ind // self.len_default_block
@@ -3620,6 +4465,13 @@ class AttentionLayers(Module):
             if exists(skip_combine):
                 x = skip_combine(x, skip_hiddens)
 
+            # maybe create and route causal sequence conditioner scale / offset
+
+            layer_cond_scale_offset = None
+            if exists(step_seq_cond):
+                cond_inp = reduce(x[..., :layer_dim], '(b s) n d -> b n d', 'mean', s = streams) if is_multistream else x[..., :layer_dim]
+                layer_cond_scale_offset = step_seq_cond(layers_execute_order[ind], cond_inp)
+
             # layer dropout
 
             if self.training and layer_dropout > 0. and random() < layer_dropout:
@@ -3632,16 +4484,16 @@ class AttentionLayers(Module):
                 layer_mem = mems.pop(0) if mems else None
                 layer_mem_mask = mem_masks.pop(0) if mem_masks else None
 
-            if layer_type == 'c':
-                if self.training and self.cross_attn_tokens_dropout > 0.:
-                    context, context_mask = dropout_seq(context, context_mask, self.cross_attn_tokens_dropout)
+            # each block reads / writes the first `layer_dim` coordinates
+            # the rest of the residual stream bypasses the block
 
-            x, inner_residual, residual_kwargs = residual_fn.prepare(x)
+            x_slice = x[..., :layer_dim]
+            x_slice, inner_residual, residual_kwargs = residual_fn.prepare(x_slice)
 
-            layer_hiddens.append(x)
+            layer_hiddens.append(x if self.has_variable_width else x_slice)
 
             if exists(layer_integrator):
-                x = layer_integrator(x, layer_hiddens)
+                x_slice = layer_integrator(x_slice, layer_hiddens)
 
             pre_norm, post_branch_norm, post_main_norm = norm
 
@@ -3651,13 +4503,13 @@ class AttentionLayers(Module):
                 post_main_norm = maybe(partial)(post_main_norm, **norm_kwargs)
 
             if exists(inp_inject):
-                x = x + inp_inject
+                x_slice = x_slice + pad_or_truncate_at_dim(inp_inject, layer_dim)
 
             if exists(pre_norm):
-                x = pre_norm(x)
+                x_slice = pre_norm(x_slice)
 
                 if layer_type == 'a' and exists(layer_mem):
-                    layer_mem = pre_norm(layer_mem)
+                    layer_mem = pre_norm(pad_or_truncate_at_dim(layer_mem, layer_dim))
 
             block = partial(block, **block_forward_kwargs)
 
@@ -3676,11 +4528,30 @@ class AttentionLayers(Module):
             # forward depending on layer type
 
             if layer_type == 'a':
-                out, inter = block(x, mask = mask, context_mask = self_attn_kv_mask, attn_mask = attn_mask, rel_pos = self.rel_pos, pos = pos, rotary_pos_emb = rotary_pos_emb, polar_pos_emb = polar_pos_emb, additional_key_values = next(iter_self_attn_kv, None), additional_key_value_mask = additional_kv_mask, prev_attn = prev_attn, cache = next(iter_attn_cache, None), mem = layer_mem, mem_mask = layer_mem_mask, attn_bias = attn_bias, kv_input_residual = next(self_attn_kv_residuals_iter, None), value_residual = maybe_self_attn_value_residual, flash_pack_seq_kwargs = flash_pack_seq_kwargs, return_intermediates = True, causal = causal)
+                out, inter = block(x_slice, mask = mask, context_mask = self_attn_kv_mask, attn_mask = attn_mask, rel_pos = self.rel_pos, pos = pos, rotary_pos_emb = rotary_pos_emb, polar_pos_emb = polar_pos_emb, additional_key_values = next(iter_self_attn_kv, None), additional_key_value_mask = additional_kv_mask, prev_attn = prev_attn, cache = next(iter_attn_cache, None), cache_pos = prev_cache_length if exists(cache) else None, mem = layer_mem, mem_mask = layer_mem_mask, attn_bias = attn_bias, kv_input_residual = next(self_attn_kv_residuals_iter, None), value_residual = maybe_self_attn_value_residual, cond_scale_offset = layer_cond_scale_offset, flash_pack_seq_kwargs = flash_pack_seq_kwargs, return_intermediates = True, causal = causal)
             elif layer_type == 'c':
-                out, inter = block(x, context = context, mask = mask, context_mask = context_mask, prev_attn = prev_cross_attn, cache = next(iter_attn_cache, None), kv_input_residual = next(cross_attn_kv_residuals_iter, None), value_residual = maybe_cross_attn_value_residual, **cross_attn_rotary_pos_emb, flash_pack_seq_kwargs = flash_pack_seq_context_kwargs, return_intermediates = True)
+                layer_ind = layers_execute_order[ind]
+
+                layer_context = contexts[layer_ind] if exists(contexts) else None
+                layer_context_mask = context_masks[layer_ind] if exists(context_masks) else None
+
+                if self.training and self.cross_attn_tokens_dropout > 0.:
+                    layer_context, layer_context_mask = dropout_seq(layer_context, layer_context_mask, self.cross_attn_tokens_dropout)
+
+                layer_mask = cross_attn_masks[layer_ind]
+                layer_attn_mask = cross_attn_attn_masks[layer_ind]
+                layer_flash_pack_seq_kwargs = flash_pack_seq_context_kwargs_by_layer[layer_ind] if exists(flash_pack_seq_context_kwargs_by_layer) else None
+
+                # combine with network-wide padding masks
+
+                if exists(mask):
+                    layer_mask = mask if not exists(layer_mask) else mask & layer_mask
+
+                out, inter = block(x_slice, context = layer_context, mask = layer_mask, context_mask = layer_context_mask, attn_mask = layer_attn_mask, prev_attn = prev_cross_attn, cache = next(iter_attn_cache, None), kv_input_residual = next(cross_attn_kv_residuals_iter, None), value_residual = maybe_cross_attn_value_residual, **cross_attn_rotary_pos_embs.get(layer_ind, dict()), flash_pack_seq_kwargs = layer_flash_pack_seq_kwargs, return_intermediates = True)
             elif layer_type == 'f':
-                out = block(x, deep_embed = next(deep_embeds_iter, None))
+                deep_embed = next(deep_embeds_iter, None)
+                deep_embed = pad_or_truncate_at_dim(deep_embed, layer_dim) if exists(deep_embed) else None
+                out = block(x_slice, mask = mask, deep_embed = deep_embed, cond_scale_offset = layer_cond_scale_offset)
 
             # store first self or cross attention intermediate for value residual
 
@@ -3693,7 +4564,7 @@ class AttentionLayers(Module):
             if exists(post_branch_norm):
                 out = post_branch_norm(out)
 
-            x = residual_fn(out, inner_residual, layer_hiddens = layer_hiddens, mask = mask, **residual_kwargs)
+            x_slice = residual_fn(out, inner_residual, layer_hiddens = layer_hiddens, mask = mask, **residual_kwargs)
 
             if layer_type in ('a', 'c') and return_hiddens:
                 inter.layer_type = layer_type
@@ -3705,7 +4576,11 @@ class AttentionLayers(Module):
                 prev_cross_attn = inter.pre_softmax_attn
 
             if exists(post_main_norm):
-                x = post_main_norm(x)
+                x_slice = post_main_norm(x_slice)
+
+            # carry inactive coordinates forward through the residual stream
+
+            x = cat((x_slice, x[..., layer_dim:]), dim = -1) if layer_dim < self.residual_dim else x_slice
 
             if block_end:
                 block_hiddens.append(x)
@@ -3718,13 +4593,18 @@ class AttentionLayers(Module):
 
         final_norm = self.final_norm
 
-        if self.need_condition:
+        if self.final_norm_need_condition:
             final_norm = maybe(partial)(final_norm, **norm_kwargs)
 
         # take care of multistreams if needed, use sum for now
 
         if is_multistream:
             x = reduce(x, '(b s) n d -> b n d', 'sum', s = streams)
+
+        # match the embedding width expected by the wrapper
+
+        if self.has_variable_width:
+            x = x[..., :self.dim]
 
         x = final_norm(x)
 
@@ -3750,6 +4630,7 @@ class AttentionLayers(Module):
             attn_intermediates = intermediates,
             layer_hiddens = layer_hiddens,
             block_hiddens = block_hiddens,
+            seq_cond_caches = next_seq_cond_caches,
             cache_length = next_cache_length + prev_cache_length
         )
 
@@ -3857,8 +4738,8 @@ class ViTransformerWrapper(Module):
     def __init__(
         self,
         *,
-        image_size,
-        patch_size,
+        image_size: int | tuple[int, int],
+        patch_size: int | tuple[int, int],
         attn_layers: Encoder,
         channels = 3,
         num_classes = None,
@@ -3867,12 +4748,21 @@ class ViTransformerWrapper(Module):
         emb_dropout = 0.
     ):
         super().__init__()
-        assert divisible_by(image_size, patch_size), 'image dimensions must be divisible by the patch size'
-        dim = attn_layers.dim
-        num_patches = (image_size // patch_size) ** 2
-        patch_dim = channels * patch_size ** 2
+        image_height, image_width = cast_tuple(image_size, 2)
+        patch_height, patch_width = cast_tuple(patch_size, 2)
 
-        self.patch_size = patch_size
+        assert divisible_by(image_height, patch_height) and divisible_by(image_width, patch_width), 'image dimensions must be divisible by the patch size'
+
+        dim = attn_layers.dim
+        num_patches_h = image_height // patch_height
+        num_patches_w = image_width // patch_width
+        num_patches = num_patches_h * num_patches_w
+        patch_dim = channels * patch_height * patch_width
+
+        self.channels = channels
+        self.image_size = (image_height, image_width)
+        self.patch_size = (patch_height, patch_width)
+        self.patch_grid = (num_patches_h, num_patches_w)
 
         self.pos_embedding = nn.Parameter(torch.randn(1, num_patches, dim))
 
@@ -3901,13 +4791,23 @@ class ViTransformerWrapper(Module):
         return_embeddings = False,
         return_logits_and_embeddings = False
     ):
-        b, p = img.shape[0], self.patch_size
+        b, _, height, width = shape(img, 'b c h w', c = self.channels)
+        max_height, max_width = self.image_size
+        p1, p2 = self.patch_size
 
-        x = rearrange(img, 'b c (h p1) (w p2) -> b (h w) (p1 p2 c)', p1 = p, p2 = p)
+        assert height <= max_height and width <= max_width, f'input dimensions {height} x {width} exceed the configured image size {max_height} x {max_width}'
+        assert divisible_by(height, p1) and divisible_by(width, p2), f'input dimensions {height} x {width} must be divisible by the patch size {p1} x {p2}'
+
+        x = rearrange(img, 'b c (h p1) (w p2) -> b h w (p1 p2 c)', p1 = p1, p2 = p2)
         x = self.patch_to_embedding(x)
-        n = x.shape[1]
 
-        x = x + self.pos_embedding[:, :n]
+        _, h, w, _ = x.shape
+
+        max_h, max_w = self.patch_grid
+        pos_emb = rearrange(self.pos_embedding, '1 (h w) d -> 1 h w d', h = max_h, w = max_w)
+        x = x + pos_emb[:, :h, :w]
+
+        x = rearrange(x, 'b h w d -> b (h w) d')
 
         x = self.post_emb_norm(x)
         x = self.dropout(x)
@@ -3987,10 +4887,20 @@ class TransformerWrapper(Module):
         attn_pool_depth = 1,
         dim_pooled_tokens = None,
         squeeze_out_last_dim = False,
-        token_emb: TokenEmbedding | None = None,
+        embed_space: str | None = None,
+        hyperspherical_embed = False,
+        euclidean_embed = False,
+        minkowski_embed = False,
+        embed_kwargs: dict = dict(),
+        token_emb: Module | None = None,
         mixture_of_softmax = False,
         mixture_of_softmax_k = 4,
         sigsoftmax_logits = False,
+        logit_space: str | None = None,
+        hyperspherical_logits = False,
+        euclidean_logits = False,
+        minkowski_logits = False,
+        logits_head_kwargs: dict = dict(),
         ff_deep_embed = False,
         to_logits: Module | None = None,
         add_continuous_pred_head = False,
@@ -4012,10 +4922,37 @@ class TransformerWrapper(Module):
 
         self.l2norm_embed = l2norm_embed
 
-        if not exists(token_emb):
-            token_emb = TokenEmbedding(emb_dim, num_tokens, l2norm_embed = l2norm_embed)
+        # embedding and logit space resolution
 
-        self.token_emb = token_emb
+        embed_space, logit_space, embed_kwargs, logits_head_kwargs = resolve_spaces(
+            embed_space = embed_space,
+            logit_space = logit_space,
+            hyperspherical_embed = hyperspherical_embed,
+            euclidean_embed = euclidean_embed,
+            minkowski_embed = minkowski_embed,
+            token_emb = token_emb,
+            hyperspherical_logits = hyperspherical_logits,
+            euclidean_logits = euclidean_logits,
+            minkowski_logits = minkowski_logits,
+            to_logits = to_logits,
+            tie_embedding = tie_embedding,
+            embed_kwargs = embed_kwargs,
+            logits_head_kwargs = logits_head_kwargs
+        )
+
+        assert not (tie_embedding and emb_dim != dim), f'emb_dim ({emb_dim}) must equal dim ({dim}) when tie_embedding is True'
+
+        self.token_emb = build_token_embedding(
+            embed_space,
+            emb_dim,
+            num_tokens,
+            l2norm_embed = l2norm_embed,
+            token_emb = token_emb,
+            embed_kwargs = embed_kwargs
+        )
+        self.embed_space = embed_space
+        self.logit_space = logit_space
+        self.tie_embedding = tie_embedding
 
         no_abs_pos_emb = max_seq_len == 0 or not (use_abs_pos_emb and not attn_layers.disable_abs_pos_emb)
 
@@ -4128,17 +5065,21 @@ class TransformerWrapper(Module):
         logits_dim = default(logits_dim, num_tokens)
 
         self.has_multiple_heads = num_output_heads > 1
+        self.tie_embedding_scale = default(tie_embedding_scale, dim ** -0.5) if (tie_embedding and logit_space == 'linear') else tie_embedding_scale
 
-        if return_only_embed:
-            self.to_logits = None
-        elif tie_embedding:
-            assert isinstance(token_emb, TokenEmbedding), 'can only tie embedding if using `TokenEmbedding`'
-            self.tie_embedding_scale = default(tie_embedding_scale, dim ** -0.5)
-            self.to_logits = lambda t: (t @ self.token_emb.emb.weight.t()) * self.tie_embedding_scale
-        elif num_output_heads > 1:
-            self.to_logits = ModuleList([LinearNoBias(dim, logits_dim) for _ in range(num_output_heads)])
-        else:
-            self.to_logits = LinearNoBias(dim, logits_dim) if not exists(to_logits) else to_logits
+        self.to_logits = build_logits_head(
+            logit_space,
+            dim,
+            logits_dim,
+            num_tokens = num_tokens,
+            token_emb = self.token_emb,
+            to_logits = to_logits,
+            tie_embedding = tie_embedding,
+            tie_embedding_scale = tie_embedding_scale,
+            num_output_heads = num_output_heads,
+            return_only_embed = return_only_embed,
+            logits_head_kwargs = logits_head_kwargs
+        )
 
         # add a head that predicts the embedding of the next step
 
@@ -4262,6 +5203,13 @@ class TransformerWrapper(Module):
         # token embeddings, with optional transform callable (e.g. latent fusion in FullBandwidth)
 
         token_embeds = self.token_emb(x, **token_emb_kwargs)
+
+        # match trunk dtype for float64 embeddings
+
+        if token_embeds.dtype == torch.float64:
+            trunk_dtype = first_param_dtype(self.attn_layers)
+            if exists(trunk_dtype) and trunk_dtype != torch.float64:
+                token_embeds = token_embeds.to(trunk_dtype)
 
         if exists(transform_token_embeds):
             token_embeds = transform_token_embeds(token_embeds)
@@ -4484,7 +5432,7 @@ class TransformerWrapper(Module):
                 # predict the logit for this recurrent step
 
                 if should_pred_logits:
-                    layer_pred_logits = self.to_logits(attended)
+                    layer_pred_logits = call_logits_head(self.to_logits, attended)
                     all_pred_logits.append(layer_pred_logits)
 
                 x = attended
@@ -4597,9 +5545,9 @@ class TransformerWrapper(Module):
 
         if not return_embeddings:
             if self.has_multiple_heads:
-                logits = tuple(fn(x, **to_logits_kwargs) for fn in self.to_logits)
+                logits = tuple(call_logits_head(fn, x, **to_logits_kwargs) for fn in self.to_logits)
             else:
-                logits = self.to_logits(x, **to_logits_kwargs)
+                logits = call_logits_head(self.to_logits, x, **to_logits_kwargs)
 
         # maybe sig softmax
 
@@ -4710,11 +5658,13 @@ class XTransformer(Module):
         enc_transformer_kwargs['num_memory_tokens'] = enc_kwargs.pop('num_memory_tokens', None)
         enc_transformer_kwargs['scaled_sinu_pos_emb'] = enc_kwargs.pop('scaled_sinu_pos_emb', False)
         enc_transformer_kwargs['use_abs_pos_emb'] = enc_kwargs.pop('use_abs_pos_emb', True)
+        enc_transformer_kwargs.update(pick_and_pop(EMBED_SPACE_KWARGS, enc_kwargs, strict = False))
 
         dec_transformer_kwargs = pick_and_pop(['num_tokens', 'max_seq_len'], dec_kwargs)
         dec_transformer_kwargs['emb_dropout'] = dec_kwargs.pop('emb_dropout', 0)
         dec_transformer_kwargs['scaled_sinu_pos_emb'] = dec_kwargs.pop('scaled_sinu_pos_emb', False)
         dec_transformer_kwargs['use_abs_pos_emb'] = dec_kwargs.pop('use_abs_pos_emb', True)
+        dec_transformer_kwargs.update(pick_and_pop(EMBED_SPACE_KWARGS + LOGIT_SPACE_KWARGS, dec_kwargs, strict = False))
 
         self.cross_attn_tokens_dropout = cross_attn_tokens_dropout  # how many tokens from the encoder to dropout when cross attending from decoder - seen in a couple papers, including Perceiver AR - this will also be very effective regularization when cross attending to very long memories
 
@@ -4730,7 +5680,14 @@ class XTransformer(Module):
         )
 
         if tie_token_emb:
+            assert self.encoder.embed_space == self.decoder.embed_space, f'cannot tie encoder and decoder token embeddings across different spaces: encoder={self.encoder.embed_space!r} vs decoder={self.decoder.embed_space!r}'
             self.decoder.token_emb = self.encoder.token_emb
+
+            if self.decoder.tie_embedding:
+                if isinstance(self.decoder.to_logits, (MetricLinear, TiedLinear)):
+                    self.decoder.to_logits.tie_to(self.decoder.token_emb)
+                else:
+                    self.decoder.to_logits = self.decoder.token_emb.to_tied_logits(dim, self.decoder.num_tokens, scale = self.decoder.tie_embedding_scale)
 
         self.decoder = AutoregressiveWrapper(self.decoder, ignore_index=ignore_index, pad_value=pad_value)
 

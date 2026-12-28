@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 # Full-bandwidth Transformer - Xi Wang et al. https://arxiv.org/abs/2608.08888
+# Recycler additive fusion - ByteDance Seed https://seed.bytedance.com/en/public_papers/recycler-cost-free-latent-reasoning-via-hidden-state-recycling
 
 from collections import namedtuple
 from typing import Callable
@@ -10,13 +11,14 @@ from torch import nn, Tensor
 from torch.nn import Module, ModuleDict
 import torch.nn.functional as F
 
-from einops import rearrange
 from torch_einops_utils import (
     maybe_return,
     temp_eval,
     pack_with_inverse,
     cast_tensor,
-    exclusive_cumsum
+    exclusive_cumsum,
+    mask_after,
+    cross_entropy
 )
 
 from x_transformers.x_transformers import (
@@ -154,6 +156,21 @@ class ResidualGLUTransition(Module):
     def forward(self, latents, stream):
         return self.norm(stream + self.glu(latents, stream) * self.scale)
 
+# 6. Recycler additive fusion from ByteDance Seed
+# a(h) = linear(rmsnorm(h)), fused as stream + a(h); zero init recovers the standard transformer
+
+class RecyclerTransition(Module):
+    def __init__(self, dim, zero_init = True):
+        super().__init__()
+        self.latent_norm = RMSNorm(dim)
+        self.to_state = LinearNoBias(dim, dim)
+
+        if zero_init:
+            nn.init.zeros_(self.to_state.weight)
+
+    def forward(self, latents, stream):
+        return stream + self.to_state(self.latent_norm(latents))
+
 # registry of transition types
 
 TRANSITIONS = dict(
@@ -161,7 +178,8 @@ TRANSITIONS = dict(
     residual = ResidualTransition,
     gru = GRUGatingTransition,
     linear = LinearTransition,
-    residual_glu = ResidualGLUTransition
+    residual_glu = ResidualGLUTransition,
+    recycler = RecyclerTransition
 )
 
 def resolve_transition(spec, dim):
@@ -224,6 +242,7 @@ class FullBandwidth(Module):
         transitions: dict | None = None,
         feedback_pass_weight = 1.,
         ignore_index = -100,
+        pad_value = 0,
         jitter_noise_delta = 0.02, # paper used sigma = 0.02
         dynamic_rollout_loss_weight = False,
         dynamic_loss_decay = 0.5,
@@ -232,12 +251,13 @@ class FullBandwidth(Module):
         super().__init__()
         assert isinstance(net.attn_layers, Decoder), 'must be a decoder'
         assert net.attn_layers.depth_scale_residual or exists(net.attn_layers.residual_scale), 'depth scaling must be turned on'
-        assert callable(net.to_logits) and not isinstance(net.to_logits, nn.Module), 'weight tying must be turned on'
+        assert net.tie_embedding, 'weight tying must be turned on'
         assert not isinstance(net.post_emb_norm, Identity), 'post embedding norm must be turned on'
 
         self.net = net
         self.temporal_parallel_passes = temporal_parallel_passes
         self.ignore_index = ignore_index
+        self.pad_value = pad_value
         self.jitter_noise_delta = jitter_noise_delta
         self.feedback_pass_weight = feedback_pass_weight
         self.dynamic_rollout_loss_weight = dynamic_rollout_loss_weight
@@ -363,7 +383,7 @@ class FullBandwidth(Module):
 
             out = torch.cat((out, sample), dim = -1)
 
-            if exists(eos_token) and (sample == eos_token).all():
+            if exists(eos_token) and (out[:, prompt_len:] == eos_token).any(dim = -1).all():
                 break
 
             if step == (seq_len - 1):
@@ -383,7 +403,13 @@ class FullBandwidth(Module):
 
             cache = intermediates
 
-        return inverse_pack(out[:, prompt_len:])
+        out = out[:, prompt_len:]
+
+        if exists(eos_token):
+            # mask out everything after the first generated eos token
+            out = out.masked_fill(~mask_after(out, eos_token), self.pad_value)
+
+        return inverse_pack(out)
 
     # forward
 
@@ -415,13 +441,16 @@ class FullBandwidth(Module):
         # cross entropy helper
 
         def ce_loss(logits, target):
-            return F.cross_entropy(
-                rearrange(logits, 'b n l -> (b n) l'),
-                rearrange(target, 'b n -> (b n)'),
-                ignore_index = self.ignore_index
+            return cross_entropy(
+                logits,
+                target,
+                ignore_index = self.ignore_index,
+                class_dim = -1
             )
 
         inp, target = (token_ids[:, :-1], token_ids[:, 1:]) if return_loss else (token_ids, None)
+
+        inp = torch.where(inp == self.ignore_index, self.pad_value, inp)
 
         # first pass (standard)
 

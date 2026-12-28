@@ -24,13 +24,18 @@ class TestMDLMLossWeights(unittest.TestCase):
             with self.subTest(schedule=schedule):
                 model = make_wrapper(schedule)
                 if schedule == "linear":
-                    expected = times.reciprocal()
+                    expected = (1 - times).reciprocal()
                 else:
                     expected = (torch.pi / 2) * torch.sin(times * torch.pi / 2) / (
                         1 - torch.cos(times * torch.pi / 2)
                     )
                 torch.testing.assert_close(model.loss_weight_fn(times), expected)
                 self.assertTrue((model.loss_weight_fn(times) > 0).all())
+
+    def test_linear_schedule_bounds_weights_at_the_endpoint(self):
+        model = make_wrapper("linear")
+        weights = model.loss_weight_fn(torch.tensor([0., 1.]), min_val=0.125)
+        torch.testing.assert_close(weights, torch.tensor([1., 8.]))
 
     def test_native_generator_objective_is_positive_and_differentiable(self):
         torch.manual_seed(120)

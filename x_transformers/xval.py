@@ -29,6 +29,8 @@ from x_transformers.autoregressive_wrapper import (
     top_p
 )
 
+from torch_einops_utils import cross_entropy
+
 # constants
 
 LossBreakdown = namedtuple('LossBreakdown', ['cross_entropy_loss', 'numerical_mse_loss'])
@@ -271,17 +273,17 @@ class XValAutoregressiveWrapper(nn.Module):
 
         mask = kwargs.get('mask', None)
         if exists(mask):
-            target_mask &= mask
-
             if mask.shape[1] == x.shape[1]:
-                mask = mask[:, :-1]
-                kwargs['mask'] = mask
+                target_mask &= mask[:, 1:]
+                kwargs['mask'] = mask[:, :-1]
+            else:
+                target_mask &= mask
 
         logits, numerical_pred = self.net(inp, x_num_inp, **kwargs)
 
         logits = rearrange(logits, 'b n c -> b c n')
 
-        cross_entropy_loss = F.cross_entropy(logits, target, reduction = 'none', ignore_index = self.ignore_index)
+        cross_entropy_loss = cross_entropy(logits, target, reduction = 'none', ignore_index = self.ignore_index)
 
         # protect against nan in `x_num` input tensor
 
