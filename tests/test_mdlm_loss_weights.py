@@ -26,9 +26,7 @@ class TestMDLMLossWeights(unittest.TestCase):
                 if schedule == "linear":
                     expected = (1 - times).reciprocal()
                 else:
-                    expected = (torch.pi / 2) * torch.sin(times * torch.pi / 2) / (
-                        1 - torch.cos(times * torch.pi / 2)
-                    )
+                    expected = (torch.pi / 2) * torch.tan(times * torch.pi / 2)
                 torch.testing.assert_close(model.loss_weight_fn(times), expected)
                 self.assertTrue((model.loss_weight_fn(times) > 0).all())
 
