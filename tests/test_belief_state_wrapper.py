@@ -103,3 +103,83 @@ def test_backward_ar_loss_weight_unchanged():
     )
 
     assert zero_loss.item() == 0.
+
+def copy_shared_weights(dst, src):
+    dst.forward_decoder.load_state_dict(src.forward_decoder.state_dict())
+    dst.backward_decoder.load_state_dict(src.backward_decoder.state_dict())
+    dst.suffix_token.data.copy_(src.suffix_token.data)
+    dst.text_head.load_state_dict(src.text_head.state_dict())
+    if dst.to_distance_logits is not None:
+        dst.to_distance_logits.load_state_dict(src.to_distance_logits.state_dict())
+
+def test_pred_distance_loss_unaffected_by_backward_weight():
+    # regression: pred_dist_loss used to be scaled by (1 + backward_ar_loss_weight) / 2
+
+    torch.manual_seed(0)
+    dist_ref = make_wrapper(pred_distance = True, pred_distance_loss_weight = 2.).eval()
+    nodist_ref = make_wrapper(pred_distance = False).eval()
+    copy_shared_weights(nodist_ref, dist_ref)
+
+    seq = rand_seq()
+    lens = torch.tensor([8, 4])
+    expected_dist = dist_ref(seq) - nodist_ref(seq)
+    expected_lens_dist = dist_ref(seq, lens = lens) - nodist_ref(seq, lens = lens)
+
+    dist_ref.zero_grad()
+    dist_ref(seq).backward()
+    ref_grad = dist_ref.to_distance_logits[-1].weight.grad.clone()
+
+    for bwd_weight in (0., 0.5, 3.):
+        dist_w = make_wrapper(backward_ar_loss_weight = bwd_weight, pred_distance = True, pred_distance_loss_weight = 2.).eval()
+        copy_shared_weights(dist_w, dist_ref)
+        nodist_w = make_wrapper(backward_ar_loss_weight = bwd_weight, pred_distance = False).eval()
+        copy_shared_weights(nodist_w, dist_ref)
+
+        assert torch.allclose(dist_w.loss_weights, torch.tensor([1., bwd_weight]))
+        assert torch.allclose(dist_w(seq) - nodist_w(seq), expected_dist)
+        assert torch.allclose(dist_w(seq, lens = lens) - nodist_w(seq, lens = lens), expected_lens_dist)
+
+        dist_w.zero_grad()
+        dist_w(seq).backward()
+        assert torch.allclose(dist_w.to_distance_logits[-1].weight.grad, ref_grad)
+
+def test_pred_distance_loss_unaffected_by_fb_pair_weights():
+    # regression: pred_dist_loss used to be multiplied by loss_weight_by_fb_indices (and zeroed out when weights are 0)
+
+    torch.manual_seed(0)
+    dist_w = make_wrapper(backward_ar_loss_weight = 0.5, pred_distance = True, pred_distance_loss_weight = 2.).eval()
+    nodist_w = make_wrapper(backward_ar_loss_weight = 0.5, pred_distance = False).eval()
+    copy_shared_weights(nodist_w, dist_w)
+
+    seq = rand_seq()
+    expected_dist = dist_w(seq) - nodist_w(seq)
+
+    zero_loss = dist_w(seq, loss_weight_by_fb_indices = lambda fb_pairs: torch.zeros(fb_pairs.shape[0]))
+    assert torch.allclose(zero_loss, expected_dist)
+
+    weighted_dist = dist_w(seq, loss_weight_by_fb_indices = lambda fb_pairs: torch.linspace(0.5, 2.5, fb_pairs.shape[0]))
+    weighted_nodist = nodist_w(seq, loss_weight_by_fb_indices = lambda fb_pairs: torch.linspace(0.5, 2.5, fb_pairs.shape[0]))
+    assert torch.allclose(weighted_dist - weighted_nodist, expected_dist)
+
+    weighted_dist_2d = dist_w(seq, loss_weight_by_fb_indices = lambda fb_pairs: torch.tensor([0.2, 2.8]).repeat(fb_pairs.shape[0], 1))
+    weighted_nodist_2d = nodist_w(seq, loss_weight_by_fb_indices = lambda fb_pairs: torch.tensor([0.2, 2.8]).repeat(fb_pairs.shape[0], 1))
+    assert torch.allclose(weighted_dist_2d - weighted_nodist_2d, expected_dist)
+
+    # pred_distance_loss_weight = 0. must remain a no-op under loss weighting
+
+    zero_w = make_wrapper(backward_ar_loss_weight = 0.5, pred_distance = True, pred_distance_loss_weight = 0.).eval()
+    copy_shared_weights(zero_w, dist_w)
+    assert torch.allclose(
+        zero_w(seq, loss_weight_by_fb_indices = lambda fb_pairs: torch.full((fb_pairs.shape[0],), 2.5)),
+        nodist_w(seq, loss_weight_by_fb_indices = lambda fb_pairs: torch.full((fb_pairs.shape[0],), 2.5))
+    )
+
+    # gradients into the distance head must match regardless of text loss weights
+
+    dist_w.zero_grad()
+    dist_w(seq).backward()
+    ref_grad = dist_w.to_distance_logits[-1].weight.grad.clone()
+
+    dist_w.zero_grad()
+    dist_w(seq, loss_weight_by_fb_indices = lambda fb_pairs: torch.full((fb_pairs.shape[0],), 2.5)).backward()
+    assert torch.allclose(dist_w.to_distance_logits[-1].weight.grad, ref_grad)

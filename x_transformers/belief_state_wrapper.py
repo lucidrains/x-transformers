@@ -390,24 +390,6 @@ class BeliefStateWrapper(Module):
 
             fb_embeds = fb_embeds * distance_cond
 
-        # maybe predict distance
-
-        if exists(self.to_distance_logits) and not cond_on_distance:
-            distance_logits = self.to_distance_logits(fb_embeds)
-
-            distance_labels = (bi - fi).clamp(max = self.max_pred_distance - 1)
-            distance_labels = repeat(distance_labels, 'n -> b n', b = batch)
-
-            pred_dist_loss = cross_entropy(
-                rearrange(distance_logits, 'b n l -> b l n'),
-                distance_labels
-            )
-
-            loss = (
-                loss +
-                pred_dist_loss * self.pred_distance_loss_weight
-            )
-
         # maybe loss weighting
 
         if needs_loss_weight:
@@ -430,5 +412,23 @@ class BeliefStateWrapper(Module):
                     raise ValueError('invalid loss weight dims')
 
             loss = loss.mean()
+
+        # maybe predict distance
+
+        if exists(self.to_distance_logits) and not cond_on_distance:
+            distance_logits = self.to_distance_logits(fb_embeds)
+
+            distance_labels = (bi - fi).clamp(max = self.max_pred_distance - 1)
+            distance_labels = repeat(distance_labels, 'n -> b n', b = batch)
+
+            pred_dist_loss = cross_entropy(
+                rearrange(distance_logits, 'b n l -> b l n'),
+                distance_labels
+            )
+
+            loss = (
+                loss +
+                pred_dist_loss * self.pred_distance_loss_weight
+            )
 
         return loss
