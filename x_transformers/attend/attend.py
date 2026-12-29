@@ -961,11 +961,11 @@ class Attend(Module):
             default_scale = q.shape[-1] ** -0.5
             q = q * (self.scale / default_scale)
 
-        # expand key padding mask
+        # keep shared masks broadcastable across heads when combining with the causal mask
 
         if exists(mask):
             assert mask.ndim == 4
-            mask = mask.expand(batch, heads, q_len, k_len)
+            mask = mask.expand(batch, -1, q_len, k_len)
 
         # handle kv cache - this should be bypassable in updated flash attention 2
 
