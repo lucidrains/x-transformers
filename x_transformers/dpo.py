@@ -31,7 +31,7 @@ def masked_mean(log_probs, mask = None):
         mask = mask[:, :-1]
 
     log_probs = log_probs.masked_fill(~mask, 0.)
-    num = log_probs.sum(dim = -1)
+    num = log_probs.sum(dim = -1, dtype = torch.promote_types(log_probs.dtype, torch.float32))
     den = mask.sum(dim = -1)
     return num / den.clamp(min = 1e-5)
 
