@@ -6,6 +6,8 @@ from x_transformers.x_transformers import (
     CrossAttender,
     AttentionPool,
     Attention,
+    RotaryEmbedding,
+    PolarEmbedding,
     FeedForward,
     RMSNorm,
     AdaptiveRMSNorm,
@@ -76,6 +78,8 @@ from x_transformers.entropy_based_tokenizer import EntropyBasedTokenizer
 
 from x_transformers.attend import (
     Attend,
+    DualPolarPosEmb,
+    DualRotaryPosEmb,
     Intermediates,
     tri_dao_flash_attn,
     HyperbolicAttend,
@@ -103,3 +107,10 @@ from x_transformers.attend.triton_flash import (
 )
 
 from x_transformers.flung import Flung
+
+from x_transformers.joint import (
+    JointAttention,
+    JointFeedForward,
+    joint_attention,
+    joint_feedforward
+)

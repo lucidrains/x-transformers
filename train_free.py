@@ -1,5 +1,6 @@
 # /// script
 # dependencies = [
+#   "numpy",
 #   "tqdm",
 #   "x-transformers>=2.11.0",
 # ]

@@ -1,3 +1,11 @@
+# /// script
+# dependencies = [
+#   "numpy",
+#   "tqdm",
+#   "x-transformers",
+# ]
+# ///
+
 from x_transformers import TransformerWrapper, Decoder, BeliefStateWrapper, default_device
 from x_transformers.autoregressive_wrapper import AutoregressiveWrapper
 

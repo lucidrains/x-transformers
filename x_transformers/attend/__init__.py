@@ -1,3 +1,8 @@
+from x_transformers.attend.flash_utils import (
+    DualPolarPosEmb,
+    DualRotaryPosEmb
+)
+
 from x_transformers.attend.attend import (
     Attend,
     Intermediates,

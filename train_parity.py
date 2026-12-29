@@ -1,3 +1,11 @@
+# /// script
+# dependencies = [
+#   "lion-pytorch",
+#   "tqdm",
+#   "x-transformers",
+# ]
+# ///
+
 import tqdm
 import torch
 import torch.optim as optim

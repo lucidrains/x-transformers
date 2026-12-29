@@ -20,10 +20,15 @@ from torch_einops_utils.shape import shape, size, is_shape
 
 from x_transformers.attend.flash_utils import (
     CogSignedSpec,
+    DualPolarPosEmb,
+    DualRotaryPosEmb,
     POS_EMB_KEYS,
+    can_use_cpu_cutoff_inference,
+    cpu_cutoff_inference_attention,
     default_score_scale,
     has_cog_signed,
     has_forward_ad,
+    is_valid_rel_pos_emb_max_past,
     needs_autograd,
     resolve_cog_signed_spec,
     split_cog_sign_mag
@@ -78,6 +83,7 @@ class Intermediates:
     hybrid_hidden:      Tensor | None = None
     log_probs:          Tensor | None = None
     value_prefix_out:   Tensor | None = None
+    dual_pos_cache:     object | None = None
 
     def to_tuple(self):
         return (self.qk_similarities, self.pre_softmax_attn, self.post_softmax_attn)
@@ -343,11 +349,17 @@ def tri_dao_flash_attn(fn: Callable | None = None, require_cuda: bool | None = N
 
     return wrapped
 
+def required_fused_feature(pos_emb_kwargs: dict) -> str | None:
+    for key in ('dual_polar_pos_emb', 'dual_rotary_pos_emb', 'rel_pos_emb_max_past'):
+        if exists(pos_emb_kwargs.get(key)):
+            return key
+    return None
+
 def has_pos_emb(pos_emb_kwargs: dict) -> bool:
-    return any(exists(pos_emb_kwargs.get(k)) for k in ('rotary_pos_emb', 'polar_pos_emb', 'rel_proj_pos_bias'))
+    return any(exists(pos_emb_kwargs.get(k)) for k in ('rotary_pos_emb', 'polar_pos_emb', 'rel_proj_pos_bias', 'dual_rotary_pos_emb', 'dual_polar_pos_emb'))
 
 def has_qk_pos_emb(pos_emb_kwargs: dict) -> bool:
-    return any(exists(pos_emb_kwargs.get(k)) for k in ('rotary_pos_emb', 'context_rotary_pos_emb', 'polar_pos_emb'))
+    return any(exists(pos_emb_kwargs.get(k)) for k in ('rotary_pos_emb', 'context_rotary_pos_emb', 'polar_pos_emb', 'dual_rotary_pos_emb', 'dual_polar_pos_emb'))
 
 def call_flash_fn(
     fn, params, has_var_kw,
@@ -460,6 +472,7 @@ class Attend(Module):
         *,
         dropout = 0.,
         causal = False,
+        rel_pos_emb_max_past: int | None = None,
         heads = None,
         pre_talking_heads = False,
         post_talking_heads = False,
@@ -510,6 +523,15 @@ class Attend(Module):
         self.causal = causal
         self.create_causal_mask = onnx_create_causal_mask if onnxable else create_causal_mask
 
+        assert is_valid_rel_pos_emb_max_past(rel_pos_emb_max_past), (
+            f'rel_pos_emb_max_past must be None or a non-negative int, got {rel_pos_emb_max_past!r}'
+        )
+        if exists(rel_pos_emb_max_past):
+            assert causal, 'rel_pos_emb_max_past requires causal = True'
+            assert flash, 'rel_pos_emb_max_past requires flash = True (fused MPS or Triton backend)'
+            assert not flash_pack_seq, 'rel_pos_emb_max_past is not compatible with flash_pack_seq'
+        self.rel_pos_emb_max_past = rel_pos_emb_max_past
+
         # attention type
 
         is_sparse_topk_attn = exists(sparse_topk)
@@ -550,6 +572,7 @@ class Attend(Module):
 
         self.has_talking_heads = pre_talking_heads or post_talking_heads or pre_scale_post_talking_heads
         assert not (flash and self.has_talking_heads and not supports_flash_opt('pre_talking_heads')), 'talking heads not supported for this flash attention backend'
+        assert not (exists(rel_pos_emb_max_past) and self.has_talking_heads), 'rel_pos_emb_max_past is not supported with talking heads'
 
         self.pre_softmax_talking_heads = nn.Conv2d(heads, heads, 1, bias = False) if pre_talking_heads else None
         self.post_softmax_talking_heads = nn.Conv2d(heads, heads, 1, bias = False) if post_talking_heads else None
@@ -726,6 +749,9 @@ class Attend(Module):
         if allow_triton and can_use_triton_flash(q, k, v, **check_kwargs):
             return 'triton'
 
+        if can_use_cpu_cutoff_inference(q, k, v, **check_kwargs):
+            return 'cpu_cutoff'
+
         return None
 
     def can_fuse_pos_emb(
@@ -743,10 +769,16 @@ class Attend(Module):
         if not self.flash or self.flash_pack_seq or isinstance(mask, BlockMask):
             return False
 
+        rel_pos_emb_max_past = default(pos_emb_kwargs.get('rel_pos_emb_max_past'), self.rel_pos_emb_max_past)
+        if exists(rel_pos_emb_max_past):
+            if exists(learned_distance_mlp):
+                return False
+            pos_emb_kwargs = {**pos_emb_kwargs, 'rel_pos_emb_max_past': rel_pos_emb_max_past}
+
         if exists(learned_distance_mlp) and has_qk_pos_emb(pos_emb_kwargs):
             return False
 
-        if self.add_zero_kv and exists(pos_emb_kwargs.get('polar_pos_emb')):
+        if self.add_zero_kv and (exists(pos_emb_kwargs.get('polar_pos_emb')) or exists(pos_emb_kwargs.get('dual_polar_pos_emb'))):
             return False
 
         if not exists(self.flash_fn):
@@ -826,11 +858,18 @@ class Attend(Module):
         batch, heads, q_len, _, k_len, device = *q.shape, k.shape[-2], q.device
 
         causal = default(causal, self.causal)
+        rel_pos_emb_max_past = default(pos_emb_kwargs.get('rel_pos_emb_max_past'), self.rel_pos_emb_max_past)
+        if exists(rel_pos_emb_max_past):
+            assert is_valid_rel_pos_emb_max_past(rel_pos_emb_max_past), (
+                f'rel_pos_emb_max_past must be None or a non-negative int, got {rel_pos_emb_max_past!r}'
+            )
+            assert causal, 'rel_pos_emb_max_past requires causal = True'
+            pos_emb_kwargs = {**pos_emb_kwargs, 'rel_pos_emb_max_past': rel_pos_emb_max_past}
 
         # in the case of kv caching with one token (q_len == 1), just turn off causal masking
         # in speculative decoding, this may go up to 5-6, so right aligned causal mask will be needed there
 
-        if q_len == 1 and causal:
+        if q_len == 1 and causal and not exists(rel_pos_emb_max_past):
             causal = False
 
         pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads = self.get_talking_heads_weights()
@@ -878,6 +917,7 @@ class Attend(Module):
             or self.softclamp_logits
             or exists(resolved_sink)
             or has_pos_emb(pos_emb_kwargs)
+            or exists(rel_pos_emb_max_past)
             or exists(minkowski_curvature)
             or self.l2_distance_antipodal
             or self.cog_signed
@@ -941,6 +981,9 @@ class Attend(Module):
             if backend == 'mps':
                 return mps_flash_attention(q, k, v, **fused_kwargs), Intermediates()
 
+            if backend == 'cpu_cutoff':
+                return cpu_cutoff_inference_attention(q, k, v, attn_bias = attn_bias, **fused_kwargs), Intermediates()
+
             out = triton_flash_attention(
                 q, k, v,
                 dropout_p = self.dropout if self.training else 0.,
@@ -948,6 +991,12 @@ class Attend(Module):
                 **fused_kwargs
             )
             return out, Intermediates()
+
+        if exists(fused_required := required_fused_feature(pos_emb_kwargs)):
+            raise RuntimeError(
+                f'{fused_required} requires a fused MPS or Triton flash attention backend '
+                f'(got device={device}, dtype={q.dtype}, talking_heads={self.has_talking_heads}, attn_bias={exists(attn_bias)}, dropout={self.dropout if self.training else 0.})'
+            )
 
         assert not has_fused_only, 'talking heads, softclamp, sink logits, cog_signed, antipodal l2, minkowski hyperbolic, and fused positional embeddings with flash = True require MPS/Triton flash attention or a compatible flash_fn'
 
@@ -1082,6 +1131,9 @@ class Attend(Module):
         context_rotary_pos_emb = None,
         polar_pos_emb = None,
         rel_proj_pos_bias = None,
+        dual_rotary_pos_emb: DualRotaryPosEmb | None = None,
+        dual_polar_pos_emb: DualPolarPosEmb | None = None,
+        rel_pos_emb_max_past: int | None = None,
         pos_emb_prefix_kv = 0,
         minkowski_curvature = None,
         minkowski_geodesic = False,
@@ -1099,7 +1151,7 @@ class Attend(Module):
         assert not ((self.l2_distance or self.l2_distance_antipodal) and exists(minkowski_curvature)), 'l2_distance and minkowski_curvature are mutually exclusive'
         assert not ((minkowski_geodesic or minkowski_antipodal) and not exists(minkowski_curvature)), 'minkowski_geodesic and minkowski_antipodal require minkowski_curvature'
         assert not (exists(learned_distance_mlp) and (self.l2_distance or self.l2_distance_antipodal or exists(minkowski_curvature))), 'learned_distance_mlp is mutually exclusive with l2_distance and minkowski_curvature'
-        assert not (exists(learned_distance_mlp) and any(map(exists, (rotary_pos_emb, context_rotary_pos_emb, polar_pos_emb)))), 'learned_distance_mlp is only compatible with rel_proj_pos_bias, not rotary or polar positional embeddings'
+        assert not (exists(learned_distance_mlp) and any(map(exists, (rotary_pos_emb, context_rotary_pos_emb, polar_pos_emb, dual_rotary_pos_emb, dual_polar_pos_emb)))), 'learned_distance_mlp is only compatible with rel_proj_pos_bias, not rotary or polar positional embeddings'
 
         n, heads, kv_heads, device = q.shape[-2], q.shape[1], k.shape[1], q.device
 
@@ -1111,6 +1163,14 @@ class Attend(Module):
         ))
 
         causal = default(causal, self.causal)
+        rel_pos_emb_max_past = default(rel_pos_emb_max_past, self.rel_pos_emb_max_past)
+
+        if exists(rel_pos_emb_max_past):
+            assert is_valid_rel_pos_emb_max_past(rel_pos_emb_max_past), (
+                f'rel_pos_emb_max_past must be None or a non-negative int, got {rel_pos_emb_max_past!r}'
+            )
+            assert causal, 'rel_pos_emb_max_past requires causal = True'
+            assert not exists(learned_distance_mlp), 'rel_pos_emb_max_past is not supported with learned_distance_mlp'
 
         # handle key padding mask
 
@@ -1121,7 +1181,7 @@ class Attend(Module):
 
         # handle kv cached decoding
 
-        if n == 1 and causal:
+        if n == 1 and causal and not exists(rel_pos_emb_max_past):
             causal = False
 
         resolved_sink = default(sink_logits, self.head_attn_sink)
@@ -1130,6 +1190,9 @@ class Attend(Module):
             context_rotary_pos_emb = context_rotary_pos_emb,
             polar_pos_emb = polar_pos_emb,
             rel_proj_pos_bias = rel_proj_pos_bias,
+            dual_rotary_pos_emb = dual_rotary_pos_emb,
+            dual_polar_pos_emb = dual_polar_pos_emb,
+            rel_pos_emb_max_past = rel_pos_emb_max_past,
             pos_emb_prefix_kv = pos_emb_prefix_kv
         )
         has_fused_pos_emb = has_pos_emb(pos_emb_kwargs)
@@ -1138,6 +1201,7 @@ class Attend(Module):
             or self.softclamp_logits
             or exists(resolved_sink)
             or has_fused_pos_emb
+            or exists(rel_pos_emb_max_past)
             or exists(minkowski_curvature)
             or self.l2_distance_antipodal
             or self.cog_signed
@@ -1156,6 +1220,20 @@ class Attend(Module):
             pos_emb_kwargs = pos_emb_kwargs,
             allow_triton = has_fused_only or self.l2_distance or exists(mask) or has_forward_ad(q, k, v, attn_bias, resolved_sink, minkowski_curvature)
         )
+
+        fused_required = required_fused_feature(pos_emb_kwargs)
+        if exists(fused_required):
+            if not self.flash:
+                raise RuntimeError(f'{fused_required} requires flash = True with a fused MPS or Triton backend')
+            if exists(dual_polar_pos_emb) and self.add_zero_kv:
+                raise RuntimeError('add_zero_kv is not compatible with fused dual_polar_pos_emb')
+            if not use_flash or is_block_mask or exists(prev_attn):
+                raise RuntimeError(f'{fused_required} requires fused flash attention and cannot be combined with attn_delta, qkvo_rope prefix, prev_attn, or BlockMask')
+            if self.flash_fn is F.scaled_dot_product_attention or (not exists(self.flash_fn) and not exists(auto_backend)):
+                raise RuntimeError(
+                    f'{fused_required} requires a fused MPS or Triton flash attention backend '
+                    f'(got device={device}, dtype={q.dtype}, talking_heads={self.has_talking_heads}, attn_bias={exists(attn_bias)}, dropout={self.dropout if self.training else 0.})'
+                )
 
         if use_flash and has_fused_only and not exists(self.flash_fn) and not exists(auto_backend):
             use_flash = False
@@ -1192,7 +1270,7 @@ class Attend(Module):
         # handle zero kv, as means for allowing network to attend to nothing
 
         if self.add_zero_kv:
-            assert not exists(polar_pos_emb), 'add_zero_kv is not compatible with fused polar_pos_emb'
+            assert not exists(polar_pos_emb) and not exists(dual_polar_pos_emb), 'add_zero_kv is not compatible with fused polar_pos_emb or dual_polar_pos_emb'
             k, v = tuple(pad_left_at_dim(t, 1, dim = -2, value = 0.) for t in (k, v))
             pos_emb_kwargs['pos_emb_prefix_kv'] = pos_emb_prefix_kv + 1
 

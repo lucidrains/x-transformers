@@ -1,3 +1,10 @@
+# /// script
+# dependencies = [
+#   "tqdm",
+#   "x-transformers",
+# ]
+# ///
+
 import torch
 import torch.nn.functional as F
 

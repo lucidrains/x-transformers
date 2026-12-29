@@ -1,3 +1,10 @@
+# /// script
+# dependencies = [
+#   "numpy",
+#   "tqdm",
+#   "x-transformers",
+# ]
+# ///
 
 from x_transformers.gpt_vae import GPTVAE
 from x_transformers import default_device
