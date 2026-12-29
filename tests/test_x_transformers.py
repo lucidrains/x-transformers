@@ -69,6 +69,30 @@ def test_flash_attention_on_xpu():
     assert out.shape == q.shape
     assert torch.isfinite(out).all()
 
+@param('q_len', (5, 2))
+def test_flash_causal_padding_mask_broadcasts_over_heads(monkeypatch, q_len):
+    q = torch.randn(2, 4, q_len, 8)
+    k, v = torch.randn(2, 2, 4, 5, 8)
+    mask = torch.tensor([[False, True, False, True, True], [False] * 5])
+
+    sdpa = F.scaled_dot_product_attention
+    masks = []
+
+    def capture_mask(*args, **kwargs):
+        masks.append(kwargs['attn_mask'])
+        return sdpa(*args, **kwargs)
+
+    monkeypatch.setattr(F, 'scaled_dot_product_attention', capture_mask)
+    attend = Attend(causal = True, flash_fn = F.scaled_dot_product_attention)
+    out, _ = attend(q, k, v, mask = mask)
+
+    causal = torch.ones(q_len, 5, dtype = torch.bool).tril(5 - q_len)
+    expected = mask[:, None, None, :] & causal
+    assert len(masks) == 1
+    torch.testing.assert_close(masks[0], expected)
+    assert masks[0].untyped_storage().nbytes() == expected.nbytes
+    assert (out[1] == 0.).all()
+
 def test_readme():
     model = XTransformer(
         dim = 64,
