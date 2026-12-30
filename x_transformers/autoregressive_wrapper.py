@@ -296,15 +296,29 @@ class AutoregressiveWrapper(Module):
 
             if stochastic and not greedy:
                 logits = filter_logits_fn(logits, **filter_kwargs)
+
+                # In fp16 the log clamp in gumbel_noise rounds to zero, so
+                # a zero draw can give even an allowed candidate a -inf score.
+                if logits.dtype == torch.float16:
+                    logits = logits.float()
+
                 logits = (logits / temperature) + gumbel_noise(logits)
 
             # (gumbel) topk
 
-            samples = logits.topk(beams, dim = -1).indices
+            sample_logits, samples = logits.topk(beams, dim = -1)
 
             # get the scores for keeping track of beams
 
             next_scores = log_probs.gather(-1, samples)
+
+            # A filter can leave fewer candidates than beams. Keep the extra
+            # slots inactive instead of restoring their unfiltered scores.
+
+            if stochastic and not greedy:
+                filtered = sample_logits.isneginf()
+                next_scores.masked_fill_(filtered, -torch.inf)
+                samples = torch.where(filtered, samples[:, :1], samples)
 
             # finished beams only continue with eos at zero incremental score
 
