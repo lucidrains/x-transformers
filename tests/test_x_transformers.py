@@ -4690,6 +4690,32 @@ def test_variable_width():
 
     assert torch.allclose(cached_logits[:, -1], full_logits[:, -1], atol = 1e-5)
 
+@param('num_memory_tokens', (0, 2))
+def test_xval_prepended_embeddings_with_padding(num_memory_tokens):
+    from x_transformers import XValTransformerWrapper
+
+    model = XValTransformerWrapper(
+        num_tokens = 4,
+        numerical_token_id = 3,
+        max_seq_len = 16,
+        num_memory_tokens = num_memory_tokens,
+        attn_layers = Encoder(dim = 16, depth = 1, heads = 2)
+    ).eval()
+
+    ids = torch.tensor([[1, 3, 2, 0]])
+    nums = torch.tensor([[0., 2., 0., 0.]])
+    prefix = torch.randn(1, 3, 16)
+    mask = ids != 0
+
+    padded = model(ids, nums, prepend_embeds = prefix, mask = mask, return_embeddings = True)
+    full_mask = F.pad(mask, (prefix.shape[1], 0), value = True)
+    explicit = model(ids, nums, prepend_embeds = prefix, mask = full_mask, return_embeddings = True)
+    unpadded = model(ids[:, :-1], nums[:, :-1], prepend_embeds = prefix, return_embeddings = True)
+
+    assert padded.shape == (1, 7, 16)
+    torch.testing.assert_close(padded, explicit)
+    torch.testing.assert_close(padded[:, :-1], unpadded)
+
 def test_xval_full_length_padding_mask():
     from x_transformers import XValTransformerWrapper, XValAutoregressiveWrapper
 

@@ -139,6 +139,17 @@ class XValTransformerWrapper(nn.Module):
 
         x = x + self.pos_emb(x, pos = pos)
 
+        # Include the prefix in the sequence packed alongside the memory tokens.
+
+        if exists(prepend_embeds):
+            prepend_len, prepend_dim = prepend_embeds.shape[1:]
+            assert prepend_dim == x.shape[-1], 'prepended embeddings need to have same dimensions as model dimensions'
+
+            if exists(mask) and mask.shape[-1] == x.shape[-2]:
+                mask = pad_at_dim(mask, (prepend_len, 0), dim = -1, value = True)
+
+            x = torch.cat((prepend_embeds, x), dim = -2)
+
         # memory tokens
 
         if self.has_memory_tokens:
@@ -148,14 +159,6 @@ class XValTransformerWrapper(nn.Module):
             if exists(mask):
                 num_mems = m.shape[-2]
                 mask = pad_at_dim(mask, (num_mems, 0), dim = -1, value = True)
-
-        # whether to append embeds, as in PaLI, for image embeddings
-
-        if exists(prepend_embeds):
-            _, prepend_dim = prepend_embeds.shape[1:]
-            assert prepend_dim == x.shape[-1], 'prepended embeddings need to have same dimensions as model dimensions'
-
-            x = torch.cat((prepend_embeds, x), dim = -2)
 
         x = self.emb_dropout(x)
 
