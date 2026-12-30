@@ -1066,7 +1066,9 @@ class RotaryEmbedding(Module):
         if is_shape(t, 'n'):
             t = rearrange(t, 'n -> 1 n')
 
-        freqs = torch.einsum('b i , j -> b i j', t.type_as(self.inv_freq), self.inv_freq) / self.interpolation_factor
+        # Keep adjacent positions distinct in half-precision models.
+        phase_dtype = torch.promote_types(self.inv_freq.dtype, torch.float32)
+        freqs = torch.einsum('b i , j -> b i j', t.to(device = self.inv_freq.device, dtype = phase_dtype), self.inv_freq.to(phase_dtype)) / self.interpolation_factor
         freqs = stack((freqs, freqs), dim = -1)
         freqs = rearrange(freqs, '... d r -> ... (d r)')
 
@@ -1209,7 +1211,9 @@ class PolarEmbedding(Module):
         if is_shape(t, 'n'):
             t = rearrange(t, 'n -> 1 n')
 
-        freqs = torch.einsum('b i , j -> b i j', t.type_as(self.inv_freq), self.inv_freq)
+        # Keep adjacent positions distinct in half-precision models.
+        phase_dtype = torch.promote_types(self.inv_freq.dtype, torch.float32)
+        freqs = torch.einsum('b i , j -> b i j', t.to(device = self.inv_freq.device, dtype = phase_dtype), self.inv_freq.to(phase_dtype))
         freqs = rearrange(freqs, 'b n d -> b 1 n d')
 
         return freqs, self.clamped_bias
