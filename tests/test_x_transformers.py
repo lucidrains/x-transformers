@@ -1678,6 +1678,34 @@ def add_attn_pool():
 
     assert intermediates.attn_pooled_tokens.shape[1] == 3
 
+def test_attn_pool_with_memory_tokens_and_mask():
+    torch.manual_seed(0)
+
+    model = TransformerWrapper(
+        num_tokens = 20,
+        max_seq_len = 16,
+        attn_pool = True,
+        num_memory_tokens = 2,
+        attn_layers = Encoder(
+            dim = 16,
+            depth = 1,
+            heads = 2
+        )
+    )
+
+    model.eval()
+
+    x = torch.randint(0, 20, (2, 6))
+    mask = torch.tensor([[True] * 6, [True] * 4 + [False] * 2])
+
+    pooled = model(x, mask = mask)
+    assert pooled.shape == (2, 1, 16)
+
+    x_changed_padding = x.clone()
+    x_changed_padding[1, 4:] = (x[1, 4:] + 1) % 20
+
+    assert torch.allclose(pooled, model(x_changed_padding, mask = mask), atol = 1e-6)
+
 @param('keep_buffer_on_cpu', (False, True))
 def test_up(
     keep_buffer_on_cpu
