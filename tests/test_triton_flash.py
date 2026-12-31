@@ -1232,12 +1232,17 @@ def test_triton_sm80_bf16_ptx_compilation():
         "    'Mask_ptr': '*u8', 'Bias_ptr': '*fp32', 'Sink_ptr': '*fp32', 'CogMask_ptr': '*u8',\n"
         "    'PosQ0_ptr': '*fp32', 'PosQ1_ptr': '*fp32', 'PosK0_ptr': '*fp32', 'PosK1_ptr': '*fp32',\n"
         "    'RelW_ptr': '*fp32', 'RelBank_ptr': '*fp32', 'Curv_ptr': '*fp32',\n"
+        "    'QSpan_ptr': '*i32', 'KSpan_ptr': '*i32', 'QBiasId_ptr': '*i32',\n"
         "    'N_q': 'i32', 'N_k': 'i32', 'H_q': 'i32', 'H_kv': 'i32',\n"
+        "    'q_sb': 'i64', 'q_sh': 'i64', 'q_sn': 'i64',\n"
+        "    'k_sb': 'i64', 'k_sh': 'i64', 'k_sn': 'i64',\n"
+        "    'v_sb': 'i64', 'v_sh': 'i64', 'v_sn': 'i64',\n"
         "    'scale': 'fp32', 'softclamp': 'fp32', 'inv_softclamp': 'fp32', 'window_size': 'i32',\n"
         "    'mask_sb': 'i64', 'mask_sh': 'i64', 'mask_sq': 'i64',\n"
         "    'bias_sb': 'i64', 'bias_sh': 'i64', 'bias_sq': 'i64',\n"
         "    'dropout_p': 'fp32', 'inv_keep_prob': 'fp32', 'rng_seed': 'i32',\n"
-        "    'pos_q_sb': 'i64', 'pos_k_sb': 'i64', 'rel_max_dist': 'i32', 'prefix_kv': 'i32', 'curv_scalar': 'fp32',\n"
+        "    'pos_q_sb': 'i64', 'pos_k_sb': 'i64', 'rel_max_dist': 'i32', 'prefix_kv': 'i32', 'pos_max_past': 'i32',\n"
+        "    'span_q_sb': 'i64', 'span_k_sb': 'i64', 'bias_id_q_sb': 'i64', 'curv_scalar': 'fp32',\n"
         "}\n"
         "for extra in (\n"
         "    dict(COG_MODE = 0, HAS_ROTARY = False, HAS_POPE = False, HAS_POPE_BIAS = False, HAS_REL_PROJ = False, REL_R = 1, SCORE_MODE = 0, CURV_IS_TENSOR = False, CURV_PER_HEAD = False),\n"
@@ -1248,6 +1253,8 @@ def test_triton_sm80_bf16_ptx_compilation():
         "        D_QK = 64, D_V = 64, D_QK_PAD = 64, D_V_PAD = 64, BLOCK_M = 64, BLOCK_N = 32,\n"
         "        HAS_CAUSAL = True, HAS_WINDOW = False, HAS_KEY_MASK = False, HAS_FULL_MASK = False,\n"
         "        HAS_BIAS = False, HAS_SOFTCLAMP = False, HAS_SINK = False, SINK_PER_QUERY = False,\n"
+        "        HAS_DUAL_ROTARY = False, HAS_DUAL_POPE = False, HAS_POPE_INTER_BIAS = False,\n"
+        "        POPE_INTRA_BIAS_MODE = 0, NUM_INTRA_BIASES = 1, HAS_POS_CUTOFF = False, HAS_QK_POS_CUTOFF = False,\n"
         "        HAS_DROPOUT = False, GQA_MOD_LAYOUT = True, **extra,\n"
         "    )), target = GPUTarget('cuda', 80, 32))\n"
         "    ptx = c.asm.get('ptx', '')\n"
@@ -1892,3 +1899,21 @@ def test_triton_flash_cog_signed_e2e(monkeypatch):
     assert (flash_logits - eager_logits).abs().max().item() < 5e-4
     for (_, p_f), (_, p_e) in zip(flash_model.named_parameters(), eager_model.named_parameters()):
         assert torch.allclose(p_f.grad, p_e.grad, atol = 1e-3, rtol = 2e-3)
+
+@param('packed', (False, True))
+def test_triton_flash_projection_views(packed):
+    torch.manual_seed(0)
+    device = triton_device()
+    if packed:
+        qkv = torch.randn(2, 37, 3, 4, 32, device = device)
+        views = [t.transpose(1, 2) for t in qkv.unbind(dim = 2)]
+    else:
+        views = [torch.randn(2, 37, h, d, device = device).transpose(1, 2) for h, d in ((4, 32), (2, 32), (2, 48))]
+
+    inputs = [t.requires_grad_() for t in views]
+    dense = [t.detach().contiguous().requires_grad_() for t in views]
+    out = triton_flash_attention(*inputs, causal = True)
+    ref = triton_flash_attention(*dense, causal = True)
+    grad = torch.randn_like(out)
+    torch.testing.assert_close(out, ref)
+    torch.testing.assert_close(torch.autograd.grad(out, inputs, grad), torch.autograd.grad(ref, dense, grad))
