@@ -789,6 +789,13 @@ if HAS_TRITON:
     # flash attention
 
     @triton.jit
+    def _load_qkv_tile(ptr, batch, head, offs_r, r_valid, offs_d, sb, sh, sn, D: tl.constexpr):
+        base = batch.to(tl.int64) * sb + head.to(tl.int64) * sh
+        offs = base + offs_r[:, None].to(tl.int64) * sn + offs_d[None, :]
+        mask = r_valid[:, None] & (offs_d[None, :] < D)
+        return tl.load(ptr + offs, mask = mask, other = 0.0)
+
+    @triton.jit
     def _flash_fwd_kernel(
         Q_ptr, K_ptr, V_ptr, O_ptr, L_ptr,
         Mask_ptr, Bias_ptr, Sink_ptr,
@@ -796,6 +803,7 @@ if HAS_TRITON:
         RelW_ptr, RelBank_ptr, Curv_ptr, CogMask_ptr,
         QSpan_ptr, KSpan_ptr, QBiasId_ptr,
         N_q, N_k, H_q, H_kv,
+        q_sb, q_sh, q_sn, k_sb, k_sh, k_sn, v_sb, v_sh, v_sn,
         scale, softclamp, inv_softclamp, window_size,
         mask_sb, mask_sh, mask_sq,
         bias_sb, bias_sh, bias_sq,
@@ -825,7 +833,6 @@ if HAS_TRITON:
         group_size = H_q // H_kv
         head_kv = _map_q_to_kv(head_q, H_kv, group_size, GQA_MOD_LAYOUT)
         q_base = (batch_idx * H_q + head_q).to(tl.int64) * N_q
-        kv_base = (batch_idx * H_kv + head_kv).to(tl.int64) * N_k
         w_head_base = (batch_idx * H_q + head_q).to(tl.int64) * REL_R * N_q
 
         offs_m = q_start + tl.arange(0, BLOCK_M)
@@ -833,7 +840,7 @@ if HAS_TRITON:
         offs_dv = tl.arange(0, D_V_PAD)
         m_valid = offs_m < N_q
 
-        q = _load_tile(Q_ptr, q_base, offs_m, m_valid, offs_dk, D_QK)
+        q = _load_qkv_tile(Q_ptr, batch_idx, head_q, offs_m, m_valid, offs_dk, q_sb, q_sh, q_sn, D_QK)
         q_tail = q
         q_sq = 0.0
         if HAS_POPE:
@@ -914,8 +921,8 @@ if HAS_TRITON:
             n_valid = offs_n < N_k
             in_bounds = m_valid[:, None] & n_valid[None, :]
 
-            k = _load_tile(K_ptr, kv_base, offs_n, n_valid, offs_dk, D_QK)
-            v = _load_tile(V_ptr, kv_base, offs_n, n_valid, offs_dv, D_V)
+            k = _load_qkv_tile(K_ptr, batch_idx, head_kv, offs_n, n_valid, offs_dk, k_sb, k_sh, k_sn, D_QK)
+            v = _load_qkv_tile(V_ptr, batch_idx, head_kv, offs_n, n_valid, offs_dv, v_sb, v_sh, v_sn, D_V)
 
             if HAS_QK_POS_CUTOFF:
                 cutoff_max_dist = (q_start + BLOCK_M - 1) + causal_offset - k_start
@@ -3393,7 +3400,9 @@ def launch_flash_forward(
     config: FlashConfig, rng_seed: int
 ):
     with raw_kernel_context():
-        q, k, v = (unwrap_primal(t).contiguous() for t in (q, k, v))
+        # Keep transposed and packed projection views when the head dimension is dense.
+        q, k, v = (unwrap_primal(t) for t in (q, k, v))
+        q, k, v = (t if t.stride(-1) == 1 else t.contiguous() for t in (q, k, v))
         mask_u8, bias_f32, sink_logits = (unwrap_optional_primal(t) for t in (mask_u8, bias_f32, sink_logits))
         batch, heads, q_len, dim_qk = shape(q, 'b h n d')
         _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
@@ -3420,7 +3429,8 @@ def launch_flash_forward(
             default(mask_u8, dummy_u8), default(bias_f32, dummy_f32), default(sink_f32, dummy_f32),
             *pos_emb_buffers(config.pos.tensors, dummy_f32), default(config.score.curv_f32, dummy_f32), default(config.cog.mask_u8, dummy_u8),
             q_span_buf, k_span_buf, q_bias_buf,
-            q_len, k_len, heads, kv_heads, *config.runtime_args(rng_seed), *config.pos_runtime_args(), *config.span_runtime_args(), float(config.score.curv_scalar),
+            q_len, k_len, heads, kv_heads, *q.stride()[:3], *k.stride()[:3], *v.stride()[:3],
+            *config.runtime_args(rng_seed), *config.pos_runtime_args(), *config.span_runtime_args(), float(config.score.curv_scalar),
             D_QK = dim_qk, D_V = dim_v, D_QK_PAD = dim_qk_pad, D_V_PAD = dim_v_pad,
             BLOCK_M = block_m, BLOCK_N = block_n,
             HAS_SINK = exists(sink_f32), SINK_PER_QUERY = sink_per_query,
