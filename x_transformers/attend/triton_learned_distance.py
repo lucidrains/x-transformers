@@ -1,16 +1,12 @@
 from __future__ import annotations
 
-import os
-
 import torch
 from torch import Tensor
 
-from einops import einsum, rearrange, repeat
+from einops import rearrange
 from torch_einops_utils.shape import shape, exists, default
 
 from x_transformers.attend.flash_utils import (
-    COG_MODE_NONE,
-    COG_MODE_PER_HEAD,
     CogSignedSpec,
     FusableMLPSpec,
     LOG2E,
@@ -22,8 +18,11 @@ from x_transformers.attend.flash_utils import (
     compute_sink_grad,
     detach_optional,
     dummy_buffers,
+    dummy_i32_buffer,
     eval_jvp_via_vjp,
     eval_vjp,
+    ld_flash_tiled,
+    ld_pairwise_chunked,
     needs_higher_order,
     next_pow2_ge16,
     normalize_attn_bias,
@@ -35,53 +34,34 @@ from x_transformers.attend.flash_utils import (
     project_qk_layer1,
     raw_kernel_context,
     restore_grad,
-    split_cog_sign_mag,
     unwrap_optional_primal,
     unwrap_primal,
     validate_flash_qkv,
     zero_output_with_grad,
 )
+from x_transformers.attend.triton_flash import (
+    HAS_TRITON,
+    SUPPORTED_DTYPES,
+    is_supported_triton_dtype,
+    is_triton_flash_available,
+    is_valid_triton_device,
+    sample_rng_seed,
+)
 
-try:
+if HAS_TRITON:
     import triton
     import triton.language as tl
-    HAS_TRITON = True
-except ImportError:
+else:
     triton = None
     tl = None
-    HAS_TRITON = False
 
 # fused learned distance kernels (triton)
 
-SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-
-def is_triton_interpret() -> bool:
-    return os.environ.get('TRITON_INTERPRET') == '1'
-
-def is_triton_learned_distance_available() -> bool:
-    if not HAS_TRITON:
-        return False
-    has_gpu = torch.cuda.is_available() or (hasattr(torch, 'xpu') and torch.xpu.is_available())
-    return has_gpu or is_triton_interpret()
+is_triton_learned_distance_available = is_triton_flash_available
 
 def assert_triton_learned_distance_available():
     assert HAS_TRITON, 'triton is required for triton learned distance'
     assert is_triton_learned_distance_available(), 'CUDA / ROCm / XPU (or TRITON_INTERPRET=1) is required for triton learned distance'
-
-def is_valid_triton_device(device: torch.device) -> bool:
-    return device.type in ('cuda', 'xpu') or (device.type == 'cpu' and is_triton_interpret())
-
-def is_supported_triton_dtype(dtype: torch.dtype, device: torch.device) -> bool:
-    if dtype not in SUPPORTED_DTYPES:
-        return False
-    if device.type == 'cuda' and not is_triton_interpret():
-        major, _ = torch.cuda.get_device_capability(device)
-        if major < 7 or (dtype == torch.bfloat16 and major < 8):
-            return False
-    return True
-
-def sample_rng_seed(dropout_p: float) -> int:
-    return int(torch.randint(0, 2**31 - 1, (1,)).item()) if dropout_p > 0. else 0
 
 def can_use_triton_learned_distance(
     q: Tensor,
@@ -107,10 +87,14 @@ def can_use_triton_learned_distance(
     if not is_valid_triton_device(q.device):
         return False
 
-    if not (k.device == q.device == v.device and spec.w1.device == q.device):
+    spec_tensors = (spec.w1, *(t for t in (spec.b1, *spec.rest_weights, *spec.rest_biases) if exists(t)))
+    if not (k.device == q.device == v.device and all(t.device == q.device for t in spec_tensors)):
         return False
 
     if not (is_supported_triton_dtype(q.dtype, q.device) and k.dtype == q.dtype == v.dtype):
+        return False
+
+    if any(t.dtype not in SUPPORTED_DTYPES for t in spec_tensors):
         return False
 
     dims = check_flash_shapes(
@@ -1182,7 +1166,7 @@ if HAS_TRITON:
                     m_sub = offs_p // 16
                     k_idx = k_start + (offs_p % 16)
                     k_idx_ok = k_idx < N_k
-                    for sub in range(0, 4):
+                    for sub in tl.range(0, 4, loop_unroll_factor = 1):
                         q_idx = q_start + sub * 4 + m_sub
                         s_sub = _deep_mlp_fwd_p64(q_base, k_base, w_head, b_head, meta_ptr, buf_base, q_idx, q_idx < N_q, k_idx, k_idx_ok, H1, depth, max_H, act0_rt, 64, BLOCK_H, DOT_PREC)
                         tl.store(score_buf + sub * 64 + offs_p, s_sub)
@@ -1215,7 +1199,8 @@ if HAS_TRITON:
                 l_i = l_i * alpha
                 m_i = m_new
 
-                p = tl.where(valid, tl.exp2(s_mag - m_i[:, None]), 0.0)
+                m_safe = tl.where(m_i > -float('inf'), m_i, 0.0)
+                p = tl.where(valid & (s_mag > -float('inf')), tl.exp2(s_mag - m_safe[:, None]), 0.0)
                 l_i = l_i + tl.sum(p, axis = 1)
                 p_signed = p * cog_sign if COG_MODE != 0 else p
 
@@ -1334,7 +1319,7 @@ if HAS_TRITON:
                     m_sub = offs_p // 16
                     k_idx = k_start + (offs_p % 16)
                     k_idx_ok = k_idx < N_k
-                    for sub in range(0, 4):
+                    for sub in tl.range(0, 4, loop_unroll_factor = 1):
                         q_idx = q_start + sub * 4 + m_sub
                         s_sub = _deep_mlp_fwd_p64(q_base, k_base, w_head, b_head, meta_ptr, sg_base, q_idx, q_idx < N_q, k_idx, k_idx_ok, H1, depth, max_H, act0_rt, 64, BLOCK_H, DOT_PREC)
                         tl.store(score_buf + sub * 64 + offs_p, s_sub)
@@ -1441,7 +1426,7 @@ if HAS_TRITON:
                         k_rows = k_start + offs_16
                         k_rows_ok = k_rows < N_k
                         rows_4 = tl.arange(0, 4)
-                        for sub in range(0, 4):
+                        for sub in tl.range(0, 4, loop_unroll_factor = 1):
                             d_sub = tl.load(score_buf + sub * 64 + offs_p)
                             q_idx = q_start + sub * 4 + m_sub
                             q_rows = q_start + sub * 4 + rows_4
@@ -1556,7 +1541,7 @@ if HAS_TRITON:
                         m_sub = offs_p // 16
                         k_idx = k_start + (offs_p % 16)
                         k_idx_ok = k_idx < N_k
-                        for sub in range(0, 4):
+                        for sub in tl.range(0, 4, loop_unroll_factor = 1):
                             q_idx = q_start + sub * 4 + m_sub
                             s_sub = _deep_mlp_fwd_p64(q_base, k_base, w_head, b_head, meta_ptr, sg_base, q_idx, q_idx < N_q, k_idx, k_idx_ok, H1, depth, max_H, act0_rt, 64, BLOCK_H, DOT_PREC)
                             tl.store(score_buf + sub * 64 + offs_p, s_sub)
@@ -1641,7 +1626,7 @@ if HAS_TRITON:
                             k_rows = k_start + offs_16
                             k_rows_ok = k_rows < N_k
                             rows_4 = tl.arange(0, 4)
-                            for sub in range(0, 4):
+                            for sub in tl.range(0, 4, loop_unroll_factor = 1):
                                 d_sub = tl.load(score_buf + sub * 64 + offs_p)
                                 q_idx = q_start + sub * 4 + m_sub
                                 q_rows = q_start + sub * 4 + rows_4
@@ -1688,97 +1673,6 @@ if HAS_TRITON:
 def _pick_deep_block_h(max_h: int) -> int:
     return 16 if max_h <= 16 else 32
 
-# Triton-local differentiable chunked/tiled helpers for JVP and higher-order AD
-
-def _triton_ld_expand_heads(t: Tensor, heads: int, gqa_mod_layout: bool) -> Tensor:
-    kv_heads = t.shape[1]
-    if kv_heads == heads:
-        return t
-    pattern = 'b hkv n d -> b (g hkv) n d' if gqa_mod_layout else 'b hkv n d -> b (hkv g) n d'
-    return repeat(t, pattern, g = heads // kv_heads)
-
-def _triton_ld_eval_tile(
-    qc: Tensor,
-    kc: Tensor,
-    w_flat: Tensor,
-    b_flat: Tensor,
-    spec: FusableMLPSpec,
-    rest_layout: tuple[tuple[int, int, int, int, int], ...]
-) -> Tensor:
-    from x_transformers.attend.learned_distance_mlp import ACTIVATION_ID_TO_FN
-
-    h_mlp = w_flat.shape[0]
-    wf = w_flat.float()
-    bf = b_flat.float()
-    h = ACTIVATION_ID_TO_FN[spec.act_ids[0]](qc.unsqueeze(-2) - kc.unsqueeze(-3))
-
-    for in_dim, out_dim, w_off, b_off, act_id in rest_layout:
-        w_slice = wf[:, w_off : w_off + in_dim * out_dim].reshape(h_mlp, in_dim, out_dim)
-        b_slice = bf[:, b_off : b_off + out_dim].reshape(h_mlp, out_dim)
-        if spec.per_head:
-            h = einsum(h, w_slice, 'b h i j m, h m o -> b h i j o') + b_slice.view(1, h_mlp, 1, 1, out_dim)
-        else:
-            h = torch.matmul(h, w_slice[0]) + b_slice[0]
-        if act_id >= 0:
-            h = ACTIVATION_ID_TO_FN[act_id](h)
-
-    return h.squeeze(-1)
-
-def _triton_ld_pairwise_chunked(
-    q_proj: Tensor,
-    k_proj: Tensor,
-    w_flat: Tensor,
-    b_flat: Tensor,
-    spec: FusableMLPSpec,
-    rest_layout: tuple[tuple[int, int, int, int, int], ...],
-    gqa_mod_layout: bool,
-    q_bucket: int = 32
-) -> Tensor:
-    batch, heads, m, _ = shape(q_proj, 'b h m c')
-    n = k_proj.shape[-2]
-    if m == 0 or n == 0:
-        return zero_output_with_grad((batch, heads, m, n), torch.float32, q_proj.device, q_proj, k_proj, w_flat, b_flat)
-
-    sign_scale = -1.0 if spec.negate else 1.0
-    qf = q_proj.float()
-    kf = _triton_ld_expand_heads(k_proj.float(), heads, gqa_mod_layout)
-
-    chunks = []
-    for q_start in range(0, m, q_bucket):
-        q_end = min(m, q_start + q_bucket)
-        chunk = _triton_ld_eval_tile(qf[:, :, q_start:q_end], kf, w_flat, b_flat, spec, rest_layout)
-        chunks.append(chunk * sign_scale if spec.negate else chunk)
-
-    return torch.cat(chunks, dim = -2) if len(chunks) > 1 else chunks[0]
-
-def _triton_ld_tile_mask(
-    q_start: int, q_end: int, k_start: int, k_end: int,
-    q_len: int, k_len: int, causal: bool, window_size: int,
-    mask_u8: Tensor | None, is_full_mask: bool, device: torch.device
-) -> Tensor | None:
-    causal_offset = k_len - q_len
-    qi = torch.arange(q_start, q_end, device = device).unsqueeze(1)
-    kj = torch.arange(k_start, k_end, device = device).unsqueeze(0)
-
-    valid = None
-    if causal:
-        valid = kj <= (qi + causal_offset)
-    if window_size > 0:
-        w = kj >= (qi + causal_offset - window_size + 1)
-        valid = w if not exists(valid) else (valid & w)
-    if exists(valid):
-        valid = valid.unsqueeze(0).unsqueeze(0)
-
-    if exists(mask_u8):
-        if is_full_mask:
-            q_sl = slice(q_start, q_end) if mask_u8.shape[2] > 1 else slice(None)
-            m_tile = mask_u8[:, :, q_sl, k_start:k_end] != 0
-        else:
-            m_tile = rearrange(mask_u8[:, k_start:k_end] != 0, 'b j -> b 1 1 j')
-        valid = m_tile if not exists(valid) else (valid & m_tile)
-
-    return valid
-
 def _triton_ld_dropout_tile(
     batch: int, heads: int, q_start: int, q_end: int, k_start: int, k_end: int,
     k_len: int, dropout_p: float, rng_seed: int, device: torch.device
@@ -1796,135 +1690,24 @@ def _triton_ld_dropout_tile(
         return out
 
 def _triton_ld_flash_tiled(
-    q_proj: Tensor,
-    k_proj: Tensor,
-    v: Tensor,
-    w_flat: Tensor,
-    b_flat: Tensor,
-    sink_logits: Tensor | None,
-    attn_bias: Tensor | None,
-    rel_w: Tensor | None,
-    rel_bank: Tensor | None,
-    mask_u8: Tensor | None,
-    is_full_mask: bool,
-    causal: bool,
-    eff_scale: float,
-    dropout_p: float,
-    rng_seed: int,
-    softclamp_value: float,
-    window_size: int,
-    gqa_mod_layout: bool,
-    pos: PreparedPosEmb,
-    spec: FusableMLPSpec,
-    rest_layout: tuple[tuple[int, int, int, int, int], ...],
-    cog_mode: int,
-    cog_mask_bool: Tensor | None,
-    q_bucket: int = 32,
-    k_bucket: int = 32
+    q_proj: Tensor, k_proj: Tensor, v: Tensor, w_flat: Tensor, b_flat: Tensor,
+    sink_logits: Tensor | None, attn_bias: Tensor | None, rel_w: Tensor | None, rel_bank: Tensor | None,
+    mask_u8: Tensor | None, is_full_mask: bool, causal: bool, eff_scale: float,
+    dropout_p: float, rng_seed: int, softclamp_value: float, window_size: int, gqa_mod_layout: bool,
+    pos: PreparedPosEmb, spec: FusableMLPSpec, rest_layout: tuple[tuple[int, int, int, int, int], ...],
+    cog_mode: int, cog_mask_bool: Tensor | None
 ) -> Tensor:
-    out_dtype = q_proj.dtype
-    batch, heads, q_len, _ = shape(q_proj, 'b h n c')
-    k_len = k_proj.shape[-2]
-    dim_v = v.shape[-1]
-    device = q_proj.device
-    causal_offset = k_len - q_len
-
-    qf = q_proj.float()
-    kf = _triton_ld_expand_heads(k_proj.float(), heads, gqa_mod_layout)
-    vf = _triton_ld_expand_heads(v.float(), heads, gqa_mod_layout)
-
-    bias_4d = None
-    if exists(attn_bias):
-        bf = attn_bias.float()
-        if bf.ndim == 2:
-            bias_4d = rearrange(bf, 'i j -> 1 1 i j')
-        elif bf.ndim == 3:
-            bias_4d = rearrange(bf, 'h i j -> 1 h i j')
-        else:
-            bias_4d = bf
-
-    has_cog = cog_mode != COG_MODE_NONE
-    cog_mask_4d = rearrange(cog_mask_bool, 'h -> 1 h 1 1') if cog_mode == COG_MODE_PER_HEAD else None
-
-    has_sink = exists(sink_logits)
-    if has_sink:
-        sf = sink_logits.float()
-        s4 = rearrange(sf, 'h -> 1 h 1 1') if sf.ndim == 1 else rearrange(sf, 'b h i -> b h i 1')
-        sink_eff = split_cog_sign_mag(s4, cog_mask_4d)[1] if has_cog else s4
-
-    out_chunks = []
-    for q_start in range(0, q_len, q_bucket):
-        q_end = min(q_len, q_start + q_bucket)
-        qc = qf[:, :, q_start:q_end]
-        ql = q_end - q_start
-
-        if has_sink:
-            s_slice = sink_eff[:, :, q_start:q_end] if sink_eff.shape[2] > 1 else sink_eff.expand(batch, heads, ql, 1)
-            with raw_kernel_context():
-                m_val = unwrap_primal(s_slice).clone()
-            l_val = torch.exp(s_slice - m_val)
-        else:
-            m_val = qf.new_full((batch, heads, ql, 1), float('-inf'))
-            l_val = torch.zeros((batch, heads, ql, 1), device = device, dtype = torch.float32)
-
-        acc = torch.zeros((batch, heads, ql, dim_v), device = device, dtype = torch.float32)
-
-        k_lo = max(0, q_start + causal_offset - window_size + 1) if window_size > 0 else 0
-        k_hi = min(k_len, q_end - 1 + causal_offset + 1) if causal else k_len
-
-        for k_start in range(k_lo, k_hi, k_bucket):
-            k_end = min(k_hi, k_start + k_bucket)
-            kc = kf[:, :, k_start:k_end]
-            vc = vf[:, :, k_start:k_end]
-
-            sim = _triton_ld_eval_tile(qc, kc, w_flat, b_flat, spec, rest_layout) * eff_scale
-
-            if exists(bias_4d):
-                q_sl = slice(q_start, q_end) if bias_4d.shape[2] > 1 else slice(None)
-                sim = sim + bias_4d[:, :, q_sl, k_start:k_end]
-
-            if pos.has_rel_proj and exists(rel_w) and exists(rel_bank):
-                qi = torch.arange(q_start, q_end, device = device).unsqueeze(1)
-                kj = torch.arange(k_start, k_end, device = device).unsqueeze(0)
-                dist = qi + causal_offset - kj
-                r_valid = (kj >= pos.prefix_kv) & (dist >= 0) & (dist < pos.rel_max_dist)
-                curves = einsum(rel_w[:, :, q_start:q_end].float(), rel_bank.float(), 'b h i r, r d -> b h i d')
-                idx = repeat(dist.clamp(0, pos.rel_max_dist - 1), 'i j -> b h i j', b = batch, h = heads)
-                sim = sim + curves.gather(-1, idx).masked_fill(~r_valid, 0.0)
-
-            if softclamp_value > 0.:
-                sim = torch.tanh(sim / softclamp_value) * softclamp_value
-
-            if has_cog:
-                sim_sign, sim_mag = split_cog_sign_mag(sim, cog_mask_4d)
-            else:
-                sim_sign, sim_mag = None, sim
-
-            valid = _triton_ld_tile_mask(q_start, q_end, k_start, k_end, q_len, k_len, causal, window_size, mask_u8, is_full_mask, device)
-            if exists(valid):
-                sim_mag = sim_mag.masked_fill(~valid, float('-inf'))
-
-            with raw_kernel_context():
-                tile_max = unwrap_primal(sim_mag).amax(dim = -1, keepdim = True)
-                new_m = torch.maximum(m_val, tile_max)
-                new_m_safe = torch.where(torch.isneginf(new_m), 0.0, new_m)
-                alpha = torch.where(torch.isneginf(m_val), 0.0, torch.exp(m_val - new_m_safe))
-
-            p = torch.exp(sim_mag - new_m_safe)
-            if exists(valid):
-                p = p.masked_fill(~valid, 0.0)
-
-            l_val = l_val * alpha + p.sum(dim = -1, keepdim = True)
-            p_eff = (p * sim_sign) if has_cog else p
-            if dropout_p > 0.:
-                p_eff = p_eff * _triton_ld_dropout_tile(batch, heads, q_start, q_end, k_start, k_end, k_len, dropout_p, rng_seed, device)
-            acc = acc * alpha + einsum(p_eff, vc, 'b h i j, b h j d -> b h i d')
-            m_val = new_m
-
-        l_safe = torch.where(l_val == 0.0, 1.0, l_val)
-        out_chunks.append((acc / l_safe).to(out_dtype))
-
-    return torch.cat(out_chunks, dim = -2)
+    batch, heads, _, _ = shape(q_proj, 'b h n c')
+    k_len, device = k_proj.shape[-2], q_proj.device
+    dropout_fn = (
+        (lambda qs, qe, ks, ke: _triton_ld_dropout_tile(batch, heads, qs, qe, ks, ke, k_len, dropout_p, rng_seed, device))
+        if dropout_p > 0. else None
+    )
+    return ld_flash_tiled(
+        q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank,
+        mask_u8, is_full_mask, causal, eff_scale, softclamp_value, window_size, gqa_mod_layout,
+        pos, spec, rest_layout, cog_mode, cog_mask_bool, dropout_tile_fn = dropout_fn
+    )
 
 class TritonLearnedDistancePairwise(torch.autograd.Function):
     @staticmethod
@@ -1996,7 +1779,7 @@ class TritonLearnedDistancePairwise(torch.autograd.Function):
         spec, rest_layout, gqa_mod_layout = ctx.meta
 
         def fn(q_i, k_i, w_i, b_i):
-            return _triton_ld_pairwise_chunked(q_i, k_i, w_i, b_i, spec, rest_layout, gqa_mod_layout)
+            return ld_pairwise_chunked(q_i, k_i, w_i, b_i, spec, rest_layout, gqa_mod_layout)
 
         t_out = eval_jvp_via_vjp(fn, (q_proj, k_proj, w_flat, b_flat), (tq, tk, tw, tb), out)
         return t_out, None
@@ -2009,7 +1792,7 @@ class TritonLearnedDistancePairwise(torch.autograd.Function):
 
         if needs_higher_order(q_proj, k_proj, w_flat, b_flat, grad_out):
             def fn(q_i, k_i, w_i, b_i):
-                return _triton_ld_pairwise_chunked(q_i, k_i, w_i, b_i, spec, rest_layout, gqa_mod_layout)
+                return ld_pairwise_chunked(q_i, k_i, w_i, b_i, spec, rest_layout, gqa_mod_layout)
 
             dq, dk, dw, db = eval_vjp(
                 fn,
@@ -2115,6 +1898,8 @@ def triton_learned_distance_pairwise(
     gqa_mod_layout: bool = True
 ) -> Tensor:
     assert_triton_learned_distance_available()
+    assert is_valid_triton_device(q.device) and k.device == q.device, f'triton_learned_distance_pairwise expects matching Triton tensors, got {(q.device, k.device)}'
+    assert is_supported_triton_dtype(q.dtype, q.device) and k.dtype == q.dtype, f'unsupported or mismatched dtypes {(q.dtype, k.dtype)}'
     orig_dtype = torch.promote_types(q.dtype, k.dtype)
     q_proj, k_proj = project_qk_layer1(q, k, spec, gqa_mod_layout = gqa_mod_layout)
     w_flat, b_flat, rest_layout = pack_mlp_rest(spec, q.device)
@@ -2176,7 +1961,7 @@ class TritonLearnedDistanceFlashAttention(torch.autograd.Function):
             out = torch.empty((batch, heads, q_len, dim_v), device = q_raw.device, dtype = q_raw.dtype)
             lse = torch.empty((batch, heads, q_len), device = q_raw.device, dtype = torch.float32)
             dummy_u8, dummy_f32 = dummy_buffers(q_raw.device)
-            dummy_i32 = torch.empty(1, dtype = torch.int32, device = q_raw.device)
+            dummy_i32 = dummy_i32_buffer(q_raw.device)
 
             depth_is_2 = (spec.depth == 2)
             block_m, block_n = (32, 32) if depth_is_2 else (16, 16)
@@ -2327,7 +2112,7 @@ class TritonLearnedDistanceFlashAttention(torch.autograd.Function):
             _, kv_heads, _, dim_v = shape(v_raw, 'b hkv nk dv')
 
             dummy_u8, dummy_f32 = dummy_buffers(q_raw.device)
-            dummy_i32 = torch.empty(1, dtype = torch.int32, device = q_raw.device)
+            dummy_i32 = dummy_i32_buffer(q_raw.device)
             inv_softclamp = (1.0 / softclamp_value) if softclamp_value > 0. else 0.0
             dv_pad = next_pow2_ge16(dim_v)
             depth_is_2 = (spec.depth == 2)

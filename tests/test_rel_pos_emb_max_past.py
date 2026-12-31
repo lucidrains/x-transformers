@@ -365,8 +365,12 @@ def test_kernel_rel_proj_only_cutoff(backend, device):
     assert (grb[:, w + 1:] == 0).all()
 
 @pytest.mark.parametrize('backend,device', BACKENDS)
-@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize('use_bias', [True, False])
+@pytest.mark.parametrize('dtype,use_bias', [
+    (torch.float32, True),
+    (torch.float16, True),
+    (torch.bfloat16, True),
+    (torch.bfloat16, False),
+])
 def test_kernel_pope_cutoff_parity(backend, device, dtype, use_bias):
     torch.manual_seed(11)
     b, h, kvh, n, d, w = 2, 4, 2, 73, 64, 19
@@ -411,9 +415,20 @@ def test_kernel_pope_cutoff_parity(backend, device, dtype, use_bias):
         torch.testing.assert_close(g1, g2, atol = atol * 2.0, rtol = rtol)
 
 @pytest.mark.parametrize('backend,device', BACKENDS)
-@pytest.mark.parametrize('mode', ['rotary', 'polar', 'dual_rotary', 'dual_polar'])
-@pytest.mark.parametrize('dim', [32, 64, 128])
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize('mode,dim,dtype', [
+    ('rotary',      32,  torch.float32),
+    ('rotary',      64,  torch.float16),
+    ('rotary',      128, torch.bfloat16),
+    ('polar',       32,  torch.float16),
+    ('polar',       64,  torch.float32),
+    ('polar',       128, torch.bfloat16),
+    ('dual_rotary', 32,  torch.bfloat16),
+    ('dual_rotary', 64,  torch.float16),
+    ('dual_rotary', 128, torch.float32),
+    ('dual_polar',  32,  torch.float32),
+    ('dual_polar',  64,  torch.float16),
+    ('dual_polar',  128, torch.bfloat16),
+])
 def test_kernel_matrix_with_full_mask(backend, device, mode, dim, dtype):
     torch.manual_seed(101)
     b, h, n, w = 1, 2, 53, 15

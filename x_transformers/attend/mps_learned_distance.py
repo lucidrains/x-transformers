@@ -5,13 +5,11 @@ from functools import lru_cache
 
 import torch
 from torch import Tensor
-from einops import einsum, rearrange, repeat
 
 from torch_einops_utils.shape import shape, exists, default
 
 from x_transformers.attend.flash_utils import (
     COG_MODE_NONE,
-    COG_MODE_PER_HEAD,
     CogSignedSpec,
     FusableMLPSpec,
     PreparedCogSigned,
@@ -22,8 +20,11 @@ from x_transformers.attend.flash_utils import (
     compute_sink_grad,
     detach_optional,
     dummy_buffers,
+    dummy_i32_buffer,
     eval_jvp_via_vjp,
     eval_vjp,
+    ld_flash_tiled,
+    ld_pairwise_chunked,
     needs_higher_order,
     normalize_attn_bias,
     normalize_flash_mask,
@@ -35,39 +36,24 @@ from x_transformers.attend.flash_utils import (
     raw_kernel_context,
     restore_grad,
     round_up_multiple,
-    split_cog_sign_mag,
     unwrap_optional_primal,
     unwrap_primal,
     validate_flash_qkv,
     zero_output_with_grad,
 )
+from x_transformers.attend.mps_flash import (
+    DTYPE_TO_MSL,
+    ensure_aligned,
+    is_mps_flash_available,
+    msl_bool,
+)
 
 # fused learned distance kernels (metal / mps)
 
-DTYPE_TO_MSL = {
-    torch.float16:  ('half', 2),
-    torch.bfloat16: ('bfloat', 2),
-    torch.float32:  ('float', 4),
-}
-
-def is_mps_learned_distance_available() -> bool:
-    return (
-        hasattr(torch.backends, 'mps')
-        and torch.backends.mps.is_available()
-        and hasattr(torch.mps, 'compile_shader')
-    )
+is_mps_learned_distance_available = is_mps_flash_available
 
 def assert_mps_learned_distance_available():
     assert is_mps_learned_distance_available(), 'MPS with torch.mps.compile_shader is required for MPS learned distance'
-
-def msl_bool(flag: bool) -> str:
-    return 'true' if flag else 'false'
-
-def ensure_aligned(tensor: Tensor) -> Tensor:
-    tensor = tensor.contiguous()
-    if torch._C._functorch.is_functorch_wrapped_tensor(tensor):
-        return tensor
-    return tensor if (tensor.data_ptr() % 16) == 0 else tensor.clone()
 
 def can_use_mps_learned_distance(
     q: Tensor,
@@ -93,7 +79,8 @@ def can_use_mps_learned_distance(
     if any(t.device.type != 'mps' for t in (q, k, v)) or q.dtype not in DTYPE_TO_MSL or not (k.dtype == q.dtype == v.dtype):
         return False
 
-    if spec.w1.device.type != 'mps':
+    spec_tensors = (spec.w1, *(t for t in (spec.b1, *spec.rest_weights, *spec.rest_biases) if exists(t)))
+    if any(t.device.type != 'mps' or t.dtype not in DTYPE_TO_MSL for t in spec_tensors):
         return False
 
     dims = check_flash_shapes(
@@ -128,7 +115,6 @@ using namespace metal;
 
 #define SYNC()          threadgroup_barrier(mem_flags::mem_threadgroup)
 #define SG_SYNC()       simdgroup_barrier(mem_flags::mem_threadgroup)
-#define DEEP_SYNC()     threadgroup_barrier(mem_flags::mem_threadgroup)
 #define SG_DEV_SYNC()   threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup)
 
 constant float LOG2E_F = 1.4426950408889634f;
@@ -335,7 +321,7 @@ inline void sg_deep_linear_act_fwd(
             uint col = idx & 7u;
             stg.c[idx] = (co + col < H_out) ? b_vec[co + col] : 0.0f;
         }
-        DEEP_SYNC();
+        SYNC();
         simdgroup_matrix<float, 8, 8> acc;
         simdgroup_load(acc, stg.c, 8);
 
@@ -346,16 +332,16 @@ inline void sg_deep_linear_act_fwd(
                 stg.a[idx] = (ci + c < H_in) ? A_in[r * max_H + (ci + c)] : 0.0f;
                 stg.w[idx] = (ci + r < H_in && co + c < H_out) ? W_mat[(ulong)(ci + r) * H_out + (co + c)] : 0.0f;
             }
-            DEEP_SYNC();
+            SYNC();
             simdgroup_matrix<float, 8, 8> a_frag, w_frag;
             simdgroup_load(a_frag, stg.a, 8);
             simdgroup_load(w_frag, stg.w, 8);
             simdgroup_multiply_accumulate(acc, a_frag, w_frag, acc);
-            DEEP_SYNC();
+            SYNC();
         }
 
         simdgroup_store(acc, stg.c, 8);
-        DEEP_SYNC();
+        SYNC();
         for (uint k = 0; k < 2u; ++k) {
             uint idx = lane + k * 32u;
             uint r = idx >> 3u, c = idx & 7u;
@@ -388,14 +374,14 @@ inline void sg_deep_accum_dw(
                 // stg.w holds dZ tile: row r -> pair r, col c -> channel co+c
                 stg.w[idx] = (co + c < H_out) ? dZ[r * max_H + (co + c)] : 0.0f;
             }
-            DEEP_SYNC();
+            SYNC();
             simdgroup_matrix<float, 8, 8> a_frag, w_frag;
             simdgroup_matrix<float, 8, 8> acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             simdgroup_load(a_frag, stg.a, 8);
             simdgroup_load(w_frag, stg.w, 8);
             simdgroup_multiply_accumulate(acc, a_frag, w_frag, acc);
             simdgroup_store(acc, stg.c, 8);
-            DEEP_SYNC();
+            SYNC();
 
             for (uint k = 0; k < 2u; ++k) {
                 uint idx = lane + k * 32u;
@@ -404,7 +390,7 @@ inline void sg_deep_accum_dw(
                     dW_mat[(ulong)(ci + r) * H_out + (co + c)] += stg.c[idx];
                 }
             }
-            DEEP_SYNC();
+            SYNC();
         }
     }
 }
@@ -428,15 +414,15 @@ inline void sg_deep_backprop_da(
                 // W^T tile: row r -> co+r, col c -> ci+c  => W[(ci+c)*H_out + (co+r)]
                 stg.w[idx] = (co + r < H_out && ci + c < H_in) ? W_mat[(ulong)(ci + c) * H_out + (co + r)] : 0.0f;
             }
-            DEEP_SYNC();
+            SYNC();
             simdgroup_matrix<float, 8, 8> a_frag, w_frag;
             simdgroup_load(a_frag, stg.a, 8);
             simdgroup_load(w_frag, stg.w, 8);
             simdgroup_multiply_accumulate(acc, a_frag, w_frag, acc);
-            DEEP_SYNC();
+            SYNC();
         }
         simdgroup_store(acc, stg.c, 8);
-        DEEP_SYNC();
+        SYNC();
         for (uint k = 0; k < 2u; ++k) {
             uint idx = lane + k * 32u;
             uint r = idx >> 3u, c = idx & 7u;
@@ -1008,224 +994,6 @@ kernel void pairwise_mlp_deep_bwd(
 def compile_mps_pairwise_lib(dtype: torch.dtype, act0_fixed: int | None):
     return torch.mps.compile_shader(build_mps_pairwise_source(dtype, act0_fixed))
 
-# MPS-local differentiable chunked/tiled helpers for JVP and higher-order AD
-
-def _mps_ld_expand_heads(t: Tensor, heads: int, gqa_mod_layout: bool) -> Tensor:
-    kv_heads = t.shape[1]
-    if kv_heads == heads:
-        return t
-    pattern = 'b hkv n d -> b (g hkv) n d' if gqa_mod_layout else 'b hkv n d -> b (hkv g) n d'
-    return repeat(t, pattern, g = heads // kv_heads)
-
-def _mps_ld_eval_tile(
-    qc: Tensor,
-    kc: Tensor,
-    w_flat: Tensor,
-    b_flat: Tensor,
-    spec: FusableMLPSpec,
-    rest_layout: tuple[tuple[int, int, int, int, int], ...]
-) -> Tensor:
-    from x_transformers.attend.learned_distance_mlp import ACTIVATION_ID_TO_FN
-
-    h_mlp = w_flat.shape[0]
-    wf = w_flat.float()
-    bf = b_flat.float()
-    h = ACTIVATION_ID_TO_FN[spec.act_ids[0]](qc.unsqueeze(-2) - kc.unsqueeze(-3))
-
-    for in_dim, out_dim, w_off, b_off, act_id in rest_layout:
-        w_slice = wf[:, w_off : w_off + in_dim * out_dim].reshape(h_mlp, in_dim, out_dim)
-        b_slice = bf[:, b_off : b_off + out_dim].reshape(h_mlp, out_dim)
-        if spec.per_head:
-            h = einsum(h, w_slice, 'b h i j m, h m o -> b h i j o') + b_slice.view(1, h_mlp, 1, 1, out_dim)
-        else:
-            h = torch.matmul(h, w_slice[0]) + b_slice[0]
-        if act_id >= 0:
-            h = ACTIVATION_ID_TO_FN[act_id](h)
-
-    return h.squeeze(-1)
-
-def _mps_ld_pairwise_chunked(
-    q_proj: Tensor,
-    k_proj: Tensor,
-    w_flat: Tensor,
-    b_flat: Tensor,
-    spec: FusableMLPSpec,
-    rest_layout: tuple[tuple[int, int, int, int, int], ...],
-    gqa_mod_layout: bool,
-    q_bucket: int = 32
-) -> Tensor:
-    batch, heads, m, _ = shape(q_proj, 'b h m c')
-    n = k_proj.shape[-2]
-    if m == 0 or n == 0:
-        return zero_output_with_grad((batch, heads, m, n), torch.float32, q_proj.device, q_proj, k_proj, w_flat, b_flat)
-
-    sign_scale = -1.0 if spec.negate else 1.0
-    qf = q_proj.float()
-    kf = _mps_ld_expand_heads(k_proj.float(), heads, gqa_mod_layout)
-
-    chunks = []
-    for q_start in range(0, m, q_bucket):
-        q_end = min(m, q_start + q_bucket)
-        chunk = _mps_ld_eval_tile(qf[:, :, q_start:q_end], kf, w_flat, b_flat, spec, rest_layout)
-        chunks.append(chunk * sign_scale if spec.negate else chunk)
-
-    return torch.cat(chunks, dim = -2) if len(chunks) > 1 else chunks[0]
-
-def _mps_ld_tile_mask(
-    q_start: int, q_end: int, k_start: int, k_end: int,
-    q_len: int, k_len: int, causal: bool, window_size: int,
-    mask_u8: Tensor | None, is_full_mask: bool, device: torch.device
-) -> Tensor | None:
-    causal_offset = k_len - q_len
-    qi = torch.arange(q_start, q_end, device = device).unsqueeze(1)
-    kj = torch.arange(k_start, k_end, device = device).unsqueeze(0)
-
-    valid = None
-    if causal:
-        valid = kj <= (qi + causal_offset)
-    if window_size > 0:
-        w = kj >= (qi + causal_offset - window_size + 1)
-        valid = w if not exists(valid) else (valid & w)
-    if exists(valid):
-        valid = valid.unsqueeze(0).unsqueeze(0)
-
-    if exists(mask_u8):
-        if is_full_mask:
-            q_sl = slice(q_start, q_end) if mask_u8.shape[2] > 1 else slice(None)
-            m_tile = mask_u8[:, :, q_sl, k_start:k_end] != 0
-        else:
-            m_tile = rearrange(mask_u8[:, k_start:k_end] != 0, 'b j -> b 1 1 j')
-        valid = m_tile if not exists(valid) else (valid & m_tile)
-
-    return valid
-
-def _mps_ld_flash_tiled(
-    q_proj: Tensor,
-    k_proj: Tensor,
-    v: Tensor,
-    w_flat: Tensor,
-    b_flat: Tensor,
-    sink_logits: Tensor | None,
-    attn_bias: Tensor | None,
-    rel_w: Tensor | None,
-    rel_bank: Tensor | None,
-    mask_u8: Tensor | None,
-    is_full_mask: bool,
-    causal: bool,
-    eff_scale: float,
-    softclamp_value: float,
-    window_size: int,
-    gqa_mod_layout: bool,
-    pos: PreparedPosEmb,
-    spec: FusableMLPSpec,
-    rest_layout: tuple[tuple[int, int, int, int, int], ...],
-    cog_mode: int,
-    cog_mask_bool: Tensor | None,
-    q_bucket: int = 32,
-    k_bucket: int = 32
-) -> Tensor:
-    out_dtype = q_proj.dtype
-    batch, heads, q_len, _ = shape(q_proj, 'b h n c')
-    k_len = k_proj.shape[-2]
-    dim_v = v.shape[-1]
-    device = q_proj.device
-    causal_offset = k_len - q_len
-
-    qf = q_proj.float()
-    kf = _mps_ld_expand_heads(k_proj.float(), heads, gqa_mod_layout)
-    vf = _mps_ld_expand_heads(v.float(), heads, gqa_mod_layout)
-
-    bias_4d = None
-    if exists(attn_bias):
-        bf = attn_bias.float()
-        if bf.ndim == 2:
-            bias_4d = rearrange(bf, 'i j -> 1 1 i j')
-        elif bf.ndim == 3:
-            bias_4d = rearrange(bf, 'h i j -> 1 h i j')
-        else:
-            bias_4d = bf
-
-    has_cog = cog_mode != COG_MODE_NONE
-    cog_mask_4d = rearrange(cog_mask_bool, 'h -> 1 h 1 1') if cog_mode == COG_MODE_PER_HEAD else None
-
-    has_sink = exists(sink_logits)
-    if has_sink:
-        sf = sink_logits.float()
-        s4 = rearrange(sf, 'h -> 1 h 1 1') if sf.ndim == 1 else rearrange(sf, 'b h i -> b h i 1')
-        sink_eff = split_cog_sign_mag(s4, cog_mask_4d)[1] if has_cog else s4
-
-    out_chunks = []
-    for q_start in range(0, q_len, q_bucket):
-        q_end = min(q_len, q_start + q_bucket)
-        qc = qf[:, :, q_start:q_end]
-        ql = q_end - q_start
-
-        if has_sink:
-            s_slice = sink_eff[:, :, q_start:q_end] if sink_eff.shape[2] > 1 else sink_eff.expand(batch, heads, ql, 1)
-            with raw_kernel_context():
-                m_val = unwrap_primal(s_slice).clone()
-            l_val = torch.exp(s_slice - m_val)
-        else:
-            m_val = qf.new_full((batch, heads, ql, 1), float('-inf'))
-            l_val = torch.zeros((batch, heads, ql, 1), device = device, dtype = torch.float32)
-
-        acc = torch.zeros((batch, heads, ql, dim_v), device = device, dtype = torch.float32)
-
-        k_lo = max(0, q_start + causal_offset - window_size + 1) if window_size > 0 else 0
-        k_hi = min(k_len, q_end - 1 + causal_offset + 1) if causal else k_len
-
-        for k_start in range(k_lo, k_hi, k_bucket):
-            k_end = min(k_hi, k_start + k_bucket)
-            kc = kf[:, :, k_start:k_end]
-            vc = vf[:, :, k_start:k_end]
-
-            sim = _mps_ld_eval_tile(qc, kc, w_flat, b_flat, spec, rest_layout) * eff_scale
-
-            if exists(bias_4d):
-                q_sl = slice(q_start, q_end) if bias_4d.shape[2] > 1 else slice(None)
-                sim = sim + bias_4d[:, :, q_sl, k_start:k_end]
-
-            if pos.has_rel_proj and exists(rel_w) and exists(rel_bank):
-                qi = torch.arange(q_start, q_end, device = device).unsqueeze(1)
-                kj = torch.arange(k_start, k_end, device = device).unsqueeze(0)
-                dist = qi + causal_offset - kj
-                r_valid = (kj >= pos.prefix_kv) & (dist >= 0) & (dist < pos.rel_max_dist)
-                curves = einsum(rel_w[:, :, q_start:q_end].float(), rel_bank.float(), 'b h i r, r d -> b h i d')
-                idx = repeat(dist.clamp(0, pos.rel_max_dist - 1), 'i j -> b h i j', b = batch, h = heads)
-                sim = sim + curves.gather(-1, idx).masked_fill(~r_valid, 0.0)
-
-            if softclamp_value > 0.:
-                sim = torch.tanh(sim / softclamp_value) * softclamp_value
-
-            if has_cog:
-                sim_sign, sim_mag = split_cog_sign_mag(sim, cog_mask_4d)
-            else:
-                sim_sign, sim_mag = None, sim
-
-            valid = _mps_ld_tile_mask(q_start, q_end, k_start, k_end, q_len, k_len, causal, window_size, mask_u8, is_full_mask, device)
-            if exists(valid):
-                sim_mag = sim_mag.masked_fill(~valid, float('-inf'))
-
-            with raw_kernel_context():
-                tile_max = unwrap_primal(sim_mag).amax(dim = -1, keepdim = True)
-                new_m = torch.maximum(m_val, tile_max)
-                new_m_safe = torch.where(torch.isneginf(new_m), 0.0, new_m)
-                alpha = torch.where(torch.isneginf(m_val), 0.0, torch.exp(m_val - new_m_safe))
-
-            p = torch.exp(sim_mag - new_m_safe)
-            if exists(valid):
-                p = p.masked_fill(~valid, 0.0)
-
-            l_val = l_val * alpha + p.sum(dim = -1, keepdim = True)
-            p_eff = (p * sim_sign) if has_cog else p
-            acc = acc * alpha + einsum(p_eff, vc, 'b h i j, b h j d -> b h i d')
-            m_val = new_m
-
-        l_safe = torch.where(l_val == 0.0, 1.0, l_val)
-        out_chunks.append((acc / l_safe).to(out_dtype))
-
-    return torch.cat(out_chunks, dim = -2)
-
 class MPSLearnedDistancePairwise(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -1301,7 +1069,7 @@ class MPSLearnedDistancePairwise(torch.autograd.Function):
         spec, rest_layout, gqa_mod_layout = ctx.meta
 
         def fn(q_i, k_i, w_i, b_i):
-            return _mps_ld_pairwise_chunked(q_i, k_i, w_i, b_i, spec, rest_layout, gqa_mod_layout)
+            return ld_pairwise_chunked(q_i, k_i, w_i, b_i, spec, rest_layout, gqa_mod_layout)
 
         t_out = eval_jvp_via_vjp(fn, (q_proj, k_proj, w_flat, b_flat), (tq, tk, tw, tb), out)
         return t_out, None
@@ -1314,7 +1082,7 @@ class MPSLearnedDistancePairwise(torch.autograd.Function):
 
         if needs_higher_order(q_proj, k_proj, w_flat, b_flat, grad_out):
             def fn(q_i, k_i, w_i, b_i):
-                return _mps_ld_pairwise_chunked(q_i, k_i, w_i, b_i, spec, rest_layout, gqa_mod_layout)
+                return ld_pairwise_chunked(q_i, k_i, w_i, b_i, spec, rest_layout, gqa_mod_layout)
 
             dq, dk, dw, db = eval_vjp(
                 fn,
@@ -1431,6 +1199,8 @@ def mps_learned_distance_pairwise(
     gqa_mod_layout: bool = True
 ) -> Tensor:
     assert_mps_learned_distance_available()
+    assert q.device.type == 'mps' and k.device == q.device, f'mps_learned_distance_pairwise expects MPS tensors, got {(q.device, k.device)}'
+    assert q.dtype in DTYPE_TO_MSL and k.dtype == q.dtype, f'unsupported or mismatched dtypes {(q.dtype, k.dtype)}'
     orig_dtype = torch.promote_types(q.dtype, k.dtype)
     q_proj, k_proj = project_qk_layer1(q, k, spec, gqa_mod_layout = gqa_mod_layout)
     w_flat, b_flat, rest_layout = pack_mlp_rest(spec, q.device)
@@ -2682,7 +2452,7 @@ kernel void mlp_flash_bwd_dkv(
                         int gq = q_start + (int)ql;
                         float lse_v = smem_lse[ql];
                         if (!kq_full_valid(k_valid, gq, k_row, N_q, causal_offset, window_size, key_mask, batch_idx, head_q, mask_sb, mask_sh, mask_sq) || lse_v == INFINITY) {{
-                            p_row[t * 8u + e] = T(0.0f);
+                            if (need_dv) p_row[t * 8u + e] = T(0.0f);
                             draw_vals[t * 2u + e] = 0.0f;
                             continue;
                         }}
@@ -2690,7 +2460,7 @@ kernel void mlp_flash_bwd_dkv(
                                  + eval_rel_proj(rel_w, rel_bank, q_off + (uint)gq, gq, (int)k_row, causal_offset, rel_max_dist, prefix_kv);
                         float sec2 = 1.0f;
                         float p = prob_and_sec2(raw_vals[t * 2u + e], lse_v, eff_scale, softclamp, inv_softclamp, bv, sec2, head_cog);
-                        p_row[t * 8u + e] = T(p);
+                        if (need_dv) p_row[t * 8u + e] = T(p);
                         draw_vals[t * 2u + e] = cog_ds(p * sec2, dpt_frag[t].thread_elements()[e], smem_delta[ql], head_cog) * eff_scale;
                     }}
                 }}
@@ -2860,7 +2630,7 @@ class MPSLearnedDistanceFlashAttention(torch.autograd.Function):
             out = torch.empty((batch, heads, q_len, dim_v), device = q_raw.device, dtype = q_raw.dtype)
             lse = torch.empty((batch, heads, q_len), device = q_raw.device, dtype = torch.float32)
             dummy_u8, dummy_f32 = dummy_buffers(q_raw.device)
-            dummy_i32 = torch.empty(1, dtype = torch.int32, device = q_raw.device)
+            dummy_i32 = dummy_i32_buffer(q_raw.device)
 
             num_q_tiles = ceil_div(q_len, kernels.block_outer)
             max_h = max(spec.hidden_dims)
@@ -2946,7 +2716,7 @@ class MPSLearnedDistanceFlashAttention(torch.autograd.Function):
         ) = ctx.meta
 
         def tiled_fn(q_i, k_i, v_i, w_i, b_i, s_i, ab_i, rw_i, rb_i):
-            return _mps_ld_flash_tiled(
+            return ld_flash_tiled(
                 q_i, k_i, v_i, w_i, b_i, s_i, ab_i, rw_i, rb_i,
                 mask_u8, is_full_mask, causal, eff_scale, softclamp_value, window_size,
                 gqa_mod_layout, pos, spec, rest_layout, flash_spec.cog_mode, cog_mask_bool
@@ -2978,7 +2748,7 @@ class MPSLearnedDistanceFlashAttention(torch.autograd.Function):
 
         if needs_higher_order(q_proj, k_proj, v, w_flat, b_flat, sink_logits, attn_bias, rel_w, rel_bank, grad_out):
             def tiled_fn(q_i, k_i, v_i, w_i, b_i, s_i, ab_i, rw_i, rb_i):
-                return _mps_ld_flash_tiled(
+                return ld_flash_tiled(
                     q_i, k_i, v_i, w_i, b_i, s_i, ab_i, rw_i, rb_i,
                     mask_u8, is_full_mask, causal, eff_scale, softclamp_value, window_size,
                     gqa_mod_layout, pos, spec, rest_layout, flash_spec.cog_mode, cog_mask_bool
@@ -3007,7 +2777,7 @@ class MPSLearnedDistanceFlashAttention(torch.autograd.Function):
 
             kernels = compile_mps_mlp_flash_kernels(flash_spec)
             dummy_u8, dummy_f32 = dummy_buffers(q_raw.device)
-            dummy_i32 = torch.empty(1, dtype = torch.int32, device = q_raw.device)
+            dummy_i32 = dummy_i32_buffer(q_raw.device)
             inv_softclamp = (1.0 / softclamp_value) if softclamp_value > 0. else 0.0
 
             delta_vec = torch.empty((batch, heads, q_len), device = q_raw.device, dtype = torch.float32)

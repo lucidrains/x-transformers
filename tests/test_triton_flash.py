@@ -1229,20 +1229,22 @@ def test_triton_sm80_bf16_ptx_compilation():
         "import x_transformers.attend.triton_flash as tf\n"
         "sig = {\n"
         "    'Q_ptr': '*bf16', 'K_ptr': '*bf16', 'V_ptr': '*bf16', 'O_ptr': '*bf16', 'L_ptr': '*fp32',\n"
-        "    'Mask_ptr': '*u8', 'Bias_ptr': '*fp32', 'Sink_ptr': '*fp32', 'CogMask_ptr': '*u8',\n"
+        "    'Mask_ptr': '*u8', 'Bias_ptr': '*fp32', 'Sink_ptr': '*fp32',\n"
         "    'PosQ0_ptr': '*fp32', 'PosQ1_ptr': '*fp32', 'PosK0_ptr': '*fp32', 'PosK1_ptr': '*fp32',\n"
-        "    'RelW_ptr': '*fp32', 'RelBank_ptr': '*fp32', 'Curv_ptr': '*fp32',\n"
+        "    'RelW_ptr': '*fp32', 'RelBank_ptr': '*fp32', 'Curv_ptr': '*fp32', 'CogMask_ptr': '*u8',\n"
+        "    'QSpan_ptr': '*i32', 'KSpan_ptr': '*i32', 'QBiasId_ptr': '*i32',\n"
         "    'N_q': 'i32', 'N_k': 'i32', 'H_q': 'i32', 'H_kv': 'i32',\n"
         "    'scale': 'fp32', 'softclamp': 'fp32', 'inv_softclamp': 'fp32', 'window_size': 'i32',\n"
         "    'mask_sb': 'i64', 'mask_sh': 'i64', 'mask_sq': 'i64',\n"
         "    'bias_sb': 'i64', 'bias_sh': 'i64', 'bias_sq': 'i64',\n"
         "    'dropout_p': 'fp32', 'inv_keep_prob': 'fp32', 'rng_seed': 'i32',\n"
-        "    'pos_q_sb': 'i64', 'pos_k_sb': 'i64', 'rel_max_dist': 'i32', 'prefix_kv': 'i32', 'curv_scalar': 'fp32',\n"
+        "    'pos_q_sb': 'i64', 'pos_k_sb': 'i64', 'rel_max_dist': 'i32', 'prefix_kv': 'i32', 'pos_max_past': 'i32',\n"
+        "    'span_q_sb': 'i64', 'span_k_sb': 'i64', 'bias_id_q_sb': 'i64', 'curv_scalar': 'fp32',\n"
         "}\n"
         "for extra in (\n"
-        "    dict(COG_MODE = 0, HAS_ROTARY = False, HAS_POPE = False, HAS_POPE_BIAS = False, HAS_REL_PROJ = False, REL_R = 1, SCORE_MODE = 0, CURV_IS_TENSOR = False, CURV_PER_HEAD = False),\n"
-        "    dict(COG_MODE = 1, HAS_ROTARY = True,  HAS_POPE = False, HAS_POPE_BIAS = False, HAS_REL_PROJ = False, REL_R = 1, SCORE_MODE = 1, CURV_IS_TENSOR = False, CURV_PER_HEAD = False),\n"
-        "    dict(COG_MODE = 2, HAS_ROTARY = False, HAS_POPE = True,  HAS_POPE_BIAS = True,  HAS_REL_PROJ = True,  REL_R = 16, SCORE_MODE = 2, CURV_IS_TENSOR = True, CURV_PER_HEAD = True),\n"
+        "    dict(COG_MODE = 0, HAS_ROTARY = False, HAS_DUAL_ROTARY = False, HAS_POPE = False, HAS_DUAL_POPE = False, HAS_POPE_BIAS = False, HAS_POPE_INTER_BIAS = False, POPE_INTRA_BIAS_MODE = 0, NUM_INTRA_BIASES = 0, HAS_REL_PROJ = False, REL_R = 1, HAS_POS_CUTOFF = False, HAS_QK_POS_CUTOFF = False, SCORE_MODE = 0, CURV_IS_TENSOR = False, CURV_PER_HEAD = False),\n"
+        "    dict(COG_MODE = 1, HAS_ROTARY = True,  HAS_DUAL_ROTARY = False, HAS_POPE = False, HAS_DUAL_POPE = False, HAS_POPE_BIAS = False, HAS_POPE_INTER_BIAS = False, POPE_INTRA_BIAS_MODE = 0, NUM_INTRA_BIASES = 0, HAS_REL_PROJ = False, REL_R = 1, HAS_POS_CUTOFF = False, HAS_QK_POS_CUTOFF = False, SCORE_MODE = 1, CURV_IS_TENSOR = False, CURV_PER_HEAD = False),\n"
+        "    dict(COG_MODE = 2, HAS_ROTARY = False, HAS_DUAL_ROTARY = False, HAS_POPE = True,  HAS_DUAL_POPE = False, HAS_POPE_BIAS = True,  HAS_POPE_INTER_BIAS = False, POPE_INTRA_BIAS_MODE = 0, NUM_INTRA_BIASES = 0, HAS_REL_PROJ = True,  REL_R = 16, HAS_POS_CUTOFF = False, HAS_QK_POS_CUTOFF = False, SCORE_MODE = 2, CURV_IS_TENSOR = True, CURV_PER_HEAD = True),\n"
         "):\n"
         "    c = triton_compile(ASTSource(fn = tf._flash_fwd_kernel, signature = sig, constexprs = dict(\n"
         "        D_QK = 64, D_V = 64, D_QK_PAD = 64, D_V_PAD = 64, BLOCK_M = 64, BLOCK_N = 32,\n"
@@ -1545,7 +1547,7 @@ def test_triton_flash_euclidean_and_minkowski_features(score_kind, feature_cfg):
         checks = [(q, (0, 1, 5, 3)), (k, (0, 1, 4, 7)), (v, (0, 0, 2, 5))]
         if exists(raw_c):
             checks.extend([(raw_c, (0,)), (raw_c, (2,))])
-        assert_fd_close(loss_fn, checks, eps = 2e-3, tol = 5e-3)
+        assert_fd_close(loss_fn, checks, eps = 5e-3, tol = 5e-3)
         return
 
     elif feature_cfg == 'talking_heads':

@@ -1707,6 +1707,11 @@ class JointAttention(Module):
         context_span_ids: Tensor | None = None,
         dual_rotary_pos_emb: DualRotaryPosEmb | None = None,
         dual_polar_pos_emb: DualPolarPosEmb | None = None,
+        grad_mask = None,
+        grad_mask_q = None,
+        grad_mask_k = None,
+        grad_mask_v = None,
+        grad_mask_bias = None,
     ):
         is_tuple_x, batch, seq_len, device, tuple_lens = inspect_input_seq(x)
         has_context = exists(context)
@@ -1749,6 +1754,8 @@ class JointAttention(Module):
             attn_delta = attn_delta, flash_pack_seq_kwargs = flash_pack_seq_kwargs,
             causal = effective_causal, cache_pos = cache_pos, use_mla_cache = False,
             mem_kv = joint_mem_kv, extra_masks = extra_masks,
+            grad_mask = grad_mask, grad_mask_q = grad_mask_q, grad_mask_k = grad_mask_k,
+            grad_mask_v = grad_mask_v, grad_mask_bias = grad_mask_bias,
         )
         dual_pos_kwargs = dict(
             dual_rotary_pos_emb = dual_rotary_pos_emb,

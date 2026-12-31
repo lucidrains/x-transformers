@@ -379,8 +379,8 @@ def eval_jvp_via_vjp(
         return sum(terms) if terms else (g.sum() * 0.)
 
     g_zero = torch.zeros_like(out_like)
-    _, vjp_g = torch.func.vjp(vjp_dot, g_zero)
-    return vjp_g(torch.ones((), device = g_zero.device, dtype = g_zero.dtype))[0]
+    out_val, vjp_g = torch.func.vjp(vjp_dot, g_zero)
+    return vjp_g(torch.ones_like(out_val))[0]
 
 @lru_cache(maxsize = 16)
 def _cached_dummy_buffers(device_type: str, device_index: int | None) -> tuple[Tensor, Tensor]:
@@ -1014,16 +1014,19 @@ def assert_valid_pos_cutoff(
     dual_rotary_pos_emb = None,
     dual_polar_pos_emb = None
 ):
-    if not exists(rel_pos_emb_max_past):
-        return
-    assert is_valid_rel_pos_emb_max_past(rel_pos_emb_max_past), (
-        f'rel_pos_emb_max_past must be None or a non-negative int, got {rel_pos_emb_max_past!r}'
-    )
-    assert causal, 'rel_pos_emb_max_past requires causal = True'
-    assert not talking_heads, 'rel_pos_emb_max_past is not supported with talking heads'
-    if score_mode != SCORE_MODE_DOT:
-        assert not any_rotary_non_unit_scale(rotary_pos_emb, context_rotary_pos_emb, dual_rotary_pos_emb), (
-            'rel_pos_emb_max_past with non-unit rotary scale requires standard dot-product attention'
+    if exists(rel_pos_emb_max_past):
+        assert is_valid_rel_pos_emb_max_past(rel_pos_emb_max_past), (
+            f'rel_pos_emb_max_past must be None or a non-negative int, got {rel_pos_emb_max_past!r}'
+        )
+        assert causal, 'rel_pos_emb_max_past requires causal = True'
+        assert not talking_heads, 'rel_pos_emb_max_past is not supported with talking heads'
+        if score_mode != SCORE_MODE_DOT:
+            assert not any_rotary_non_unit_scale(rotary_pos_emb, context_rotary_pos_emb, dual_rotary_pos_emb), (
+                'rel_pos_emb_max_past with non-unit rotary scale requires standard dot-product attention'
+            )
+    if score_mode != SCORE_MODE_DOT and exists(dual_rotary_pos_emb):
+        assert not any_rotary_non_unit_scale(dual_rotary_pos_emb = dual_rotary_pos_emb), (
+            'dual_rotary_pos_emb with non-unit rotary scale requires standard dot-product attention'
         )
 
 def match_batch(tensor: Tensor, batch: int) -> Tensor:
@@ -1149,8 +1152,9 @@ def prepare_pos_emb(
         )
         if has_qk_cutoff:
             tail_cos, tail_sin = build_rotary_tail_cos_sin(k_rotary_emb, batch, dim_qk_pad, pos_max_past, device)
-            pos_k0 = finalize_fn(torch.cat((k_cos, tail_cos), dim = -2))
-            pos_k1 = finalize_fn(torch.cat((k_sin, tail_sin), dim = -2))
+            k_batch = size(k_cos, '[b] n m')
+            pos_k0 = finalize_fn(torch.cat((k_cos, match_batch(tail_cos, k_batch)), dim = -2))
+            pos_k1 = finalize_fn(torch.cat((k_sin, match_batch(tail_sin, k_batch)), dim = -2))
             pos_k_sb = (k_len + 1) * (dim_qk_pad // 2) if k_batched else 0
         else:
             pos_k0, pos_k1 = k_cos, k_sin
@@ -1406,8 +1410,19 @@ def apply_pos_emb_fallback(
 # shared capability checks & input validation
 
 def is_valid_mask_shape(mask: Tensor, batch: int, heads: int, q_len: int, key_len: int) -> bool:
-    if is_shape(mask, 'b j', b = batch, j = key_len) or is_shape(mask, '1 j', j = key_len):
-        return True
+    if mask.ndim == 2:
+        if mask.shape[1] != key_len:
+            return False
+        return mask.shape[0] in (1, batch, q_len)
+    if mask.ndim == 3:
+        if mask.shape[1] != q_len or mask.shape[2] != key_len:
+            return False
+        m0 = mask.shape[0]
+        if m0 == 1:
+            return True
+        if m0 == batch == heads:
+            return False
+        return m0 in (batch, heads)
     if not is_shape(mask, 'mb mh mq mk', mk = key_len):
         return False
 
@@ -1452,10 +1467,17 @@ def is_valid_pope_bias(bias: Tensor, heads: int, dim_qk: int, device: torch.devi
 
 def is_valid_rotary_entry(emb, batch: int, seq_len: int, dim_qk: int, device: torch.device) -> bool:
     freqs, scale = unpack_rotary_pair(emb)
-    if not is_valid_freq_tensor(freqs, batch, device) or (torch.is_tensor(scale) and not is_valid_freq_tensor(scale, batch, device)):
+    if not is_valid_freq_tensor(freqs, batch, device):
         return False
     freqs_len, rot_dim = shape(freqs, '... [n] [d]')
-    return divisible_by(rot_dim, 2) and rot_dim <= dim_qk and (seq_len == 0 or freqs_len >= seq_len)
+    if not (divisible_by(rot_dim, 2) and rot_dim <= dim_qk and (seq_len == 0 or freqs_len >= seq_len)):
+        return False
+    if torch.is_tensor(scale):
+        if not is_valid_freq_tensor(scale, batch, device):
+            return False
+        scale_len, scale_dim = shape(scale, '... [n] [d]')
+        return scale_dim == rot_dim and (seq_len == 0 or scale_len >= seq_len)
+    return True
 
 def is_valid_pope_freqs(freqs, batch: int, seq_len: int, dim_qk: int, device: torch.device) -> bool:
     if not exists(freqs) or not is_valid_freq_tensor(freqs, batch, device):
@@ -1539,6 +1561,8 @@ def is_valid_pos_emb(
             return False
         if not is_shape(weights, 'b h n r', b = batch, h = heads, n = q_len) or not is_shape(bank, 'r d', r = size(weights, 'b h n [r]')):
             return False
+        if size(weights, 'b h n [r]') < 1 or size(bank, 'r [d]') < 1:
+            return False
 
     return True
 
@@ -1571,7 +1595,10 @@ def check_flash_shapes(
         return None
     if (minkowski_geodesic or minkowski_antipodal) and not exists(minkowski_curvature):
         return None
-    if exists(rel_pos_emb_max_past) and (l2_distance or l2_distance_antipodal or exists(minkowski_curvature)):
+    non_dot = l2_distance or l2_distance_antipodal or exists(minkowski_curvature)
+    if non_dot and exists(dual_rotary_pos_emb) and any_rotary_non_unit_scale(dual_rotary_pos_emb = dual_rotary_pos_emb):
+        return None
+    if exists(rel_pos_emb_max_past) and non_dot:
         if any_rotary_non_unit_scale(rotary_pos_emb, context_rotary_pos_emb, dual_rotary_pos_emb):
             return None
 
@@ -1579,6 +1606,8 @@ def check_flash_shapes(
         return None
 
     batch, heads, q_len, dim_qk = shape(q, 'b h n d')
+    if heads < 1:
+        return None
 
     if not is_valid_minkowski_curvature(minkowski_curvature, heads, q.device):
         return None
@@ -1594,7 +1623,7 @@ def check_flash_shapes(
 
     _, kv_heads, key_len, _ = shape(k, 'b hkv nk d')
 
-    if not divisible_by(heads, kv_heads) or not is_shape(v, 'b hkv nk dv', b = batch, hkv = kv_heads, nk = key_len):
+    if kv_heads < 1 or not divisible_by(heads, kv_heads) or not is_shape(v, 'b hkv nk dv', b = batch, hkv = kv_heads, nk = key_len):
         return None
 
     dim_v = size(v, 'b hkv nk [dv]')
@@ -1937,3 +1966,550 @@ def prepare_lucid_decode(
         y_new_out = torch.empty_like(v_new)
     )
     return plan, None
+
+# shared O(N)-memory differentiable tiled fallbacks (used by MPS & Triton AD / JVP / 2nd-order)
+
+def rmsnorm_jvp(k_norm: Tensor, inv_rms: Tensor, t_k: Tensor | None) -> tuple[Tensor | None, Tensor | None]:
+    if not exists(t_k):
+        return None, None
+    tk_f = t_k.float()
+    alpha = (inv_rms / float(k_norm.shape[-1])) * (tk_f * k_norm).sum(dim = -1)
+    t_k_norm = rearrange(inv_rms, 'b h n -> b h n 1') * tk_f - rearrange(alpha, 'b h n -> b h n 1') * k_norm
+    return t_k_norm.contiguous(), alpha.contiguous()
+
+def bias_to_4d(attn_bias: Tensor | None) -> Tensor | None:
+    if not exists(attn_bias):
+        return None
+    bf = attn_bias.float()
+    if bf.ndim == 2:
+        return rearrange(bf, 'i j -> 1 1 i j')
+    if bf.ndim == 3:
+        return rearrange(bf, 'h i j -> 1 h i j')
+    return bf
+
+def prep_sink_eff(sink_logits: Tensor | None, has_cog: bool, cog_mask_4d: Tensor | None) -> Tensor | None:
+    if not exists(sink_logits):
+        return None
+    sf = sink_logits.float()
+    s4 = rearrange(sf, 'h -> 1 h 1 1') if sf.ndim == 1 else rearrange(sf, 'b h i -> b h i 1')
+    return split_cog_sign_mag(s4, cog_mask_4d)[1] if has_cog else s4
+
+def tile_valid_mask(
+    q_start: int, q_end: int, k_start: int, k_end: int,
+    q_len: int, k_len: int, causal: bool, window_size: int,
+    mask_u8: Tensor | None, is_full_mask: bool, device: torch.device
+) -> Tensor | None:
+    causal_offset = k_len - q_len
+    qi = torch.arange(q_start, q_end, device = device)
+    kj = torch.arange(k_start, k_end, device = device)
+    dist = einx.subtract('i, j -> 1 1 i j', qi + causal_offset, kj)
+
+    valid = None
+    if causal:
+        valid = dist >= 0
+    if window_size > 0:
+        w = dist < window_size
+        valid = w if not exists(valid) else (valid & w)
+
+    if exists(mask_u8):
+        if is_full_mask:
+            q_sl = slice(q_start, q_end) if mask_u8.shape[2] > 1 else slice(None)
+            m_tile = mask_u8[:, :, q_sl, k_start:k_end] != 0
+        else:
+            m_tile = rearrange(mask_u8[:, k_start:k_end] != 0, 'b j -> b 1 1 j')
+        valid = m_tile if not exists(valid) else (valid & m_tile)
+
+    return valid
+
+def online_softmax_init(
+    sink_eff: Tensor | None, batch: int, heads: int, q_start: int, q_end: int, device: torch.device
+) -> tuple[Tensor, Tensor]:
+    ql = q_end - q_start
+    if exists(sink_eff):
+        s_slice = sink_eff[:, :, q_start:q_end] if sink_eff.shape[2] > 1 else sink_eff.expand(batch, heads, ql, 1)
+        with raw_kernel_context():
+            m_val = unwrap_primal(s_slice).clone()
+            is_neg_inf = torch.isneginf(m_val)
+            m_safe = torch.where(is_neg_inf, 0.0, m_val)
+        l_val = torch.where(is_neg_inf, 0.0, torch.exp(s_slice - m_safe))
+        return m_val, l_val
+    return (
+        torch.full((batch, heads, ql, 1), float('-inf'), device = device, dtype = torch.float32),
+        torch.zeros((batch, heads, ql, 1), device = device, dtype = torch.float32)
+    )
+
+def online_softmax_step(
+    sim_mag: Tensor, valid: Tensor | None, m_val: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
+    if exists(valid):
+        sim_mag = sim_mag.masked_fill(~valid, float('-inf'))
+    with raw_kernel_context():
+        tile_max = unwrap_primal(sim_mag).amax(dim = -1, keepdim = True)
+        new_m = torch.maximum(m_val, tile_max)
+        new_m_safe = torch.where(torch.isneginf(new_m), 0.0, new_m)
+        alpha = torch.where(torch.isneginf(m_val), 0.0, torch.exp(m_val - new_m_safe))
+    p = torch.exp(sim_mag - new_m_safe)
+    if exists(valid):
+        p = p.masked_fill(~valid, 0.0)
+    return p, alpha, new_m
+
+def eval_tiled_raw_score(
+    q_c: Tensor, k_c: Tensor,
+    score_mode: int, curv_val: Tensor | float
+) -> Tensor:
+    dot = einsum(q_c, k_c, 'b h i d, b h j d -> b h i j')
+    if score_mode == SCORE_MODE_DOT:
+        return dot
+
+    q_sq = reduce(q_c.square(), 'b h i d -> b h i 1', 'sum')
+    k_sq = reduce(k_c.square(), 'b h j d -> b h 1 j', 'sum')
+
+    if score_mode == SCORE_MODE_EUCLIDEAN:
+        return 2.0 * dot - q_sq - k_sq
+
+    if score_mode == SCORE_MODE_ANTIPODAL_EUCLIDEAN:
+        sum_sq = q_sq + k_sq
+        two_dot = 2.0 * dot
+        dp = ((sum_sq + two_dot).clamp(min = 0.0) + ANTIPODAL_EPS).sqrt()
+        dm = ((sum_sq - two_dot).clamp(min = 0.0) + ANTIPODAL_EPS).sqrt()
+        return dp - dm
+
+    from x_transformers.spaces import lorentz_sq_to_geodesic, minkowski_hyp_term
+
+    if torch.is_tensor(curv_val):
+        c = rearrange(curv_val.float(), '... -> (...)')
+        c = rearrange(c, 'h -> 1 h 1 1') if c.numel() > 1 else rearrange(c, '1 -> 1 1 1 1')
+    else:
+        c = float(curv_val)
+
+    hyp = minkowski_hyp_term(q_sq, k_sq, c)
+    if score_mode == SCORE_MODE_MINKOWSKI:
+        return dot - hyp
+
+    sm = (2.0 * (hyp - dot)).clamp(min = 0.0) + ANTIPODAL_EPS
+    gm = lorentz_sq_to_geodesic(sm, c)
+    if score_mode == SCORE_MODE_MINKOWSKI_GEOD:
+        return -gm
+
+    sp = (2.0 * (hyp + dot)).clamp(min = 0.0) + ANTIPODAL_EPS
+    return lorentz_sq_to_geodesic(sp, c) - gm
+
+def flash_tiled_forward(
+    q: Tensor, k: Tensor, v: Tensor,
+    *,
+    attn_bias: Tensor | None = None,
+    sink_logits: Tensor | None = None,
+    polar_bias: Tensor | None = None,
+    polar_inter_bias: Tensor | None = None,
+    rel_w: Tensor | None = None,
+    rel_bank: Tensor | None = None,
+    curv_in: Tensor | None = None,
+    mask_u8: Tensor | None = None,
+    is_full_mask: bool = False,
+    causal: bool = False,
+    scale: float = 1.0,
+    softclamp_value: float = 0.0,
+    window_size: int = 0,
+    gqa_mod_layout: bool = True,
+    pos: PreparedPosEmb,
+    pos_tensors: tuple[Tensor | None, ...],
+    score: PreparedScoreMode,
+    cog_mode: int,
+    cog_mask_bool: Tensor | None,
+    dropout_tile_fn: Callable[[int, int, int, int], Tensor] | None = None,
+    grad_masks: tuple = (None, None, None, None),
+    q_bucket: int = 64,
+    k_bucket: int = 64
+) -> Tensor:
+    from x_transformers.attend.grad_mask import (
+        has_any_grad_mask, materialize_grad_masks,
+        modulate_v_out, scale_grad, slice_grad_mask_4d
+    )
+
+    out_dtype = q.dtype
+    batch, heads, q_len, _ = shape(q, 'b h n d')
+    k_len, dim_v, device = k.shape[-2], v.shape[-1], q.device
+    causal_offset = k_len - q_len
+
+    has_gm = has_any_grad_mask(*grad_masks)
+    gm_q_4d = gm_k_4d = gm_v_4d = gm_b_4d = None
+    if has_gm:
+        gm_q_4d, gm_k_4d, gm_v_4d, gm_b_4d = materialize_grad_masks(grad_masks, batch, heads, q_len, k_len, device, torch.float32)
+
+    has_pope_bias_ad = (exists(polar_bias) and polar_bias.requires_grad) or (exists(polar_inter_bias) and polar_inter_bias.requires_grad)
+    split_pope_ad = has_gm and has_pope_bias_ad and (gm_q_4d is not gm_b_4d)
+    tiled = prepare_tiled_qk_pos(q, k, polar_bias, polar_inter_bias, pos, pos_tensors, heads, gqa_mod_layout)
+    tiled_det_pb = prepare_tiled_qk_pos(q, k, detach_optional(polar_bias), detach_optional(polar_inter_bias), pos, pos_tensors, heads, gqa_mod_layout) if split_pope_ad else None
+    tiled_pb_only = prepare_tiled_qk_pos(q.detach(), k.detach(), polar_bias, polar_inter_bias, pos, pos_tensors, heads, gqa_mod_layout) if split_pope_ad else None
+    v_f = expand_kv_heads_gqa(v.float(), heads, gqa_mod_layout)
+    bias_4d = bias_to_4d(attn_bias)
+
+    curv_val = curv_in if exists(curv_in) else score.curv_scalar
+    has_cog = cog_mode != COG_MODE_NONE
+    cog_mask_4d = rearrange(cog_mask_bool, 'h -> 1 h 1 1') if cog_mode == COG_MODE_PER_HEAD else None
+    sink_eff = prep_sink_eff(sink_logits, has_cog, cog_mask_4d)
+
+    out_chunks = []
+    for q_start in range(0, q_len, q_bucket):
+        q_end = min(q_len, q_start + q_bucket)
+        m_val, l_val = online_softmax_init(sink_eff, batch, heads, q_start, q_end, device)
+        acc = torch.zeros((batch, heads, q_end - q_start, dim_v), device = device, dtype = torch.float32)
+
+        k_lo = max(0, q_start + causal_offset - window_size + 1) if window_size > 0 else 0
+        k_hi = min(k_len, q_end - 1 + causal_offset + 1) if causal else k_len
+
+        for k_start in range(k_lo, k_hi, k_bucket):
+            k_end = min(k_hi, k_start + k_bucket)
+            mq_t = slice_grad_mask_4d(gm_q_4d, q_start, q_end, k_start, k_end) if has_gm else None
+            mk_t = slice_grad_mask_4d(gm_k_4d, q_start, q_end, k_start, k_end) if has_gm else None
+            mv_t = slice_grad_mask_4d(gm_v_4d, q_start, q_end, k_start, k_end) if has_gm else None
+            mb_t = slice_grad_mask_4d(gm_b_4d, q_start, q_end, k_start, k_end) if has_gm else None
+
+            def _tile_sim(src_tiled, q_det: bool, k_det: bool, curv_v):
+                if src_tiled.is_dual:
+                    qi_c = src_tiled.q_intra[:, :, q_start:q_end]
+                    qe_c = src_tiled.q_inter[:, :, q_start:q_end]
+                    ki_c = src_tiled.k_intra[:, :, k_start:k_end]
+                    ke_c = src_tiled.k_inter[:, :, k_start:k_end]
+                    if q_det:
+                        qi_c, qe_c = qi_c.detach(), qe_c.detach()
+                    if k_det:
+                        ki_c, ke_c = ki_c.detach(), ke_c.detach()
+                    sim_intra = eval_tiled_raw_score(qi_c, ki_c, score.score_mode, curv_v)
+                    sim_inter = eval_tiled_raw_score(qe_c, ke_c, score.score_mode, curv_v)
+                    q_spans, k_spans = src_tiled.q_span_ids[:, q_start:q_end], src_tiled.k_span_ids[:, k_start:k_end]
+                    span_b = max(size(q_spans, '[b] i'), size(k_spans, '[b] j'))
+                    q_spans, k_spans = match_batch(q_spans, span_b), match_batch(k_spans, span_b)
+                    same_span = einx.equal('b i, b j -> b 1 i j', q_spans, k_spans) & rearrange(q_spans >= 0, 'b i -> b 1 i 1')
+                    s_out = torch.where(same_span, sim_intra, sim_inter) * scale
+                else:
+                    q_c = src_tiled.q_f[:, :, q_start:q_end]
+                    k_c = src_tiled.k_f[:, :, k_start:k_end]
+                    if q_det:
+                        q_c = q_c.detach()
+                    if k_det:
+                        k_c = k_c.detach()
+                    s_out = eval_tiled_raw_score(q_c, k_c, score.score_mode, curv_v) * scale
+                if pos.has_qk_pos_cutoff:
+                    q_idx_l = torch.arange(q_start, q_end, device = device)
+                    k_idx_l = torch.arange(k_start, k_end, device = device)
+                    rel_d_l = einx.subtract('i, j -> i j', q_idx_l + causal_offset, k_idx_l)
+                    in_pos_w = rearrange(rel_d_l <= pos.pos_max_past, 'i j -> 1 1 i j')
+                    qt_c = src_tiled.q_tail[:, :, q_start:q_end]
+                    kt_c = src_tiled.k_tail[:, :, k_start:k_end]
+                    if q_det:
+                        qt_c = qt_c.detach()
+                    if k_det:
+                        kt_c = kt_c.detach()
+                    s_tail = eval_tiled_raw_score(qt_c, kt_c, score.score_mode, curv_v) * scale
+                    s_out = torch.where(in_pos_w, s_out, s_tail)
+                return s_out
+
+            if not has_gm:
+                sim = _tile_sim(tiled, False, False, curv_val)
+            elif (mq_t is mk_t) and (not (torch.is_tensor(curv_val) and curv_val.requires_grad) or mq_t is mb_t) and not split_pope_ad:
+                sim = scale_grad(_tile_sim(tiled, False, False, curv_val), mq_t)
+            else:
+                curv_d = curv_val.detach() if torch.is_tensor(curv_val) else curv_val
+                sim = _tile_sim(tiled, True, True, curv_d)
+                branches = [
+                    (_tile_sim(default(tiled_det_pb, tiled), False, True, curv_d), mq_t),
+                    (_tile_sim(tiled, True, False, curv_d), mk_t),
+                ]
+                if split_pope_ad:
+                    branches.append((_tile_sim(tiled_pb_only, False, True, curv_d), mb_t))
+                if torch.is_tensor(curv_val) and curv_val.requires_grad:
+                    branches.append((_tile_sim(tiled, True, True, curv_val), mb_t))
+                for s_br, m_br in branches:
+                    sim = sim + (scale_grad(s_br, m_br) - s_br.detach())
+
+            if exists(bias_4d):
+                q_sl = slice(q_start, q_end) if bias_4d.shape[2] > 1 else slice(None)
+                sim = sim + scale_grad(bias_4d[:, :, q_sl, k_start:k_end], mb_t)
+
+            if pos.has_rel_proj and exists(rel_w) and exists(rel_bank):
+                q_idx = torch.arange(q_start, q_end, device = device)
+                k_idx = torch.arange(k_start, k_end, device = device)
+                rel_dist = einx.subtract('i, j -> i j', q_idx + causal_offset, k_idx)
+                rel_valid = (rearrange(k_idx, 'j -> 1 j') >= pos.prefix_kv) & (rel_dist >= 0) & (rel_dist < pos.rel_max_dist)
+                if pos.has_pos_cutoff:
+                    rel_valid = rel_valid & (rel_dist <= pos.pos_max_past)
+                curves = einsum(rel_w[:, :, q_start:q_end].float(), rel_bank.float(), 'b h i r, r d -> b h i d')
+                dist_idx = repeat(rel_dist.clamp(0, pos.rel_max_dist - 1), 'i j -> b h i j', b = batch, h = heads)
+                rel_b = curves.gather(-1, dist_idx).masked_fill(rearrange(~rel_valid, 'i j -> 1 1 i j'), 0.0)
+                sim = sim + scale_grad(rel_b, mb_t)
+
+            if softclamp_value > 0.:
+                sim = torch.tanh(sim / softclamp_value) * softclamp_value
+
+            sim_sign, sim_mag = split_cog_sign_mag(sim, cog_mask_4d) if has_cog else (None, sim)
+            valid = tile_valid_mask(q_start, q_end, k_start, k_end, q_len, k_len, causal, window_size, mask_u8, is_full_mask, device)
+            p, alpha, m_val = online_softmax_step(sim_mag, valid, m_val)
+
+            l_val = l_val * alpha + p.sum(dim = -1, keepdim = True)
+            p_eff = (p * sim_sign) if has_cog else p
+            if exists(dropout_tile_fn):
+                p_eff = p_eff * dropout_tile_fn(q_start, q_end, k_start, k_end)
+            acc = acc * alpha + modulate_v_out(p_eff, v_f[:, :, k_start:k_end], mv_t, 'bhij,bhjd->bhid')
+
+        out_chunks.append((acc / torch.where(l_val == 0.0, 1.0, l_val)).to(out_dtype))
+
+    return torch.cat(out_chunks, dim = -2)
+
+def talking_heads_tiled_forward(
+    q: Tensor, k: Tensor, v: Tensor,
+    *,
+    attn_bias: Tensor | None = None,
+    sink_logits: Tensor | None = None,
+    pre_w: Tensor | None = None,
+    post_w: Tensor | None = None,
+    ps_w: Tensor | None = None,
+    curv_in: Tensor | None = None,
+    mask_u8: Tensor | None = None,
+    is_full_mask: bool = False,
+    causal: bool = False,
+    scale: float = 1.0,
+    softclamp_value: float = 0.0,
+    window_size: int = 0,
+    gqa_mod_layout: bool = True,
+    score: PreparedScoreMode,
+    cog_mode: int,
+    cog_mask_bool: Tensor | None,
+    dropout_tile_fn: Callable[[int, int, int, int], Tensor] | None = None,
+    grad_masks: tuple = (None, None, None, None),
+    q_bucket: int = 32,
+    k_bucket: int = 64
+) -> Tensor:
+    from x_transformers.attend.grad_mask import (
+        has_any_grad_mask, materialize_grad_masks, modulate_sim_grad,
+        modulate_v_out, scale_grad, slice_grad_mask_4d
+    )
+
+    out_dtype = q.dtype
+    batch, heads, q_len, _ = shape(q, 'b h n d')
+    k_len, dim_v, device = k.shape[-2], v.shape[-1], q.device
+    causal_offset = k_len - q_len
+
+    has_gm = has_any_grad_mask(*grad_masks)
+    gm_q_4d = gm_k_4d = gm_v_4d = gm_b_4d = None
+    if has_gm:
+        gm_q_4d, gm_k_4d, gm_v_4d, gm_b_4d = materialize_grad_masks(grad_masks, batch, heads, q_len, k_len, device, torch.float32)
+
+    q_f = q.float()
+    k_f = expand_kv_heads_gqa(k.float(), heads, gqa_mod_layout)
+    v_f = expand_kv_heads_gqa(v.float(), heads, gqa_mod_layout)
+    bias_4d = bias_to_4d(attn_bias)
+
+    curv_val = curv_in if exists(curv_in) else score.curv_scalar
+    has_cog = cog_mode != COG_MODE_NONE
+    cog_mask_4d = rearrange(cog_mask_bool, 'h -> 1 h 1 1') if cog_mode == COG_MODE_PER_HEAD else None
+    sink_eff = prep_sink_eff(sink_logits, has_cog, cog_mask_4d)
+
+    def norm_w(w: Tensor | None) -> Tensor | None:
+        return (rearrange(w, 'h1 h2 1 1 -> h1 h2') if w.ndim == 4 else w).float() if exists(w) else None
+
+    pre_m, post_m, ps_m = norm_w(pre_w), norm_w(post_w), norm_w(ps_w)
+
+    def score_tile(qc: Tensor, kc: Tensor, q_start: int, q_end: int, k_start: int, k_end: int):
+        mq_t = slice_grad_mask_4d(gm_q_4d, q_start, q_end, k_start, k_end) if has_gm else None
+        mk_t = slice_grad_mask_4d(gm_k_4d, q_start, q_end, k_start, k_end) if has_gm else None
+        mb_t = slice_grad_mask_4d(gm_b_4d, q_start, q_end, k_start, k_end) if has_gm else None
+        raw_sim = modulate_sim_grad(
+            lambda qi, ki, ps: eval_tiled_raw_score(qi, ki, score.score_mode, ps[0]) * scale,
+            qc, kc, params = (curv_val,), m_q = mq_t, m_k = mk_t, m_bias = mb_t
+        )
+        ps_scale = einsum(raw_sim, ps_m, 'b h i j, o h -> b o i j') if exists(ps_m) else None
+        sim = einsum(raw_sim, pre_m, 'b h i j, o h -> b o i j') if exists(pre_m) else raw_sim
+        if exists(bias_4d):
+            q_sl = slice(q_start, q_end) if bias_4d.shape[2] > 1 else slice(None)
+            sim = sim + scale_grad(bias_4d[:, :, q_sl, k_start:k_end], mb_t)
+        if softclamp_value > 0.:
+            sim = torch.tanh(sim / softclamp_value) * softclamp_value
+        sim_sign, sim_mag = split_cog_sign_mag(sim, cog_mask_4d) if has_cog else (None, sim)
+        return sim_mag, sim_sign, ps_scale
+
+    out_chunks = []
+    for q_start in range(0, q_len, q_bucket):
+        q_end = min(q_len, q_start + q_bucket)
+        qc = q_f[:, :, q_start:q_end]
+        k_lo = max(0, q_start + causal_offset - window_size + 1) if window_size > 0 else 0
+        k_hi = min(k_len, q_end - 1 + causal_offset + 1) if causal else k_len
+
+        m_val, l_val = online_softmax_init(sink_eff, batch, heads, q_start, q_end, device)
+        for k_start in range(k_lo, k_hi, k_bucket):
+            k_end = min(k_hi, k_start + k_bucket)
+            sim_mag, _, _ = score_tile(qc, k_f[:, :, k_start:k_end], q_start, q_end, k_start, k_end)
+            valid = tile_valid_mask(q_start, q_end, k_start, k_end, q_len, k_len, causal, window_size, mask_u8, is_full_mask, device)
+            p, alpha, m_val = online_softmax_step(sim_mag, valid, m_val)
+            l_val = l_val * alpha + p.sum(dim = -1, keepdim = True)
+
+        empty = l_val == 0.0
+        lse = m_val + torch.where(empty, 0.0, torch.where(empty, 1.0, l_val).log())
+        lse_safe = torch.where(torch.isneginf(lse), 0.0, lse)
+
+        acc = torch.zeros((batch, heads, q_end - q_start, dim_v), device = device, dtype = torch.float32)
+        for k_start in range(k_lo, k_hi, k_bucket):
+            k_end = min(k_hi, k_start + k_bucket)
+            mv_t = slice_grad_mask_4d(gm_v_4d, q_start, q_end, k_start, k_end) if has_gm else None
+            sim_mag, sim_sign, ps_scale = score_tile(qc, k_f[:, :, k_start:k_end], q_start, q_end, k_start, k_end)
+            valid = tile_valid_mask(q_start, q_end, k_start, k_end, q_len, k_len, causal, window_size, mask_u8, is_full_mask, device)
+            if exists(valid):
+                sim_mag = sim_mag.masked_fill(~valid, float('-inf'))
+            p = torch.exp(sim_mag - lse_safe)
+            if exists(valid):
+                p = p.masked_fill(~valid, 0.0)
+            if has_cog:
+                p = p * sim_sign
+            if exists(dropout_tile_fn):
+                p = p * dropout_tile_fn(q_start, q_end, k_start, k_end)
+            if exists(post_m):
+                p = einsum(p, post_m, 'b h i j, o h -> b o i j')
+            if exists(ps_scale):
+                p = p * ps_scale
+            acc = acc + modulate_v_out(p, v_f[:, :, k_start:k_end], mv_t, 'bhij,bhjd->bhid')
+
+        out_chunks.append(acc.to(out_dtype))
+
+    return torch.cat(out_chunks, dim = -2)
+
+def ld_eval_tile(
+    qc: Tensor,
+    kc: Tensor,
+    w_flat: Tensor,
+    b_flat: Tensor,
+    spec: FusableMLPSpec,
+    rest_layout: tuple[tuple[int, int, int, int, int], ...]
+) -> Tensor:
+    from x_transformers.attend.learned_distance_mlp import ACTIVATION_ID_TO_FN
+
+    h_mlp = w_flat.shape[0]
+    wf = w_flat.float()
+    bf = b_flat.float()
+    h = ACTIVATION_ID_TO_FN[spec.act_ids[0]](qc.unsqueeze(-2) - kc.unsqueeze(-3))
+
+    for in_dim, out_dim, w_off, b_off, act_id in rest_layout:
+        w_slice = wf[:, w_off : w_off + in_dim * out_dim].reshape(h_mlp, in_dim, out_dim)
+        b_slice = bf[:, b_off : b_off + out_dim].reshape(h_mlp, out_dim)
+        if spec.per_head:
+            h = einsum(h, w_slice, 'b h i j m, h m o -> b h i j o') + b_slice.view(1, h_mlp, 1, 1, out_dim)
+        else:
+            h = torch.matmul(h, w_slice[0]) + b_slice[0]
+        if act_id >= 0:
+            h = ACTIVATION_ID_TO_FN[act_id](h)
+
+    return h.squeeze(-1)
+
+def ld_pairwise_chunked(
+    q_proj: Tensor,
+    k_proj: Tensor,
+    w_flat: Tensor,
+    b_flat: Tensor,
+    spec: FusableMLPSpec,
+    rest_layout: tuple[tuple[int, int, int, int, int], ...],
+    gqa_mod_layout: bool,
+    q_bucket: int = 32
+) -> Tensor:
+    batch, heads, m, _ = shape(q_proj, 'b h m c')
+    n = k_proj.shape[-2]
+    if m == 0 or n == 0:
+        return zero_output_with_grad((batch, heads, m, n), torch.float32, q_proj.device, q_proj, k_proj, w_flat, b_flat)
+
+    with torch.amp.autocast(device_type = q_proj.device.type, enabled = False):
+        sign_scale = -1.0 if spec.negate else 1.0
+        qf = q_proj.float()
+        kf = expand_kv_heads_gqa(k_proj.float(), heads, gqa_mod_layout)
+
+        chunks = []
+        for q_start in range(0, m, q_bucket):
+            q_end = min(m, q_start + q_bucket)
+            chunk = ld_eval_tile(qf[:, :, q_start:q_end], kf, w_flat, b_flat, spec, rest_layout)
+            chunks.append(chunk * sign_scale if spec.negate else chunk)
+
+        return torch.cat(chunks, dim = -2) if len(chunks) > 1 else chunks[0]
+
+def ld_flash_tiled(
+    q_proj: Tensor,
+    k_proj: Tensor,
+    v: Tensor,
+    w_flat: Tensor,
+    b_flat: Tensor,
+    sink_logits: Tensor | None,
+    attn_bias: Tensor | None,
+    rel_w: Tensor | None,
+    rel_bank: Tensor | None,
+    mask_u8: Tensor | None,
+    is_full_mask: bool,
+    causal: bool,
+    eff_scale: float,
+    softclamp_value: float,
+    window_size: int,
+    gqa_mod_layout: bool,
+    pos: PreparedPosEmb,
+    spec: FusableMLPSpec,
+    rest_layout: tuple[tuple[int, int, int, int, int], ...],
+    cog_mode: int,
+    cog_mask_bool: Tensor | None,
+    dropout_tile_fn: Callable[[int, int, int, int], Tensor] | None = None,
+    q_bucket: int = 32,
+    k_bucket: int = 32
+) -> Tensor:
+    out_dtype = q_proj.dtype
+    batch, heads, q_len, _ = shape(q_proj, 'b h n c')
+    k_len = k_proj.shape[-2]
+    dim_v = v.shape[-1]
+    device = q_proj.device
+    causal_offset = k_len - q_len
+
+    with torch.amp.autocast(device_type = device.type, enabled = False):
+        qf = q_proj.float()
+        kf = expand_kv_heads_gqa(k_proj.float(), heads, gqa_mod_layout)
+        vf = expand_kv_heads_gqa(v.float(), heads, gqa_mod_layout)
+        bias_4d = bias_to_4d(attn_bias)
+
+        has_cog = cog_mode != COG_MODE_NONE
+        cog_mask_4d = rearrange(cog_mask_bool, 'h -> 1 h 1 1') if cog_mode == COG_MODE_PER_HEAD else None
+        sink_eff = prep_sink_eff(sink_logits, has_cog, cog_mask_4d)
+
+        out_chunks = []
+        for q_start in range(0, q_len, q_bucket):
+            q_end = min(q_len, q_start + q_bucket)
+            qc = qf[:, :, q_start:q_end]
+            m_val, l_val = online_softmax_init(sink_eff, batch, heads, q_start, q_end, device)
+            acc = torch.zeros((batch, heads, q_end - q_start, dim_v), device = device, dtype = torch.float32)
+
+            k_lo = max(0, q_start + causal_offset - window_size + 1) if window_size > 0 else 0
+            k_hi = min(k_len, q_end - 1 + causal_offset + 1) if causal else k_len
+
+            for k_start in range(k_lo, k_hi, k_bucket):
+                k_end = min(k_hi, k_start + k_bucket)
+                sim = ld_eval_tile(qc, kf[:, :, k_start:k_end], w_flat, b_flat, spec, rest_layout) * eff_scale
+
+                if exists(bias_4d):
+                    q_sl = slice(q_start, q_end) if bias_4d.shape[2] > 1 else slice(None)
+                    sim = sim + bias_4d[:, :, q_sl, k_start:k_end]
+
+                if pos.has_rel_proj and exists(rel_w) and exists(rel_bank):
+                    qi = torch.arange(q_start, q_end, device = device).unsqueeze(1)
+                    kj = torch.arange(k_start, k_end, device = device).unsqueeze(0)
+                    dist = qi + causal_offset - kj
+                    r_valid = (kj >= pos.prefix_kv) & (dist >= 0) & (dist < pos.rel_max_dist)
+                    curves = einsum(rel_w[:, :, q_start:q_end].float(), rel_bank.float(), 'b h i r, r d -> b h i d')
+                    idx = repeat(dist.clamp(0, pos.rel_max_dist - 1), 'i j -> b h i j', b = batch, h = heads)
+                    sim = sim + curves.gather(-1, idx).masked_fill(~r_valid, 0.0)
+
+                if softclamp_value > 0.:
+                    sim = torch.tanh(sim / softclamp_value) * softclamp_value
+
+                sim_sign, sim_mag = split_cog_sign_mag(sim, cog_mask_4d) if has_cog else (None, sim)
+                valid = tile_valid_mask(q_start, q_end, k_start, k_end, q_len, k_len, causal, window_size, mask_u8, is_full_mask, device)
+                p, alpha, m_val = online_softmax_step(sim_mag, valid, m_val)
+
+                l_val = l_val * alpha + p.sum(dim = -1, keepdim = True)
+                p_eff = (p * sim_sign) if has_cog else p
+                if exists(dropout_tile_fn):
+                    p_eff = p_eff * dropout_tile_fn(q_start, q_end, k_start, k_end)
+                acc = acc * alpha + einsum(p_eff, vf[:, :, k_start:k_end], 'b h i j, b h j d -> b h i d')
+
+            out_chunks.append((acc / torch.where(l_val == 0.0, 1.0, l_val)).to(out_dtype))
+
+        return torch.cat(out_chunks, dim = -2)

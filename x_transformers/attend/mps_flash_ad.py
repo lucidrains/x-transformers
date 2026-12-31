@@ -5,34 +5,26 @@ from functools import lru_cache
 
 import torch
 from torch import Tensor
-import torch.nn.functional as F
-import einx
-from einops import rearrange, reduce, repeat, einsum
+from einops import rearrange
 from torch_einops_utils.shape import shape, size, exists, default, divisible_by
 
 from x_transformers.attend.flash_utils import (
-    ANTIPODAL_EPS,
-    COG_MODE_NONE,
-    COG_MODE_PER_HEAD,
     LOG2E,
     PreparedPosEmb,
     PreparedScoreMode,
-    SCORE_MODE_ANTIPODAL_EUCLIDEAN,
     SCORE_MODE_DOT,
     SCORE_MODE_EUCLIDEAN,
-    SCORE_MODE_MINKOWSKI,
-    SCORE_MODE_MINKOWSKI_GEOD,
     ceil_div,
     compute_sink_hvp,
     compute_sink_mu,
     dummy_buffers,
-    expand_kv_heads_gqa,
+    flash_tiled_forward,
     pos_emb_buffers,
-    prepare_tiled_qk_pos,
     raw_kernel_context,
     restore_grad,
+    rmsnorm_jvp,
     round_up_multiple,
-    split_cog_sign_mag,
+    talking_heads_tiled_forward,
     unwrap_optional_primal,
     unwrap_primal,
 )
@@ -63,6 +55,10 @@ def can_use_mps_flash_ad_kernel(spec) -> bool:
         and not spec.has_dual_rotary
         and not spec.has_dual_pope
         and not spec.has_pos_cutoff
+        and spec.gm_q_mode == 0
+        and spec.gm_k_mode == 0
+        and spec.gm_v_mode == 0
+        and spec.gm_bias_mode == 0
     )
 
 def select_flash_ad_tile(dim_qk_pad: int, dim_v_pad: int) -> tuple[int, int]:
@@ -72,7 +68,7 @@ def select_flash_ad_tile(dim_qk_pad: int, dim_v_pad: int) -> tuple[int, int]:
     return 2, 8
 
 def build_flash_ad_metal_source(spec, dim_qk_pad: int, dim_v_pad: int, nsg: int, bi: int) -> str:
-    from x_transformers.attend.mps_flash import build_flash_common_msl, msl_bool
+    from x_transformers.attend.mps_flash import build_flash_common_msl
 
     extra_defs = '\n'.join((
         f'constant constexpr uint AD_NSG = {nsg}, AD_TG = {nsg * 32}, AD_BO = {nsg * 8}, AD_BI = {bi}, AD_BT = {bi // 8}, AD_SS = {bi + 4};',
@@ -290,7 +286,8 @@ kernel void flash_jvp(
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
     const uint N_q = (uint)dims.x, N_k = (uint)dims.y, H_q = (uint)dims.z, H_kv = (uint)dims.w;
-    const uint window_size = (uint)mask_cfg.x, mask_sb = (uint)mask_cfg.y, mask_sh = (uint)mask_cfg.z, mask_sq = (uint)mask_cfg.w;
+    const uint window_size = (uint)mask_cfg.x;
+    const ulong mask_sb = mask_cfg.y, mask_sh = mask_cfg.z, mask_sq = mask_cfg.w;
     const uint rel_max_dist = (uint)aux_cfg.x, prefix_kv = (uint)aux_cfg.y, t_flags = (uint)aux_cfg.z;
     const float scale = f_cfg.x, softclamp = f_cfg.y;
     const float inv_softclamp = HAS_SOFTCLAMP ? (1.0f / softclamp) : 0.0f;
@@ -478,7 +475,8 @@ kernel void flash_bwd2_dq(
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
     const uint N_q = (uint)dims.x, N_k = (uint)dims.y, H_q = (uint)dims.z, H_kv = (uint)dims.w;
-    const uint window_size = (uint)mask_cfg.x, mask_sb = (uint)mask_cfg.y, mask_sh = (uint)mask_cfg.z, mask_sq = (uint)mask_cfg.w;
+    const uint window_size = (uint)mask_cfg.x;
+    const ulong mask_sb = mask_cfg.y, mask_sh = mask_cfg.z, mask_sq = mask_cfg.w;
     const uint rel_max_dist = (uint)aux_cfg.x, prefix_kv = (uint)aux_cfg.y, flags = (uint)aux_cfg.z;
     const float scale = f_cfg.x, softclamp = f_cfg.y;
     const float inv_softclamp = HAS_SOFTCLAMP ? (1.0f / softclamp) : 0.0f;
@@ -707,7 +705,8 @@ kernel void flash_bwd2_dv(
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
     const uint N_q = (uint)dims.x, N_k = (uint)dims.y, H_q = (uint)dims.z, H_kv = (uint)dims.w;
-    const uint window_size = (uint)mask_cfg.x, mask_sb = (uint)mask_cfg.y, mask_sh = (uint)mask_cfg.z, mask_sq = (uint)mask_cfg.w;
+    const uint window_size = (uint)mask_cfg.x;
+    const ulong mask_sb = mask_cfg.y, mask_sh = mask_cfg.z, mask_sq = mask_cfg.w;
     const uint rel_max_dist = (uint)aux_cfg.x, prefix_kv = (uint)aux_cfg.y, flags = (uint)aux_cfg.z;
     const float scale = f_cfg.x, softclamp = f_cfg.y;
     const float inv_softclamp = HAS_SOFTCLAMP ? (1.0f / softclamp) : 0.0f;
@@ -860,7 +859,8 @@ kernel void flash_bwd2_dk(
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
     const uint N_q = (uint)dims.x, N_k = (uint)dims.y, H_q = (uint)dims.z, H_kv = (uint)dims.w;
-    const uint window_size = (uint)mask_cfg.x, mask_sb = (uint)mask_cfg.y, mask_sh = (uint)mask_cfg.z, mask_sq = (uint)mask_cfg.w;
+    const uint window_size = (uint)mask_cfg.x;
+    const ulong mask_sb = mask_cfg.y, mask_sh = mask_cfg.z, mask_sq = mask_cfg.w;
     const uint rel_max_dist = (uint)aux_cfg.x, prefix_kv = (uint)aux_cfg.y, flags = (uint)aux_cfg.z;
     const float scale = f_cfg.x, softclamp = f_cfg.y;
     const float inv_softclamp = HAS_SOFTCLAMP ? (1.0f / softclamp) : 0.0f;
@@ -1265,105 +1265,7 @@ def launch_mps_flash_hvp(
 
         return grad_q, grad_k, grad_v, grad_sink, grad_rel_w, grad_rel_bank
 
-# O(N)-memory tiled differentiable PyTorch fallback for exotic Flash modes (PoPE, Minkowski, Antipodal)
-# and for Talking Heads on MPS.
-
-def _eval_tiled_raw_score(
-    q_c: Tensor, k_c: Tensor,
-    score_mode: int, curv_val: Tensor | float
-) -> Tensor:
-    dot = einsum(q_c, k_c, 'b h i d, b h j d -> b h i j')
-    if score_mode == SCORE_MODE_DOT:
-        return dot
-
-    q_sq = reduce(q_c.square(), 'b h i d -> b h i 1', 'sum')
-    k_sq = reduce(k_c.square(), 'b h j d -> b h 1 j', 'sum')
-
-    if score_mode == SCORE_MODE_EUCLIDEAN:
-        return 2.0 * dot - q_sq - k_sq
-
-    if score_mode == SCORE_MODE_ANTIPODAL_EUCLIDEAN:
-        sum_sq = q_sq + k_sq
-        two_dot = 2.0 * dot
-        dp = ((sum_sq + two_dot).clamp(min = 0.0) + ANTIPODAL_EPS).sqrt()
-        dm = ((sum_sq - two_dot).clamp(min = 0.0) + ANTIPODAL_EPS).sqrt()
-        return dp - dm
-
-    from x_transformers.spaces import lorentz_sq_to_geodesic, minkowski_hyp_term
-
-    if torch.is_tensor(curv_val):
-        c = rearrange(curv_val.float(), '... -> (...)')
-        c = rearrange(c, 'h -> 1 h 1 1') if c.numel() > 1 else rearrange(c, '1 -> 1 1 1 1')
-    else:
-        c = float(curv_val)
-
-    hyp = minkowski_hyp_term(q_sq, k_sq, c)
-    if score_mode == SCORE_MODE_MINKOWSKI:
-        return dot - hyp
-
-    sm = (2.0 * (hyp - dot)).clamp(min = 0.0) + ANTIPODAL_EPS
-    gm = lorentz_sq_to_geodesic(sm, c)
-    if score_mode == SCORE_MODE_MINKOWSKI_GEOD:
-        return -gm
-
-    sp = (2.0 * (hyp + dot)).clamp(min = 0.0) + ANTIPODAL_EPS
-    return lorentz_sq_to_geodesic(sp, c) - gm
-
-def _tile_valid_mask(
-    q_start: int, q_end: int, k_start: int, k_end: int,
-    q_len: int, k_len: int, causal: bool, window_size: int,
-    mask_u8: Tensor | None, is_full_mask: bool, device: torch.device
-) -> Tensor | None:
-    causal_offset = k_len - q_len
-    qi = torch.arange(q_start, q_end, device = device)
-    kj = torch.arange(k_start, k_end, device = device)
-    dist = einx.subtract('i, j -> 1 1 i j', qi + causal_offset, kj)
-
-    valid = None
-    if causal:
-        valid = dist >= 0
-    if window_size > 0:
-        w = dist < window_size
-        valid = w if not exists(valid) else (valid & w)
-
-    if exists(mask_u8):
-        if is_full_mask:
-            q_sl = slice(q_start, q_end) if mask_u8.shape[2] > 1 else slice(None)
-            m_tile = mask_u8[:, :, q_sl, k_start:k_end] != 0
-        else:
-            m_tile = rearrange(mask_u8[:, k_start:k_end] != 0, 'b j -> b 1 1 j')
-        valid = m_tile if not exists(valid) else (valid & m_tile)
-
-    return valid
-
-def _mps_online_softmax_init(
-    sink_eff: Tensor | None, batch: int, heads: int, q_start: int, q_end: int, device: torch.device
-) -> tuple[Tensor, Tensor]:
-    ql = q_end - q_start
-    if exists(sink_eff):
-        s_slice = sink_eff[:, :, q_start:q_end] if sink_eff.shape[2] > 1 else sink_eff.expand(batch, heads, ql, 1)
-        with raw_kernel_context():
-            m_val = unwrap_primal(s_slice).clone()
-        return m_val, torch.exp(s_slice - m_val)
-    return (
-        torch.full((batch, heads, ql, 1), float('-inf'), device = device, dtype = torch.float32),
-        torch.zeros((batch, heads, ql, 1), device = device, dtype = torch.float32)
-    )
-
-def _mps_online_softmax_step(
-    sim_mag: Tensor, valid: Tensor | None, m_val: Tensor
-) -> tuple[Tensor, Tensor, Tensor]:
-    if exists(valid):
-        sim_mag = sim_mag.masked_fill(~valid, float('-inf'))
-    with raw_kernel_context():
-        tile_max = unwrap_primal(sim_mag).amax(dim = -1, keepdim = True)
-        new_m = torch.maximum(m_val, tile_max)
-        new_m_safe = torch.where(torch.isneginf(new_m), 0.0, new_m)
-        alpha = torch.where(torch.isneginf(m_val), 0.0, torch.exp(m_val - new_m_safe))
-    p = torch.exp(sim_mag - new_m_safe)
-    if exists(valid):
-        p = p.masked_fill(~valid, 0.0)
-    return p, alpha, new_m
+# O(N)-memory tiled differentiable PyTorch fallback for exotic Flash modes & Talking Heads on MPS.
 
 def mps_flash_tiled_forward(
     q: Tensor, k: Tensor, v: Tensor,
@@ -1373,79 +1275,20 @@ def mps_flash_tiled_forward(
     causal: bool, scale: float, softclamp_value: float, window_size: int, gqa_mod_layout: bool,
     pos: PreparedPosEmb, pos_tensors: tuple[Tensor | None, ...],
     score: PreparedScoreMode, cog_mode: int, cog_mask_bool: Tensor | None,
+    grad_masks: tuple = (None, None, None, None),
     q_bucket: int = 64, k_bucket: int = 64
 ) -> Tensor:
-    out_dtype = q.dtype
-    batch, heads, q_len, _ = shape(q, 'b h n d')
-    k_len, dim_v, device = k.shape[-2], v.shape[-1], q.device
-    causal_offset = k_len - q_len
-
-    tiled = prepare_tiled_qk_pos(q, k, polar_bias, polar_inter_bias, pos, pos_tensors, heads, gqa_mod_layout)
-    v_f = expand_kv_heads_gqa(v.float(), heads, gqa_mod_layout)
-
-    curv_val = curv_in if exists(curv_in) else score.curv_scalar
-    has_cog = cog_mode != COG_MODE_NONE
-    cog_mask_4d = rearrange(cog_mask_bool, 'h -> 1 h 1 1') if cog_mode == COG_MODE_PER_HEAD else None
-
-    sink_eff = None
-    if exists(sink_logits):
-        sf = sink_logits.float()
-        s4 = rearrange(sf, 'h -> 1 h 1 1') if sf.ndim == 1 else rearrange(sf, 'b h i -> b h i 1')
-        sink_eff = split_cog_sign_mag(s4, cog_mask_4d)[1] if has_cog else s4
-
-    out_chunks = []
-    for q_start in range(0, q_len, q_bucket):
-        q_end = min(q_len, q_start + q_bucket)
-        qc = tiled.q_f[:, :, q_start:q_end] if not tiled.is_dual else None
-        m_val, l_val = _mps_online_softmax_init(sink_eff, batch, heads, q_start, q_end, device)
-        acc = torch.zeros((batch, heads, q_end - q_start, dim_v), device = device, dtype = torch.float32)
-
-        k_lo = max(0, q_start + causal_offset - window_size + 1) if window_size > 0 else 0
-        k_hi = min(k_len, q_end - 1 + causal_offset + 1) if causal else k_len
-
-        for k_start in range(k_lo, k_hi, k_bucket):
-            k_end = min(k_hi, k_start + k_bucket)
-            if tiled.is_dual:
-                sim_intra = _eval_tiled_raw_score(tiled.q_intra[:, :, q_start:q_end], tiled.k_intra[:, :, k_start:k_end], score.score_mode, curv_val)
-                sim_inter = _eval_tiled_raw_score(tiled.q_inter[:, :, q_start:q_end], tiled.k_inter[:, :, k_start:k_end], score.score_mode, curv_val)
-                q_spans, k_spans = tiled.q_span_ids[:, q_start:q_end], tiled.k_span_ids[:, k_start:k_end]
-                same_span = einx.equal('b i, b j -> b 1 i j', q_spans, k_spans) & rearrange(q_spans >= 0, 'b i -> b 1 i 1')
-                sim = torch.where(same_span, sim_intra, sim_inter) * scale
-            else:
-                sim = _eval_tiled_raw_score(qc, tiled.k_f[:, :, k_start:k_end], score.score_mode, curv_val) * scale
-
-            if pos.has_qk_pos_cutoff or (pos.has_rel_proj and exists(rel_w) and exists(rel_bank)):
-                q_idx = torch.arange(q_start, q_end, device = device)
-                k_idx = torch.arange(k_start, k_end, device = device)
-                rel_dist = einx.subtract('i, j -> i j', q_idx + causal_offset, k_idx)
-
-            if pos.has_qk_pos_cutoff:
-                in_pos_window = rearrange(rel_dist <= pos.pos_max_past, 'i j -> 1 1 i j')
-                sim_tail = _eval_tiled_raw_score(tiled.q_tail[:, :, q_start:q_end], tiled.k_tail[:, :, k_start:k_end], score.score_mode, curv_val) * scale
-                sim = torch.where(in_pos_window, sim, sim_tail)
-
-            if pos.has_rel_proj and exists(rel_w) and exists(rel_bank):
-                rel_valid = (rearrange(k_idx, 'j -> 1 j') >= pos.prefix_kv) & (rel_dist >= 0) & (rel_dist < pos.rel_max_dist)
-                if pos.has_pos_cutoff:
-                    rel_valid = rel_valid & (rel_dist <= pos.pos_max_past)
-                curves = einsum(rel_w[:, :, q_start:q_end].float(), rel_bank.float(), 'b h i r, r d -> b h i d')
-                dist_idx = repeat(rel_dist.clamp(0, pos.rel_max_dist - 1), 'i j -> b h i j', b = batch, h = heads)
-                sim = sim + curves.gather(-1, dist_idx).masked_fill(rearrange(~rel_valid, 'i j -> 1 1 i j'), 0.0)
-
-            if softclamp_value > 0.:
-                sim = torch.tanh(sim / softclamp_value) * softclamp_value
-
-            sim_sign, sim_mag = split_cog_sign_mag(sim, cog_mask_4d) if has_cog else (None, sim)
-            valid = _tile_valid_mask(q_start, q_end, k_start, k_end, q_len, k_len, causal, window_size, mask_u8, is_full_mask, device)
-            p, alpha, m_val = _mps_online_softmax_step(sim_mag, valid, m_val)
-
-            l_val = l_val * alpha + p.sum(dim = -1, keepdim = True)
-            p_eff = (p * sim_sign) if has_cog else p
-            acc = acc * alpha + einsum(p_eff, v_f[:, :, k_start:k_end], 'b h i j, b h j d -> b h i d')
-
-        out_chunks.append((acc / torch.where(l_val == 0.0, 1.0, l_val)).to(out_dtype))
-
-    return torch.cat(out_chunks, dim = -2)
+    return flash_tiled_forward(
+        q, k, v,
+        sink_logits = sink_logits, polar_bias = polar_bias, polar_inter_bias = polar_inter_bias,
+        rel_w = rel_w, rel_bank = rel_bank, curv_in = curv_in,
+        mask_u8 = mask_u8, is_full_mask = is_full_mask,
+        causal = causal, scale = scale, softclamp_value = softclamp_value, window_size = window_size,
+        gqa_mod_layout = gqa_mod_layout, pos = pos, pos_tensors = pos_tensors,
+        score = score, cog_mode = cog_mode, cog_mask_bool = cog_mask_bool,
+        grad_masks = grad_masks,
+        q_bucket = q_bucket, k_bucket = k_bucket
+    )
 
 def mps_talking_heads_tiled_forward(
     q: Tensor, k: Tensor, v: Tensor,
@@ -1454,83 +1297,19 @@ def mps_talking_heads_tiled_forward(
     mask_u8: Tensor | None, is_full_mask: bool,
     causal: bool, scale: float, softclamp_value: float, window_size: int, gqa_mod_layout: bool,
     score: PreparedScoreMode, cog_mode: int, cog_mask_bool: Tensor | None,
+    grad_masks: tuple = (None, None, None, None),
     q_bucket: int = 32, k_bucket: int = 64
 ) -> Tensor:
-    out_dtype = q.dtype
-    batch, heads, q_len, _ = shape(q, 'b h n d')
-    k_len, dim_v, device = k.shape[-2], v.shape[-1], q.device
-    causal_offset = k_len - q_len
-
-    q_f = q.float()
-    k_f = expand_kv_heads_gqa(k.float(), heads, gqa_mod_layout)
-    v_f = expand_kv_heads_gqa(v.float(), heads, gqa_mod_layout)
-
-    curv_val = curv_in if exists(curv_in) else score.curv_scalar
-    has_cog = cog_mode != COG_MODE_NONE
-    cog_mask_4d = rearrange(cog_mask_bool, 'h -> 1 h 1 1') if cog_mode == COG_MODE_PER_HEAD else None
-
-    def norm_w(w: Tensor | None) -> Tensor | None:
-        return (rearrange(w, 'h1 h2 1 1 -> h1 h2') if w.ndim == 4 else w).float() if exists(w) else None
-
-    pre_m, post_m, ps_m = norm_w(pre_w), norm_w(post_w), norm_w(ps_w)
-
-    sink_eff = None
-    if exists(sink_logits):
-        sf = sink_logits.float()
-        s4 = rearrange(sf, 'h -> 1 h 1 1') if sf.ndim == 1 else rearrange(sf, 'b h i -> b h i 1')
-        sink_eff = split_cog_sign_mag(s4, cog_mask_4d)[1] if has_cog else s4
-
-    def score_tile(qc: Tensor, kc: Tensor):
-        raw_sim = _eval_tiled_raw_score(qc, kc, score.score_mode, curv_val) * scale
-        ps_scale = einsum(raw_sim, ps_m, 'b h i j, o h -> b o i j') if exists(ps_m) else None
-        sim = einsum(raw_sim, pre_m, 'b h i j, o h -> b o i j') if exists(pre_m) else raw_sim
-        if softclamp_value > 0.:
-            sim = torch.tanh(sim / softclamp_value) * softclamp_value
-        sim_sign, sim_mag = split_cog_sign_mag(sim, cog_mask_4d) if has_cog else (None, sim)
-        return sim_mag, sim_sign, ps_scale
-
-    out_chunks = []
-    for q_start in range(0, q_len, q_bucket):
-        q_end = min(q_len, q_start + q_bucket)
-        qc = q_f[:, :, q_start:q_end]
-        k_lo = max(0, q_start + causal_offset - window_size + 1) if window_size > 0 else 0
-        k_hi = min(k_len, q_end - 1 + causal_offset + 1) if causal else k_len
-
-        # pass 1: exact logsumexp per query row
-        m_val, l_val = _mps_online_softmax_init(sink_eff, batch, heads, q_start, q_end, device)
-        for k_start in range(k_lo, k_hi, k_bucket):
-            k_end = min(k_hi, k_start + k_bucket)
-            sim_mag, _, _ = score_tile(qc, k_f[:, :, k_start:k_end])
-            valid = _tile_valid_mask(q_start, q_end, k_start, k_end, q_len, k_len, causal, window_size, mask_u8, is_full_mask, device)
-            p, alpha, m_val = _mps_online_softmax_step(sim_mag, valid, m_val)
-            l_val = l_val * alpha + p.sum(dim = -1, keepdim = True)
-
-        empty = l_val == 0.0
-        lse = m_val + torch.where(empty, 0.0, torch.where(empty, 1.0, l_val).log())
-        lse_safe = torch.where(torch.isneginf(lse), 0.0, lse)
-
-        # pass 2: post-softmax head mixing + V accumulation
-        acc = torch.zeros((batch, heads, q_end - q_start, dim_v), device = device, dtype = torch.float32)
-        for k_start in range(k_lo, k_hi, k_bucket):
-            k_end = min(k_hi, k_start + k_bucket)
-            sim_mag, sim_sign, ps_scale = score_tile(qc, k_f[:, :, k_start:k_end])
-            valid = _tile_valid_mask(q_start, q_end, k_start, k_end, q_len, k_len, causal, window_size, mask_u8, is_full_mask, device)
-            if exists(valid):
-                sim_mag = sim_mag.masked_fill(~valid, float('-inf'))
-            p = torch.exp(sim_mag - lse_safe)
-            if exists(valid):
-                p = p.masked_fill(~valid, 0.0)
-            if has_cog:
-                p = p * sim_sign
-            if exists(post_m):
-                p = einsum(p, post_m, 'b h i j, o h -> b o i j')
-            if exists(ps_scale):
-                p = p * ps_scale
-            acc = acc + einsum(p, v_f[:, :, k_start:k_end], 'b h i j, b h j d -> b h i d')
-
-        out_chunks.append(acc.to(out_dtype))
-
-    return torch.cat(out_chunks, dim = -2)
+    return talking_heads_tiled_forward(
+        q, k, v,
+        sink_logits = sink_logits,
+        pre_w = pre_w, post_w = post_w, ps_w = ps_w, curv_in = curv_in,
+        mask_u8 = mask_u8, is_full_mask = is_full_mask,
+        causal = causal, scale = scale, softclamp_value = softclamp_value, window_size = window_size,
+        gqa_mod_layout = gqa_mod_layout, score = score, cog_mode = cog_mode, cog_mask_bool = cog_mask_bool,
+        grad_masks = grad_masks,
+        q_bucket = q_bucket, k_bucket = k_bucket
+    )
 
 # native fused Metal JVP + double-backward (HVP) kernels for MPSLucidPrecondition
 
@@ -2131,15 +1910,6 @@ def compile_lucid_ad_kernels(spec) -> LucidADKernels:
         bwd_dk_threads = bwd_dk_threads
     )
 
-def _rmsnorm_jvp(k_norm: Tensor, inv_rms: Tensor, t_k: Tensor | None) -> tuple[Tensor | None, Tensor | None]:
-    if not exists(t_k):
-        return None, None
-    dim_k = k_norm.shape[-1]
-    tk_f = t_k.float()
-    alpha = (inv_rms / float(dim_k)) * (tk_f * k_norm).sum(dim = -1)
-    t_k_norm = (inv_rms.unsqueeze(-1) * tk_f - alpha.unsqueeze(-1) * k_norm).contiguous()
-    return t_k_norm, alpha.contiguous()
-
 def launch_mps_lucid_jvp(
     k_norm: Tensor, inv_rms: Tensor, precond_f32: Tensor,
     v_saved: Tensor | None, beta_buf: Tensor, key_mask_u8: Tensor | None,
@@ -2158,7 +1928,7 @@ def launch_mps_lucid_jvp(
         mask_buf = default(key_mask_u8, dummy_u8)
         scale_log2, diag_shift_log2 = scale * LOG2E, (float(dim_k) * scale) * LOG2E
 
-        t_k_norm, alpha_k = _rmsnorm_jvp(k_norm, inv_rms, t_k)
+        t_k_norm, alpha_k = rmsnorm_jvp(k_norm, inv_rms, t_k)
         has_tk = exists(t_k_norm)
         has_tb = spec.has_beta and exists(t_beta)
         tb_f32 = t_beta.float().contiguous() if has_tb else dummy_f32

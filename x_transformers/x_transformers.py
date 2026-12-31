@@ -22,6 +22,7 @@ from torch.nn.attention.flex_attention import BlockMask
 from loguru import logger
 
 from x_transformers.attend.flash_utils import DualPolarPosEmb, DualRotaryPosEmb, has_cog_signed, is_valid_rel_pos_emb_max_past, unpack_rotary_pair, unpack_polar_pair
+from x_transformers.attend.grad_mask import GradMaskInput, has_any_grad_mask, pad_grad_masks_cols, resolve_grad_masks
 from x_transformers.attend import (
     Attend,
     Intermediates,
@@ -2924,7 +2925,8 @@ class Attention(Module):
         can_try_fuse,
         dual_rotary_pos_emb: DualRotaryPosEmb | None = None,
         dual_polar_pos_emb: DualPolarPosEmb | None = None,
-        skip_rel_proj = False
+        skip_rel_proj = False,
+        grad_mask_kwargs: dict | None = None
     ):
         rel_proj_x = self.reduce_q_res_heads(q_input) if (not skip_rel_proj and exists(self.rel_proj_pos_bias) and exists(q_input)) else None
         rel_proj_weights = self.rel_proj_pos_bias.to_distance_weights(rel_proj_x) if exists(rel_proj_x) else None
@@ -2944,7 +2946,7 @@ class Attention(Module):
             pos_emb_prefix_kv = num_prefix_kv
         )
 
-        if can_try_fuse and hasattr(self.attend, 'can_fuse_pos_emb') and self.attend.can_fuse_pos_emb(q, k, v, mask = mask, attn_bias = attn_bias, **pos_emb_kwargs):
+        if can_try_fuse and hasattr(self.attend, 'can_fuse_pos_emb') and self.attend.can_fuse_pos_emb(q, k, v, mask = mask, attn_bias = attn_bias, **(grad_mask_kwargs or {}), **pos_emb_kwargs):
             return q, k, attn_bias, pos_emb_kwargs
 
         fused_required = (
@@ -3241,6 +3243,11 @@ class Attention(Module):
         skip_self_dda = False,
         skip_self_sink = False,
         skip_self_lucid_beta = False,
+        grad_mask: GradMaskInput = None,
+        grad_mask_q: GradMaskInput = None,
+        grad_mask_k: GradMaskInput = None,
+        grad_mask_v: GradMaskInput = None,
+        grad_mask_bias: GradMaskInput = None,
     ):
         h, kv_h, device = self.heads, size(k, 'b [h] n d'), q.device
         causal = default(causal, self.causal)
@@ -3479,6 +3486,14 @@ class Attention(Module):
             and not (exists(lucid_cached_k) and exists(final_attn_mask))
         )
 
+        gm_q, gm_k, gm_v, gm_bias = resolve_grad_masks(grad_mask, grad_mask_q, grad_mask_k, grad_mask_v, grad_mask_bias)
+        if has_any_grad_mask(gm_q, gm_k, gm_v, gm_bias) and num_prefix_kv > 0:
+            gm_q, gm_k, gm_v, gm_bias = pad_grad_masks_cols((gm_q, gm_k, gm_v, gm_bias), num_prefix_kv, 1.0)
+        grad_mask_kwargs = (
+            dict(grad_mask_q = gm_q, grad_mask_k = gm_k, grad_mask_v = gm_v, grad_mask_bias = gm_bias)
+            if has_any_grad_mask(gm_q, gm_k, gm_v, gm_bias) else dict()
+        )
+
         q, k, attn_bias, attend_kwargs = self.resolve_pos_emb(
             q, k, v,
             q_input = q_input,
@@ -3492,8 +3507,10 @@ class Attention(Module):
             dual_rotary_pos_emb = dual_rotary_pos_emb,
             dual_polar_pos_emb = dual_polar_pos_emb,
             can_try_fuse = can_try_fuse,
-            skip_rel_proj = skip_self_rel_proj or exists(rel_proj_curves)
+            skip_rel_proj = skip_self_rel_proj or exists(rel_proj_curves),
+            grad_mask_kwargs = grad_mask_kwargs
         )
+        attend_kwargs.update(grad_mask_kwargs)
 
         # laser
 
@@ -3522,6 +3539,9 @@ class Attention(Module):
                 cache_pos = cache_pos,
                 key_mask = rearrange(input_mask, 'b 1 1 j -> b j') if exists(input_mask) else None
             )
+
+        if isinstance(self.attend, (HyperbolicAttend, LearnedDistanceAttend)):
+            attend_kwargs['return_intermediates'] = True
 
         out = self.attend(
             q, k, v,
@@ -3748,6 +3768,11 @@ class Attention(Module):
         flash_pack_seq_kwargs = None,
         causal = None,
         cache_pos: int | None = None,
+        grad_mask: GradMaskInput = None,
+        grad_mask_q: GradMaskInput = None,
+        grad_mask_k: GradMaskInput = None,
+        grad_mask_v: GradMaskInput = None,
+        grad_mask_bias: GradMaskInput = None,
     ):
         b, n = shape(x, '... [b] [n] d')
         has_context = exists(context)
@@ -3800,6 +3825,11 @@ class Attention(Module):
             flash_pack_seq_kwargs = flash_pack_seq_kwargs,
             causal = causal,
             cache_pos = cache_pos,
+            grad_mask = grad_mask,
+            grad_mask_q = grad_mask_q,
+            grad_mask_k = grad_mask_k,
+            grad_mask_v = grad_mask_v,
+            grad_mask_bias = grad_mask_bias,
         )
 
         out = self.project_out(
@@ -4607,7 +4637,17 @@ class AttentionLayers(Module):
         causal = None,
         transform_block_inputs: dict[int, Callable] | Callable | None = None,
         cross_attn_mask = None,
-        cross_attn_attn_mask = None
+        cross_attn_attn_mask = None,
+        grad_mask: GradMaskInput = None,
+        grad_mask_q: GradMaskInput = None,
+        grad_mask_k: GradMaskInput = None,
+        grad_mask_v: GradMaskInput = None,
+        grad_mask_bias: GradMaskInput = None,
+        cross_attn_grad_mask = None,
+        cross_attn_grad_mask_q = None,
+        cross_attn_grad_mask_k = None,
+        cross_attn_grad_mask_v = None,
+        cross_attn_grad_mask_bias = None
     ):
         assert not (self.cross_attend ^ exists(context)), 'context must be passed in if cross_attend is set to True'
         assert not (exists(condition) ^ self.need_condition), 'condition needs to be passed in if using adaptive layernorm or vice versa'
@@ -4641,6 +4681,11 @@ class AttentionLayers(Module):
 
         cross_attn_masks = expand_cross_attn_values(cross_attn_mask, 'masks')
         cross_attn_attn_masks = expand_cross_attn_values(cross_attn_attn_mask, 'attn masks')
+        cross_attn_grad_masks = expand_cross_attn_values(cross_attn_grad_mask, 'grad masks')
+        cross_attn_grad_masks_q = expand_cross_attn_values(cross_attn_grad_mask_q, 'grad masks q')
+        cross_attn_grad_masks_k = expand_cross_attn_values(cross_attn_grad_mask_k, 'grad masks k')
+        cross_attn_grad_masks_v = expand_cross_attn_values(cross_attn_grad_mask_v, 'grad masks v')
+        cross_attn_grad_masks_bias = expand_cross_attn_values(cross_attn_grad_mask_bias, 'grad masks bias')
         flash_pack_seq_context_kwargs_by_layer = expand_cross_attn_values(flash_pack_seq_context_kwargs, 'flash pack seq context kwargs') if exists(flash_pack_seq_context_kwargs) else None
 
         return_hiddens |= return_gumbel_log_probs
@@ -4975,7 +5020,7 @@ class AttentionLayers(Module):
             # forward depending on layer type
 
             if layer_type == 'a':
-                out, inter = block(x_slice, mask = mask, context_mask = self_attn_kv_mask, attn_mask = attn_mask, rel_pos = self.rel_pos, pos = pos, rotary_pos_emb = rotary_pos_emb, polar_pos_emb = polar_pos_emb, additional_key_values = next(iter_self_attn_kv, None), additional_key_value_mask = additional_kv_mask, prev_attn = prev_attn, cache = next(iter_attn_cache, None), cache_pos = prev_cache_length if exists(cache) else None, mem = layer_mem, mem_mask = layer_mem_mask, attn_bias = attn_bias, kv_input_residual = next(self_attn_kv_residuals_iter, None), value_residual = maybe_self_attn_value_residual, cond_scale_offset = layer_cond_scale_offset, flash_pack_seq_kwargs = flash_pack_seq_kwargs, return_intermediates = True, causal = causal)
+                out, inter = block(x_slice, mask = mask, context_mask = self_attn_kv_mask, attn_mask = attn_mask, rel_pos = self.rel_pos, pos = pos, rotary_pos_emb = rotary_pos_emb, polar_pos_emb = polar_pos_emb, additional_key_values = next(iter_self_attn_kv, None), additional_key_value_mask = additional_kv_mask, prev_attn = prev_attn, cache = next(iter_attn_cache, None), cache_pos = prev_cache_length if exists(cache) else None, mem = layer_mem, mem_mask = layer_mem_mask, attn_bias = attn_bias, kv_input_residual = next(self_attn_kv_residuals_iter, None), value_residual = maybe_self_attn_value_residual, cond_scale_offset = layer_cond_scale_offset, flash_pack_seq_kwargs = flash_pack_seq_kwargs, return_intermediates = True, causal = causal, grad_mask = grad_mask, grad_mask_q = grad_mask_q, grad_mask_k = grad_mask_k, grad_mask_v = grad_mask_v, grad_mask_bias = grad_mask_bias)
             elif layer_type == 'c':
                 layer_ind = layers_execute_order[ind]
 
@@ -4994,7 +5039,7 @@ class AttentionLayers(Module):
                 if exists(mask):
                     layer_mask = mask if not exists(layer_mask) else mask & layer_mask
 
-                out, inter = block(x_slice, context = layer_context, mask = layer_mask, context_mask = layer_context_mask, attn_mask = layer_attn_mask, prev_attn = prev_cross_attn, cache = next(iter_attn_cache, None), kv_input_residual = next(cross_attn_kv_residuals_iter, None), value_residual = maybe_cross_attn_value_residual, **cross_attn_rotary_pos_embs.get(layer_ind, dict()), flash_pack_seq_kwargs = layer_flash_pack_seq_kwargs, return_intermediates = True)
+                out, inter = block(x_slice, context = layer_context, mask = layer_mask, context_mask = layer_context_mask, attn_mask = layer_attn_mask, prev_attn = prev_cross_attn, cache = next(iter_attn_cache, None), kv_input_residual = next(cross_attn_kv_residuals_iter, None), value_residual = maybe_cross_attn_value_residual, **cross_attn_rotary_pos_embs.get(layer_ind, dict()), flash_pack_seq_kwargs = layer_flash_pack_seq_kwargs, return_intermediates = True, grad_mask = cross_attn_grad_masks[layer_ind], grad_mask_q = cross_attn_grad_masks_q[layer_ind], grad_mask_k = cross_attn_grad_masks_k[layer_ind], grad_mask_v = cross_attn_grad_masks_v[layer_ind], grad_mask_bias = cross_attn_grad_masks_bias[layer_ind])
             elif layer_type == 'f':
                 deep_embed = next(deep_embeds_iter, None)
                 deep_embed = pad_or_truncate_at_dim(deep_embed, layer_dim) if exists(deep_embed) else None

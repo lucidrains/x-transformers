@@ -19,6 +19,11 @@ from x_transformers.attend.attend import (
     is_triton_flash_available
 )
 
+from x_transformers.attend.grad_mask import (
+    GradMask,
+    GradMaskInput
+)
+
 from x_transformers.attend.hyperbolic import (
     HyperbolicAttend
 )

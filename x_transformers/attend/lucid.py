@@ -12,6 +12,7 @@ from torch_einops_utils import safe_cat
 from torch_einops_utils.shape import shape, size, is_shape
 
 from x_transformers.attend.attend import Attend, Intermediates, exists, default, inspect_fn_params
+from x_transformers.attend.grad_mask import GRAD_MASK_KEYS
 from x_transformers.attend.flash_utils import add_optional, needs_autograd, needs_higher_order
 from x_transformers.attend.mps_flash import (
     can_use_mps_lucid,
@@ -141,7 +142,7 @@ def block_tril_solve(
         diag_kernel = diag_kernel.triu(1) if upper else diag_kernel.tril(-1)
         diag_beta = beta[..., row_start:row_end] if exists(beta) else None
 
-        diag = torch.eye(row_end - row_start, device = norm_keys.device) + gate_by_beta(diag_kernel, diag_beta, upper = upper)
+        diag = torch.eye(row_end - row_start, dtype = torch.float32, device = norm_keys.device) + gate_by_beta(diag_kernel, diag_beta, upper = upper)
         out[..., row_start:row_end, :] = solve_triangular(diag, rhs, upper = upper)
 
     return out
@@ -401,17 +402,20 @@ class BlockLucidTrilSolveJVP(torch.autograd.Function):
     @staticmethod
     def forward(norm_keys, values, beta, precond, t_k, t_v, t_beta, scale, block_size):
         keys_f32, beta_f32, values_f32, _ = _unpack_block_lucid(norm_keys, values, beta)
-        return _block_lucid_jvp(keys_f32, precond, beta_f32, values_f32, t_k, t_v, t_beta, scale, block_size).to(values.dtype)
+        t_y = _block_lucid_jvp(keys_f32, precond, beta_f32, values_f32, t_k, t_v, t_beta, scale, block_size)
+        return t_y.to(values.dtype), t_y.detach()
 
     @staticmethod
     def setup_context(ctx, inputs, output):
         norm_keys, values, beta, precond, t_k, t_v, t_beta, scale, block_size = inputs
-        ctx.save_for_backward(norm_keys, values, beta, precond, t_k, t_v, t_beta, output)
+        _, t_y_f32 = output
+        ctx.mark_non_differentiable(t_y_f32)
+        ctx.save_for_backward(norm_keys, values, beta, precond, t_k, t_v, t_beta, t_y_f32)
         ctx.meta = (scale, block_size)
 
     @staticmethod
-    def backward(ctx, grad_t_y):
-        norm_keys, values, beta, precond, t_k, t_v, t_beta, t_y_out = ctx.saved_tensors
+    def backward(ctx, grad_t_y, _):
+        norm_keys, values, beta, precond, t_k, t_v, t_beta, t_y_f32 = ctx.saved_tensors
         scale, block_size = ctx.meta
         keys_f32, beta_f32, values_f32, beta_dtype = _unpack_block_lucid(norm_keys, values, beta)
 
@@ -423,7 +427,7 @@ class BlockLucidTrilSolveJVP(torch.autograd.Function):
         )
         h_k, h_v, h_beta = _block_lucid_hvp(
             keys_f32, precond, beta_f32, values_f32, grad_v_tilde,
-            t_k, t_v, t_beta, t_y_out.float(),
+            t_k, t_v, t_beta, t_y_f32,
             scale, block_size, norm_keys.dtype, values.dtype, beta_dtype,
             need_k, need_v, need_beta
         )
@@ -519,7 +523,7 @@ class BlockLucidTrilSolve(torch.autograd.Function):
         if not needs_higher_order(norm_keys, values, beta, t_k, t_v, t_beta):
             keys_f32, beta_f32, values_f32, _ = _unpack_block_lucid(norm_keys, values, beta)
             return _block_lucid_jvp(keys_f32, precond, beta_f32, values_f32, t_k, t_v, t_beta, scale, block_size).to(values.dtype), None
-        return BlockLucidTrilSolveJVP.apply(norm_keys, values, beta, precond, t_k, t_v, t_beta, scale, block_size), None
+        return BlockLucidTrilSolveJVP.apply(norm_keys, values, beta, precond, t_k, t_v, t_beta, scale, block_size)[0], None
 
     @staticmethod
     def backward(ctx, grad_precond, _):
@@ -554,6 +558,7 @@ def lucid_precondition_torch(
     kernel_fn: Callable[[Tensor, Tensor, float], Tensor] | None = None,
     key_norm_fn: Callable[[Tensor], Tensor] | None = None
 ) -> Tensor:
+    assert not exists(chunk_size) or chunk_size > 0, f'chunk_size must be positive, got {chunk_size}'
     seq_len = size(keys, 'b h [n] d')
 
     if exists(chunk_size) and chunk_size < seq_len:
@@ -586,7 +591,7 @@ def lucid_precondition_torch(
         col_mask = rearrange(key_mask.float(), 'b j -> b 1 1 j')
         off_diag = off_diag * row_mask * col_mask
 
-    precond_mat = torch.eye(seq_len, device = keys.device) + off_diag
+    precond_mat = torch.eye(seq_len, dtype = torch.float32, device = keys.device) + off_diag
     rhs = values.float() * rearrange(beta.float(), 'b h n -> b h n 1') if exists(beta) else values.float()
     precond = solve_triangular(precond_mat, rhs, upper = False)
 
@@ -613,10 +618,13 @@ def lucid_precondition(
     is_default = not exists(kernel_fn) and not exists(key_norm_fn)
     fused_kwargs = dict(beta = beta, scale = scale, chunk_size = chunk_size, key_mask = key_mask, eps = eps)
 
-    if use_mps_fused and is_default and can_use_mps_lucid(keys, values):
+    beta_ok = not exists(beta) or (beta.device == keys.device and beta.dtype in (torch.float16, torch.bfloat16, torch.float32))
+    mask_ok = not exists(key_mask) or (key_mask.device == keys.device and key_mask.dtype == torch.bool)
+
+    if use_mps_fused and is_default and beta_ok and mask_ok and can_use_mps_lucid(keys, values):
         return mps_lucid_precondition(keys, values, **fused_kwargs)
 
-    if use_triton_fused and is_default and can_use_triton_lucid(keys, values):
+    if use_triton_fused and is_default and beta_ok and mask_ok and can_use_triton_lucid(keys, values):
         return triton_lucid_precondition(keys, values, **fused_kwargs)
 
     return lucid_precondition_torch(
@@ -694,15 +702,24 @@ class LucidPreconditioner(Module):
         attn_scale: float | None = None,
         cache_pos: int | None = None
     ) -> tuple[Tensor, Tensor] | None:
-        if not self.is_default or q_new.dtype != k_new.dtype:
+        if not self.is_default:
+            return None
+
+        if not (q_new.device == k_new.device == v_new.device == k_past.device == y_past.device):
+            return None
+
+        if not (q_new.dtype == k_new.dtype == v_new.dtype == k_past.dtype == y_past.dtype):
+            return None
+
+        if exists(beta_new) and (beta_new.device != q_new.device or beta_new.dtype not in (torch.float16, torch.bfloat16, torch.float32)):
             return None
 
         if not is_shape(k_new, 'b hkv 1 d'):
             return None
 
-        _, kv_heads, _, head_dim = shape(k_new, 'b hkv 1 d')
+        batch, kv_heads, _, head_dim = shape(k_new, 'b hkv 1 d')
 
-        if not is_shape(q_new, 'b (g hkv) 1 d', hkv = kv_heads, d = head_dim):
+        if not is_shape(q_new, 'b (g hkv) 1 d', b = batch, hkv = kv_heads, d = head_dim):
             return None
 
         decode_kwargs = dict(
@@ -736,6 +753,12 @@ class LucidPreconditioner(Module):
         cache_pos: int | None = None
     ) -> Tensor:
         new_len, head_dim = shape(k_new, 'b hkv [n] [d]')
+        if new_len == 0:
+            return v_new.new_empty(v_new.shape)
+
+        if exists(beta_new) and beta_new.ndim == 2:
+            beta_new = rearrange(beta_new, 'b h -> b h 1')
+
         past_len = size(k_past, 'b hkv [n] d')
         pos_base = default(cache_pos, past_len)
         scale = default(self.scale, head_dim ** -0.5)
@@ -834,7 +857,10 @@ class LucidAttend(Module):
         attn_bias: Tensor | None = None,
         **pos_emb_kwargs
     ) -> bool:
-        if exists(pos_emb_kwargs.get('rotary_pos_emb')) or exists(pos_emb_kwargs.get('polar_pos_emb')):
+        if any(exists(pos_emb_kwargs.get(k)) for k in (
+            'rotary_pos_emb', 'context_rotary_pos_emb', 'polar_pos_emb',
+            'dual_rotary_pos_emb', 'dual_polar_pos_emb', 'rel_pos_emb_max_past'
+        )):
             return False
 
         return self.attend.can_fuse_pos_emb(
@@ -842,7 +868,8 @@ class LucidAttend(Module):
             mask = mask,
             attn_bias = attn_bias,
             rel_proj_pos_bias = pos_emb_kwargs.get('rel_proj_pos_bias'),
-            pos_emb_prefix_kv = pos_emb_kwargs.get('pos_emb_prefix_kv', 0)
+            pos_emb_prefix_kv = pos_emb_kwargs.get('pos_emb_prefix_kv', 0),
+            **{k: pos_emb_kwargs.get(k) for k in GRAD_MASK_KEYS}
         )
 
     def forward(
@@ -867,6 +894,7 @@ class LucidAttend(Module):
                 mask = mask,
                 attn_bias = attn_bias,
                 beta_new = beta,
+                causal = causal,
                 cache_pos = cache_pos,
                 key_mask = key_mask,
                 return_intermediates = True,
@@ -896,6 +924,7 @@ class LucidAttend(Module):
         mask: Tensor | None = None,
         attn_bias: Tensor | None = None,
         beta_new: Tensor | None = None,
+        causal: bool | None = None,
         key_mask: Tensor | None = None,
         cache_pos: int | None = None,
         return_intermediates: bool = False,
@@ -905,19 +934,31 @@ class LucidAttend(Module):
         attn_scale = default(self.attend.scale, default(self.scale, size(q_new, 'b h n [d]') ** -0.5))
         new_len = size(k_new, 'b hkv [n] d')
         past_len = size(k_past, 'b hkv [n] d')
+        is_causal = default(causal, self.causal)
 
         no_extra = (
-            not any(exists(attend_kwargs.get(k)) for k in ('sink_logits', 'prev_attn', 'attn_delta', 'rel_proj_pos_bias', 'flash_pack_seq_kwargs'))
+            not any(exists(attend_kwargs.get(k)) for k in (
+                'sink_logits', 'prev_attn', 'attn_delta', 'rel_proj_pos_bias', 'flash_pack_seq_kwargs',
+                'rotary_pos_emb', 'context_rotary_pos_emb', 'polar_pos_emb',
+                'dual_rotary_pos_emb', 'dual_polar_pos_emb', 'rel_pos_emb_max_past',
+                'minkowski_curvature', 'learned_distance_mlp',
+                *GRAD_MASK_KEYS
+            ))
             and attend_kwargs.get('num_unrotated_kv', 0) == 0
         )
 
         can_fuse = (
             self.attend.flash
+            and not self.attend.flash_pack_seq
             and self.attend.flash_fn in (None, mps_flash_attention, triton_flash_attention)
             and not self.attend.has_talking_heads
             and not self.attend.add_zero_kv
             and not self.attend.head_learned_sink
             and not self.attend.softclamp_logits
+            and not self.attend.cog_signed
+            and not self.attend.l2_distance
+            and not self.attend.l2_distance_antipodal
+            and not exists(self.attend.rel_pos_emb_max_past)
             and not (self.training and self.attend.dropout > 0.)
             and not exists(mask)
             and not exists(key_mask)
@@ -950,11 +991,13 @@ class LucidAttend(Module):
             all_precond = call_preconditioner(self.preconditioner, *self.precond_params, all_keys, all_values, key_mask = full_key_mask)
             cached_val = v_new
 
+        decode_causal = is_causal and (new_len > 1 or exists(self.attend.rel_pos_emb_max_past) or exists(attend_kwargs.get('rel_pos_emb_max_past')))
+
         out, inter = self.attend(
             q_new, all_keys, all_precond,
             mask = mask,
             attn_bias = attn_bias,
-            causal = new_len > 1,
+            causal = decode_causal,
             **attend_kwargs
         )
         return (out, cached_val, inter) if return_intermediates else (out, cached_val)

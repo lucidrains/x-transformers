@@ -10,7 +10,7 @@ from torch import nn, Tensor, cat, stack
 from torch.nn import Module, ModuleList, Parameter
 import torch.nn.functional as F
 
-from einops import rearrange, repeat, einsum
+from einops import rearrange, einsum
 from torch_einops_utils import tree_map_tensor_to_device
 from torch_einops_utils.shape import shape, size, is_shape, exists, default
 
@@ -28,10 +28,13 @@ from x_transformers.attend.flash_utils import (
     MLP_ACT_MISH,
     MLP_ACT_ABS,
     MLP_ACT_SQUARE,
+    expand_kv_heads_gqa,
     has_forward_ad,
     project_qk_layer1,
+    zero_output_with_grad,
 )
 from x_transformers.attend.mps_learned_distance import mps_learned_distance_pairwise
+from x_transformers.attend.triton_flash import is_supported_triton_dtype
 from x_transformers.attend.triton_learned_distance import triton_learned_distance_pairwise
 from x_transformers.spaces import (
     DistanceBackend,
@@ -107,26 +110,7 @@ FUSED_PAIRWISE = dict(
 def expand_kv(k: Tensor, heads: int, gqa_mod_layout: bool) -> Tensor:
     if is_shape(k, 'b j d'):
         k = rearrange(k, 'b j d -> b 1 j d')
-
-    kv_heads = k.shape[1]
-    if kv_heads == heads:
-        return k
-
-    pattern = 'b hkv j d -> b (g hkv) j d' if gqa_mod_layout else 'b hkv j d -> b (hkv g) j d'
-    return repeat(k, pattern, g = heads // kv_heads)
-
-def zero_like_with_grad(
-    out_shape: tuple[int, ...],
-    tensors: Sequence[Tensor | None],
-    *,
-    device: torch.device,
-    dtype: torch.dtype
-) -> Tensor:
-    zero = torch.zeros((), device = device, dtype = dtype)
-    for t in tensors:
-        if exists(t):
-            zero = zero + t.sum().to(dtype) * 0.
-    return torch.zeros(out_shape, device = device, dtype = dtype) + zero
+    return expand_kv_heads_gqa(k, heads, gqa_mod_layout)
 
 def pairwise_chunk_size(
     batch: int,
@@ -229,6 +213,7 @@ class PerHead(Module):
         self.mlps = mlps
 
     def forward(self, x: Tensor) -> Tensor:
+        assert x.shape[1] == len(self.mlps), f'expected {len(self.mlps)} heads, got {x.shape[1]}'
         return stack([fn(x[:, h]) for h, fn in enumerate(self.mlps)], dim = 1)
 
 class HeadLinear(Module):
@@ -258,6 +243,9 @@ class HeadLinear(Module):
         b = self.bias.to(x.dtype) if exists(self.bias) else None
 
         if not self.per_head:
+            if has_forward_ad(x, w, b):
+                out = torch.matmul(x, w.mT)
+                return out + b if exists(b) else out
             return F.linear(x, w, b)
 
         out = einsum(x, w, 'b h ... i, h o i -> b h ... o')
@@ -321,12 +309,13 @@ def extract_sequential(seq: nn.Sequential) -> tuple[list[nn.Linear | HeadLinear]
     linears = children[0::2]
     act_ids = [get_activation_id(m) for m in children[1::2]]
 
-    if not all(isinstance(l, (nn.Linear, HeadLinear)) for l in linears):
+    if not all(type(l) in (nn.Linear, HeadLinear) for l in linears):
         return None
 
     per_heads = {getattr(l, 'per_head', False) for l in linears}
+    head_counts = {l.weight.shape[0] for l in linears if getattr(l, 'per_head', False)}
     dims_match = all(a.out_features == b.in_features for a, b in zip(linears[:-1], linears[1:]))
-    valid = len(per_heads) == 1 and dims_match and linears[-1].out_features == 1 and all(exists(a) for a in act_ids)
+    valid = len(per_heads) == 1 and len(head_counts) <= 1 and dims_match and linears[-1].out_features == 1 and all(exists(a) for a in act_ids)
 
     return (linears, act_ids, per_heads.pop()) if valid else None
 
@@ -492,11 +481,9 @@ def torch_fusable_pairwise(
     k_len = size(k_proj, 'b hk [j] c')
 
     if q_len == 0 or k_len == 0:
-        out = zero_like_with_grad(
-            (batch, heads, q_len, k_len),
-            (q_proj, k_proj, *spec.rest_weights, *spec.rest_biases),
-            device = q.device,
-            dtype = dtype
+        out = zero_output_with_grad(
+            (batch, heads, q_len, k_len), dtype, q.device,
+            q_proj, k_proj, *spec.rest_weights, *spec.rest_biases
         )
         return out.to(orig_dtype)
 
@@ -535,7 +522,7 @@ def torch_fusable_pairwise(
 def torch_naive_pairwise(
     q: Tensor,
     k: Tensor,
-    mlp: Module,
+    mlp: Module | Callable,
     *,
     gqa_mod_layout: bool = True,
     chunk_size: int = 64
@@ -545,11 +532,10 @@ def torch_naive_pairwise(
     k_len = size(k, 'b h [j] d')
 
     if q_len == 0 or k_len == 0:
-        return zero_like_with_grad(
-            (batch, heads, q_len, k_len),
-            (q, k, *mlp.parameters()),
-            device = q.device,
-            dtype = q.dtype
+        params = tuple(mlp.parameters()) if isinstance(mlp, Module) else ()
+        return zero_output_with_grad(
+            (batch, heads, q_len, k_len), q.dtype, q.device,
+            q, k, *params
         )
 
     fn = PerHead(mlp) if isinstance(mlp, ModuleList) else mlp
@@ -570,8 +556,15 @@ def can_fuse_pairwise(q: Tensor, k: Tensor, spec: FusableMLPSpec | None, backend
     if not exists(spec) or backend not in FUSED_PAIRWISE:
         return False
 
+    spec_tensors = (spec.w1, *(t for t in (spec.b1, *spec.rest_weights, *spec.rest_biases) if exists(t)))
+    if any(t.device != q.device for t in (k, *spec_tensors)):
+        return False
+
+    if backend == 'triton' and not is_supported_triton_dtype(q.dtype, q.device):
+        return False
+
     return (
-        compute_dtype(q, k, spec.w1, *spec.rest_weights) == torch.float32 and
+        compute_dtype(q, k, *spec_tensors) == torch.float32 and
         q.dtype == k.dtype and
         q.dtype in (torch.float32, torch.float16, torch.bfloat16)
     )
@@ -607,7 +600,15 @@ def learned_distance_pairwise(
         out = torch_fusable_pairwise(q, k, spec, gqa_mod_layout = gqa_mod_layout)
     else:
         assert isinstance(mlp, Module), f'expected Module or FusableMLPSpec, got {type(mlp)}'
-        out = torch_naive_pairwise(q, k, mlp, gqa_mod_layout = gqa_mod_layout)
+        if chosen == 'cpu':
+            state_cpu = {
+                **{name: p.to('cpu') for name, p in mlp.named_parameters()},
+                **{name: b.to('cpu') for name, b in mlp.named_buffers()}
+            }
+            mlp_fn = lambda diff: torch.func.functional_call(mlp, state_cpu, (diff,))
+            out = torch_naive_pairwise(q, k, mlp_fn, gqa_mod_layout = gqa_mod_layout)
+        else:
+            out = torch_naive_pairwise(q, k, mlp, gqa_mod_layout = gqa_mod_layout)
 
     if squeeze_head:
         out = rearrange(out, 'b 1 i j -> b i j')

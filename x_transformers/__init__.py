@@ -80,6 +80,7 @@ from x_transformers.attend import (
     Attend,
     DualPolarPosEmb,
     DualRotaryPosEmb,
+    GradMask,
     Intermediates,
     tri_dao_flash_attn,
     HyperbolicAttend,
