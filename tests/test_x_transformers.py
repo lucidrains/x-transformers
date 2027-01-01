@@ -1773,6 +1773,37 @@ def test_beam_search(stochastic):
                 expected_score = sum(probs[s, t].log().item() for s, t in zip(states, states[1:]))
                 assert torch.isclose(st_scores[k, b], torch.tensor(expected_score))
 
+@param('filter_fn, filter_kwargs', [('top_k', dict(k = 1)), ('top_p', dict(thres = 0.5))])
+@param('dtype', [torch.float32, torch.float16])
+def test_stochastic_beam_search_respects_narrow_filters(filter_fn, filter_kwargs, dtype, monkeypatch):
+    from x_transformers import AutoregressiveWrapper
+
+    # From token 0 the only allowed path is 0 -> 0. The filtered path
+    # 1 -> 1 would win on raw probability (0.4 * 0.99 > 0.6 * 0.6).
+    probs = torch.tensor([[0.6, 0.4], [0.01, 0.99]], dtype = dtype)
+
+    # A zero uniform draw must not mask the only allowed token in fp16.
+    if dtype == torch.float16:
+        monkeypatch.setattr(torch, 'rand_like', torch.zeros_like)
+
+    class TransitionModel(Module):
+        max_seq_len, can_cache_kv, add_continuous_pred_head = 16, False, False
+
+        def forward(self, x, **kwargs):
+            return probs[x].log(), None
+
+    wrapper = AutoregressiveWrapper(TransitionModel())
+    beams, scores = wrapper.beam_search(
+        torch.tensor([[0], [1]]), 2, beams = 2, stochastic = True,
+        filter_logits_fn = filter_fn, filter_kwargs = filter_kwargs,
+        return_beams_and_scores = True
+    )
+
+    assert torch.equal(beams[0], torch.tensor([[0, 0], [1, 1]]))
+    expected_scores = 2 * probs.log().log_softmax(dim = -1).diagonal().float()
+    assert torch.allclose(scores[0], expected_scores)
+    assert scores[1].isneginf().all()
+
 @param('use_eos', (False, True))
 def test_beam_search_kv_cache_parity(use_eos):
     from x_transformers import TransformerWrapper, Decoder, AutoregressiveWrapper
