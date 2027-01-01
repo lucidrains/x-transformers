@@ -25,6 +25,7 @@ from x_transformers.x_transformers import (
 )
 
 from x_transformers.autoregressive_wrapper import (
+    multinomial_sample,
     top_k,
     top_p
 )
@@ -239,9 +240,7 @@ class XValAutoregressiveWrapper(nn.Module):
 
             filtered_logits = filter_logits_fn(last_logits, **filter_kwargs)
 
-            probs = F.softmax(filtered_logits / temperature, dim=-1)
-
-            sample = torch.multinomial(probs, 1)
+            sample = multinomial_sample(filtered_logits, temperature)
 
             out = torch.cat((out, sample), dim = -1)
             num_out = torch.cat((num_out, last_num_pred), dim = -1)

@@ -9,6 +9,7 @@ import torch
 from torch import nn, cat, tensor, randperm
 from torch.nn import LSTM, GRU, Module
 
+from x_transformers.autoregressive_wrapper import multinomial_sample
 from x_transformers.x_transformers import (
     TransformerWrapper,
     AutoregressiveWrapper
@@ -117,9 +118,7 @@ class SyntheticDataGenerator(Module):
             logits, hiddens = self.forward(net_input, hiddens)
 
             last_logit = logits[:, -1]
-            prob = (last_logit / temperature).softmax(dim = -1)
-
-            sampled = torch.multinomial(prob, 1)
+            sampled = multinomial_sample(last_logit, temperature)
             net_input = sampled
 
             seq = torch.cat((seq, sampled), dim = -1)

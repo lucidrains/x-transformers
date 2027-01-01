@@ -9,7 +9,6 @@ from typing import Callable
 import torch
 from torch import nn, Tensor
 from torch.nn import Module, ModuleDict
-import torch.nn.functional as F
 
 from torch_einops_utils import (
     maybe_return,
@@ -32,7 +31,7 @@ from x_transformers.x_transformers import (
     first
 )
 
-from x_transformers.autoregressive_wrapper import top_k, FILTER_LOGITS_FN
+from x_transformers.autoregressive_wrapper import top_k, FILTER_LOGITS_FN, multinomial_sample
 
 # helper functions
 
@@ -378,8 +377,7 @@ class FullBandwidth(Module):
                 sample = logits.argmax(dim = -1, keepdim = True)
             else:
                 filtered = filter_logits_fn(logits, **filter_kwargs)
-                probs = F.softmax(filtered / temperature, dim = -1)
-                sample = torch.multinomial(probs, 1)
+                sample = multinomial_sample(filtered, temperature)
 
             out = torch.cat((out, sample), dim = -1)
 

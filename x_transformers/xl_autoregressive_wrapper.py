@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from torch.func import functional_call, vmap
 
 from einops import rearrange, repeat, pack, unpack
-from x_transformers.autoregressive_wrapper import top_p, top_k, eval_decorator, cast_tuple
+from x_transformers.autoregressive_wrapper import top_p, top_k, eval_decorator, cast_tuple, multinomial_sample
 
 from torch_einops_utils import masked_mean, mask_after, maybe, pad_right_ndim_to, tree_map_tensor, cross_entropy
 from torch_einops_utils.device import module_device
@@ -720,8 +720,7 @@ class XLAutoregressiveWrapper(Module):
                 sample = logits.argmax(dim = -1, keepdim = True)
             else:
                 filtered_logits = filter_logits_fn(logits, **filter_kwargs)
-                probs = F.softmax(filtered_logits / temperature, dim = -1)
-                sample = torch.multinomial(probs, 1)
+                sample = multinomial_sample(filtered_logits, temperature)
 
             if is_last_segment_tokens:
                 curr_pos = curr_segment_len
