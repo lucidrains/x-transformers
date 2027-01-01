@@ -8,6 +8,7 @@
 #     "torch-einops-utils>=0.1.12",
 #     "loguru",
 #     "packaging>=21.0",
+#     "x-transformers",
 # ]
 # ///
 

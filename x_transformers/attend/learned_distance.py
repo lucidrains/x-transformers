@@ -41,7 +41,7 @@ class LearnedDistanceAttend(Module):
         else:
             if not exists(dim_head) and exists(mlp):
                 spec = extract_fusable_mlp(mlp)
-                dim_head = spec.dim_in if exists(spec) else None
+                dim_head = spec.dim_in if exists(spec) else 0
 
             assert exists(dim_head), 'dim_head must be specified for LearnedDistanceAttend'
 

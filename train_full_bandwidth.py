@@ -1,3 +1,11 @@
+# /// script
+# dependencies = [
+#   "numpy",
+#   "tqdm",
+#   "x-transformers",
+# ]
+# ///
+
 import gzip
 import random
 import tqdm

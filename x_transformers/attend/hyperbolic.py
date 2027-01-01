@@ -32,7 +32,12 @@ class HyperbolicAttend(Module):
         super().__init__()
         is_geodesic = geodesic or antipodal
         curvature = default(curvature, 0.25 if is_geodesic else 1.)
-        assert curvature >= 0.
+        if torch.is_tensor(curvature):
+            assert bool((curvature >= 0.).all().item()), 'curvature must be non-negative'
+            curv_init_val = float(curvature.float().mean().item())
+        else:
+            assert curvature >= 0., 'curvature must be non-negative'
+            curv_init_val = float(curvature)
 
         self.geodesic = geodesic and not antipodal
         self.antipodal = antipodal
@@ -42,13 +47,13 @@ class HyperbolicAttend(Module):
         self.raw_curvature = None
         if learned_curvature:
             assert exists(heads), 'heads must be specified when learned_curvature is enabled'
-            assert curvature > 0., 'initial curvature must be positive when learned_curvature is enabled'
-            self.raw_curvature = Parameter(torch.full((heads,), inv_softplus(float(curvature))))
+            assert curv_init_val > 0., 'initial curvature must be positive when learned_curvature is enabled'
+            self.raw_curvature = Parameter(torch.full((heads,), inv_softplus(curv_init_val)))
 
         attend_scale = scale
         if is_geodesic and not exists(attend_scale) and exists(dim_head) and not qk_norm:
             # exact unit-variance logit scale at ||q||^2 ~ ||k||^2 ~ dim_head
-            base = 1. + 0.5 * float(curvature) * dim_head
+            base = 1. + 0.5 * curv_init_val * dim_head
             attend_scale = math.sqrt(base / 2.) if antipodal else math.sqrt(2. * base)
 
         self.attend = Attend(
@@ -89,9 +94,10 @@ class HyperbolicAttend(Module):
         mask = None,
         attn_bias = None,
         causal = None,
+        return_intermediates = False,
         **kwargs
     ):
-        out, _ = self.attend(
+        out, intermediates = self.attend(
             q, k, v,
             mask = mask,
             attn_bias = attn_bias,
@@ -101,4 +107,4 @@ class HyperbolicAttend(Module):
             minkowski_antipodal = self.antipodal,
             **kwargs
         )
-        return out
+        return (out, intermediates) if return_intermediates else out

@@ -3018,4 +3018,54 @@ ids_out, num_out, is_number_mask = model.generate(start_ids, start_nums, 17)
 }
 ```
 
+```bibtex
+@misc{yu2026gatedv,
+    title         = {GatedV: Self-Gated Values for Transformer Language Models},
+    author        = {Li-Ming Yu and Hongyu Zhou},
+    year          = {2026},
+    eprint        = {2611.02145},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.CL},
+    url           = {https://arxiv.org/abs/2611.02145}
+}
+```
+
+```bibtex
+@inproceedings{esser2024scaling,
+    title         = {Scaling Rectified Flow Transformers for High-Resolution Image Synthesis},
+    author        = {Patrick Esser and Sumith Kulal and Andreas Blattmann and Rahim Entezari and Jonas M{\"u}ller and Harry Saini and Yam Levi and Dominik Lorenz and Axel Sauer and Frederic Boesel and Dustin Podell and Tim Dockhorn and Zion English and Kyle Lacey and Alex Goodwin and Yannik Marek and Robin Rombach},
+    booktitle     = {International Conference on Machine Learning (ICML)},
+    year          = {2024},
+    eprint        = {2403.03206},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.CV},
+    url           = {https://arxiv.org/abs/2403.03206}
+}
+```
+
+```bibtex
+@article{liang2024mot,
+    title         = {Mixture-of-Transformers: A Sparse and Scalable Architecture for Multi-Modal Foundation Models},
+    author        = {Weixin Liang and Lili Yu and Liang Luo and Srinivasan Iyer and Ning Dong and Chunting Zhou and Gargi Ghosh and Mike Lewis and Wen-tau Yih and Luke Zettlemoyer and Xi Victoria Lin},
+    journal       = {Transactions on Machine Learning Research (TMLR)},
+    year          = {2025},
+    eprint        = {2411.04996},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.LG},
+    url           = {https://arxiv.org/abs/2411.04996}
+}
+```
+
+```bibtex
+@misc{levy2026darope,
+    title         = {RoPE is Dead, Long Live RoPE: Towards Scalable Data-aware Positional Encodings},
+    author        = {Jarod L{\'e}vy and Mathurin Videau and Jad Yehya and Jean-R{\'e}mi King and St{\'e}phane d'Ascoli and Thomas Moreau},
+    year          = {2026},
+    eprint        = {2609.34556},
+    archivePrefix = {arXiv},
+    primaryClass  = {cs.CL},
+    url           = {https://arxiv.org/abs/2609.34556}
+}
+```
+
 *solve intelligence... then use that to solve everything else.* - Demis Hassabis

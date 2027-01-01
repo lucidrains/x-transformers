@@ -12,7 +12,7 @@ from torch.nn.attention.flex_attention import flex_attention, BlockMask
 
 from collections import namedtuple
 from packaging import version
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from einops import rearrange, repeat, pack, unpack
 from torch_einops_utils import and_masks, maybe, pad_left_at_dim, pad_right_at_dim
@@ -20,11 +20,30 @@ from torch_einops_utils.shape import shape, size, is_shape
 
 from x_transformers.attend.flash_utils import (
     CogSignedSpec,
+    DualPolarPosEmb,
+    DualRotaryPosEmb,
     POS_EMB_KEYS,
+    can_use_cpu_cutoff_inference,
+    cpu_cutoff_inference_attention,
     default_score_scale,
     has_cog_signed,
+    has_forward_ad,
+    is_valid_rel_pos_emb_max_past,
+    needs_autograd,
     resolve_cog_signed_spec,
     split_cog_sign_mag
+)
+from x_transformers.attend.grad_mask import (
+    GRAD_MASK_KEYS,
+    GradMaskInput,
+    has_any_grad_mask,
+    materialize_grad_masks,
+    modulate_sim_grad,
+    modulate_v_out,
+    pad_grad_masks_cols,
+    resolve_grad_masks,
+    scale_grad,
+    slice_grad_mask_4d
 )
 from x_transformers.attend.mps_flash import (
     assert_mps_flash_available,
@@ -52,7 +71,8 @@ from x_transformers.attend.triton_learned_distance import (
 )
 from x_transformers.attend.learned_distance_mlp import (
     extract_fusable_mlp,
-    learned_distance_pairwise
+    learned_distance_pairwise,
+    torch_naive_pairwise
 )
 from x_transformers.spaces import (
     qk_l2_dist_squared,
@@ -76,6 +96,7 @@ class Intermediates:
     hybrid_hidden:      Tensor | None = None
     log_probs:          Tensor | None = None
     value_prefix_out:   Tensor | None = None
+    dual_pos_cache:     object | None = None
 
     def to_tuple(self):
         return (self.qk_similarities, self.pre_softmax_attn, self.post_softmax_attn)
@@ -341,11 +362,17 @@ def tri_dao_flash_attn(fn: Callable | None = None, require_cuda: bool | None = N
 
     return wrapped
 
+def required_fused_feature(pos_emb_kwargs: dict) -> str | None:
+    for key in ('dual_polar_pos_emb', 'dual_rotary_pos_emb', 'rel_pos_emb_max_past'):
+        if exists(pos_emb_kwargs.get(key)):
+            return key
+    return None
+
 def has_pos_emb(pos_emb_kwargs: dict) -> bool:
-    return any(exists(pos_emb_kwargs.get(k)) for k in ('rotary_pos_emb', 'polar_pos_emb', 'rel_proj_pos_bias'))
+    return any(exists(pos_emb_kwargs.get(k)) for k in ('rotary_pos_emb', 'polar_pos_emb', 'rel_proj_pos_bias', 'dual_rotary_pos_emb', 'dual_polar_pos_emb'))
 
 def has_qk_pos_emb(pos_emb_kwargs: dict) -> bool:
-    return any(exists(pos_emb_kwargs.get(k)) for k in ('rotary_pos_emb', 'context_rotary_pos_emb', 'polar_pos_emb'))
+    return any(exists(pos_emb_kwargs.get(k)) for k in ('rotary_pos_emb', 'context_rotary_pos_emb', 'polar_pos_emb', 'dual_rotary_pos_emb', 'dual_polar_pos_emb'))
 
 def call_flash_fn(
     fn, params, has_var_kw,
@@ -369,6 +396,11 @@ def call_flash_fn(
     minkowski_antipodal = False,
     cog_signed: CogSignedSpec = False,
     learned_distance_mlp = None,
+    grad_mask: GradMaskInput = None,
+    grad_mask_q: GradMaskInput = None,
+    grad_mask_k: GradMaskInput = None,
+    grad_mask_v: GradMaskInput = None,
+    grad_mask_bias: GradMaskInput = None,
     **pos_emb_kwargs
 ):
     supports_gqa_mod = 'gqa_mod_layout' in params
@@ -417,6 +449,7 @@ def call_flash_fn(
         kwargs['gqa_mod_layout'] = True
 
     prefix_kv = pos_emb_kwargs.get('pos_emb_prefix_kv', 0)
+    gm_vals = (grad_mask, grad_mask_q, grad_mask_k, grad_mask_v, grad_mask_bias)
     optional_args = (
         (mask,                         'mask',                         ('key_mask', 'mask', 'attn_mask')),
         (attn_bias,                    'attn_bias',                    ('attn_bias',)),
@@ -430,6 +463,7 @@ def call_flash_fn(
         (True if minkowski_antipodal else None, 'minkowski_antipodal', ('minkowski_antipodal',)),
         (cog_signed if has_cog_signed(cog_signed) else None, 'cog_signed', ('cog_signed',)),
         (learned_distance_mlp,         'learned_distance_mlp',         ('mlp', 'learned_distance_mlp')),
+        *((val, k, (k,)) for k, val in zip(GRAD_MASK_KEYS, gm_vals)),
         *((pos_emb_kwargs.get(k), k, (k,)) for k in POS_EMB_KEYS[:-1]),
         (prefix_kv if prefix_kv > 0 else None, 'pos_emb_prefix_kv', ('pos_emb_prefix_kv',))
     )
@@ -458,6 +492,7 @@ class Attend(Module):
         *,
         dropout = 0.,
         causal = False,
+        rel_pos_emb_max_past: int | None = None,
         heads = None,
         pre_talking_heads = False,
         post_talking_heads = False,
@@ -508,6 +543,15 @@ class Attend(Module):
         self.causal = causal
         self.create_causal_mask = onnx_create_causal_mask if onnxable else create_causal_mask
 
+        assert is_valid_rel_pos_emb_max_past(rel_pos_emb_max_past), (
+            f'rel_pos_emb_max_past must be None or a non-negative int, got {rel_pos_emb_max_past!r}'
+        )
+        if exists(rel_pos_emb_max_past):
+            assert causal, 'rel_pos_emb_max_past requires causal = True'
+            assert flash, 'rel_pos_emb_max_past requires flash = True (fused MPS or Triton backend)'
+            assert not flash_pack_seq, 'rel_pos_emb_max_past is not compatible with flash_pack_seq'
+        self.rel_pos_emb_max_past = rel_pos_emb_max_past
+
         # attention type
 
         is_sparse_topk_attn = exists(sparse_topk)
@@ -548,6 +592,7 @@ class Attend(Module):
 
         self.has_talking_heads = pre_talking_heads or post_talking_heads or pre_scale_post_talking_heads
         assert not (flash and self.has_talking_heads and not supports_flash_opt('pre_talking_heads')), 'talking heads not supported for this flash attention backend'
+        assert not (exists(rel_pos_emb_max_past) and self.has_talking_heads), 'rel_pos_emb_max_past is not supported with talking heads'
 
         self.pre_softmax_talking_heads = nn.Conv2d(heads, heads, 1, bias = False) if pre_talking_heads else None
         self.post_softmax_talking_heads = nn.Conv2d(heads, heads, 1, bias = False) if post_talking_heads else None
@@ -679,6 +724,7 @@ class Attend(Module):
         minkowski_antipodal = False,
         learned_distance_mlp = None,
         pos_emb_kwargs = None,
+        grad_mask_kwargs = None,
         prefer_mps = True,
         allow_triton = True
     ) -> str | None:
@@ -686,8 +732,11 @@ class Attend(Module):
             return None
 
         cog_signed = self.get_cog_signed(q.shape[1], q.device)
+        gm_kw = grad_mask_kwargs or {}
 
         if exists(learned_distance_mlp):
+            if has_any_grad_mask(*gm_kw.values()):
+                return None
             pe = pos_emb_kwargs or {}
             if has_qk_pos_emb(pe):
                 return None
@@ -715,7 +764,8 @@ class Attend(Module):
             minkowski_geodesic = minkowski_geodesic,
             minkowski_antipodal = minkowski_antipodal,
             cog_signed = cog_signed,
-            **(pos_emb_kwargs or {})
+            **(pos_emb_kwargs or {}),
+            **gm_kw
         )
 
         if prefer_mps and can_use_mps_flash(q, k, v, **check_kwargs):
@@ -723,6 +773,9 @@ class Attend(Module):
 
         if allow_triton and can_use_triton_flash(q, k, v, **check_kwargs):
             return 'triton'
+
+        if can_use_cpu_cutoff_inference(q, k, v, **check_kwargs):
+            return 'cpu_cutoff'
 
         return None
 
@@ -736,15 +789,34 @@ class Attend(Module):
         minkowski_geodesic = False,
         minkowski_antipodal = False,
         learned_distance_mlp = None,
+        grad_mask: GradMaskInput = None,
+        grad_mask_q: GradMaskInput = None,
+        grad_mask_k: GradMaskInput = None,
+        grad_mask_v: GradMaskInput = None,
+        grad_mask_bias: GradMaskInput = None,
         **pos_emb_kwargs
     ) -> bool:
         if not self.flash or self.flash_pack_seq or isinstance(mask, BlockMask):
             return False
 
-        if exists(learned_distance_mlp) and has_qk_pos_emb(pos_emb_kwargs):
+        gm_kw = dict(
+            grad_mask = grad_mask,
+            grad_mask_q = grad_mask_q,
+            grad_mask_k = grad_mask_k,
+            grad_mask_v = grad_mask_v,
+            grad_mask_bias = grad_mask_bias
+        )
+
+        rel_pos_emb_max_past = default(pos_emb_kwargs.get('rel_pos_emb_max_past'), self.rel_pos_emb_max_past)
+        if exists(rel_pos_emb_max_past):
+            if exists(learned_distance_mlp):
+                return False
+            pos_emb_kwargs = {**pos_emb_kwargs, 'rel_pos_emb_max_past': rel_pos_emb_max_past}
+
+        if exists(learned_distance_mlp) and (has_qk_pos_emb(pos_emb_kwargs) or has_any_grad_mask(*gm_kw.values())):
             return False
 
-        if self.add_zero_kv and exists(pos_emb_kwargs.get('polar_pos_emb')):
+        if self.add_zero_kv and (exists(pos_emb_kwargs.get('polar_pos_emb')) or exists(pos_emb_kwargs.get('dual_polar_pos_emb'))):
             return False
 
         if not exists(self.flash_fn):
@@ -756,7 +828,8 @@ class Attend(Module):
                 minkowski_geodesic = minkowski_geodesic,
                 minkowski_antipodal = minkowski_antipodal,
                 learned_distance_mlp = learned_distance_mlp,
-                pos_emb_kwargs = pos_emb_kwargs
+                pos_emb_kwargs = pos_emb_kwargs,
+                grad_mask_kwargs = gm_kw
             ))
 
         cog_signed = self.get_cog_signed(q.shape[1], q.device)
@@ -777,7 +850,8 @@ class Attend(Module):
             minkowski_geodesic = minkowski_geodesic,
             minkowski_antipodal = minkowski_antipodal,
             cog_signed = cog_signed,
-            **pos_emb_kwargs
+            **pos_emb_kwargs,
+            **gm_kw
         )
 
         if self.flash_fn is mps_flash_attention:
@@ -793,6 +867,7 @@ class Attend(Module):
             name for name, val in pos_emb_kwargs.items()
             if exists(val) and (name != 'pos_emb_prefix_kv' or val > 0 or self.add_zero_kv)
         ]
+        needed.extend(name for name, val in gm_kw.items() if exists(val))
         if self.l2_distance:
             needed.append('l2_distance')
         if self.l2_distance_antipodal:
@@ -819,22 +894,42 @@ class Attend(Module):
         minkowski_geodesic = False,
         minkowski_antipodal = False,
         learned_distance_mlp = None,
+        grad_mask: GradMaskInput = None,
+        grad_mask_q: GradMaskInput = None,
+        grad_mask_k: GradMaskInput = None,
+        grad_mask_v: GradMaskInput = None,
+        grad_mask_bias: GradMaskInput = None,
         **pos_emb_kwargs
     ):
         batch, heads, q_len, _, k_len, device = *q.shape, k.shape[-2], q.device
 
         causal = default(causal, self.causal)
+        rel_pos_emb_max_past = default(pos_emb_kwargs.get('rel_pos_emb_max_past'), self.rel_pos_emb_max_past)
+        if exists(rel_pos_emb_max_past):
+            assert is_valid_rel_pos_emb_max_past(rel_pos_emb_max_past), (
+                f'rel_pos_emb_max_past must be None or a non-negative int, got {rel_pos_emb_max_past!r}'
+            )
+            assert causal, 'rel_pos_emb_max_past requires causal = True'
+            pos_emb_kwargs = {**pos_emb_kwargs, 'rel_pos_emb_max_past': rel_pos_emb_max_past}
 
         # in the case of kv caching with one token (q_len == 1), just turn off causal masking
         # in speculative decoding, this may go up to 5-6, so right aligned causal mask will be needed there
 
-        if q_len == 1 and causal:
+        if q_len == 1 and causal and not exists(rel_pos_emb_max_past):
             causal = False
 
         pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads = self.get_talking_heads_weights()
         resolved_sink = default(sink_logits, self.head_attn_sink)
         softclamp = self.logit_softclamp_value if self.softclamp_logits else None
         cog_signed = self.get_cog_signed(heads, device)
+        gm_kw = dict(
+            grad_mask = grad_mask,
+            grad_mask_q = grad_mask_q,
+            grad_mask_k = grad_mask_k,
+            grad_mask_v = grad_mask_v,
+            grad_mask_bias = grad_mask_bias
+        )
+        has_gm = has_any_grad_mask(*gm_kw.values())
 
         # custom pluggable flash attention backend
 
@@ -860,21 +955,29 @@ class Attend(Module):
                 minkowski_antipodal = minkowski_antipodal,
                 cog_signed = cog_signed,
                 learned_distance_mlp = learned_distance_mlp,
+                **gm_kw,
                 **pos_emb_kwargs
             )
 
         # auto-dispatched fused mps / triton flash
 
-        needs_grad = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
+        ad_tensors = (
+            q, k, v, attn_bias, resolved_sink, minkowski_curvature,
+            pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads
+        )
+        has_fwd_ad = has_forward_ad(*ad_tensors)
+        needs_ad = needs_autograd(*ad_tensors)
         has_fused_only = (
             self.has_talking_heads
             or self.softclamp_logits
             or exists(resolved_sink)
             or has_pos_emb(pos_emb_kwargs)
+            or exists(rel_pos_emb_max_past)
             or exists(minkowski_curvature)
             or self.l2_distance_antipodal
             or self.cog_signed
             or exists(learned_distance_mlp)
+            or has_gm
         )
 
         backend = self.auto_flash_backend(
@@ -886,8 +989,9 @@ class Attend(Module):
             minkowski_antipodal = minkowski_antipodal,
             learned_distance_mlp = learned_distance_mlp,
             pos_emb_kwargs = pos_emb_kwargs,
-            prefer_mps = needs_grad or exists(mask) or q_len > 1 or has_fused_only or self.l2_distance or q.shape[-1] != v.shape[-1],
-            allow_triton = has_fused_only or self.l2_distance or exists(mask)
+            grad_mask_kwargs = gm_kw,
+            prefer_mps = needs_ad or exists(mask) or q_len > 1 or has_fused_only or self.l2_distance or q.shape[-1] != v.shape[-1],
+            allow_triton = has_fused_only or self.l2_distance or exists(mask) or has_fwd_ad
         )
 
         if exists(backend):
@@ -928,11 +1032,15 @@ class Attend(Module):
                 minkowski_geodesic = minkowski_geodesic,
                 minkowski_antipodal = minkowski_antipodal,
                 cog_signed = cog_signed,
+                **gm_kw,
                 **pos_emb_kwargs
             )
 
             if backend == 'mps':
                 return mps_flash_attention(q, k, v, **fused_kwargs), Intermediates()
+
+            if backend == 'cpu_cutoff':
+                return cpu_cutoff_inference_attention(q, k, v, attn_bias = attn_bias, **fused_kwargs), Intermediates()
 
             out = triton_flash_attention(
                 q, k, v,
@@ -941,6 +1049,12 @@ class Attend(Module):
                 **fused_kwargs
             )
             return out, Intermediates()
+
+        if exists(fused_required := required_fused_feature(pos_emb_kwargs)):
+            raise RuntimeError(
+                f'{fused_required} requires a fused MPS or Triton flash attention backend '
+                f'(got device={device}, dtype={q.dtype}, talking_heads={self.has_talking_heads}, attn_bias={exists(attn_bias)}, dropout={self.dropout if self.training else 0.})'
+            )
 
         assert not has_fused_only, 'talking heads, softclamp, sink logits, cog_signed, antipodal l2, minkowski hyperbolic, and fused positional embeddings with flash = True require MPS/Triton flash attention or a compatible flash_fn'
 
@@ -1028,13 +1142,29 @@ class Attend(Module):
 
             out = rearrange(out, 'n h d -> 1 h n d')
         else:
-            with self.sdp_context_manager():
-                out = F.scaled_dot_product_attention(
-                    q, k, v,
-                    attn_mask = mask,
-                    dropout_p = self.dropout if self.training else 0.,
-                    is_causal = causal
-                )
+            if has_fwd_ad and device.type == 'mps':
+                # MPS SDPA does not support forward-mode AD; use math attention fallback
+                sim = einsum('b h i d, b h j d -> b h i j', q, k) * (q.shape[-1] ** -0.5)
+                if exists(mask):
+                    if mask.dtype == torch.bool:
+                        sim = sim.masked_fill(~mask, -torch.finfo(sim.dtype).max)
+                    else:
+                        sim = sim + mask
+                elif causal:
+                    causal_mask = self.create_causal_mask(q.shape[-2], k.shape[-2], device = device)
+                    sim = sim.masked_fill(causal_mask, -torch.finfo(sim.dtype).max)
+                attn = F.softmax(sim, dim = -1, dtype = torch.float32).to(q.dtype)
+                if self.training and self.dropout > 0.:
+                    attn = F.dropout(attn, p = self.dropout, training = True)
+                out = einsum('b h i j, b h j d -> b h i d', attn, v)
+            else:
+                with self.sdp_context_manager():
+                    out = F.scaled_dot_product_attention(
+                        q, k, v,
+                        attn_mask = mask,
+                        dropout_p = self.dropout if self.training else 0.,
+                        is_causal = causal
+                    )
 
         # for a row that is entirely masked out, should zero out the output of that row token
 
@@ -1059,11 +1189,19 @@ class Attend(Module):
         context_rotary_pos_emb = None,
         polar_pos_emb = None,
         rel_proj_pos_bias = None,
+        dual_rotary_pos_emb: DualRotaryPosEmb | None = None,
+        dual_polar_pos_emb: DualPolarPosEmb | None = None,
+        rel_pos_emb_max_past: int | None = None,
         pos_emb_prefix_kv = 0,
         minkowski_curvature = None,
         minkowski_geodesic = False,
         minkowski_antipodal = False,
         learned_distance_mlp = None,
+        grad_mask: GradMaskInput = None,
+        grad_mask_q: GradMaskInput = None,
+        grad_mask_k: GradMaskInput = None,
+        grad_mask_v: GradMaskInput = None,
+        grad_mask_bias: GradMaskInput = None,
     ):
         """
         einstein notation
@@ -1076,7 +1214,7 @@ class Attend(Module):
         assert not ((self.l2_distance or self.l2_distance_antipodal) and exists(minkowski_curvature)), 'l2_distance and minkowski_curvature are mutually exclusive'
         assert not ((minkowski_geodesic or minkowski_antipodal) and not exists(minkowski_curvature)), 'minkowski_geodesic and minkowski_antipodal require minkowski_curvature'
         assert not (exists(learned_distance_mlp) and (self.l2_distance or self.l2_distance_antipodal or exists(minkowski_curvature))), 'learned_distance_mlp is mutually exclusive with l2_distance and minkowski_curvature'
-        assert not (exists(learned_distance_mlp) and any(map(exists, (rotary_pos_emb, context_rotary_pos_emb, polar_pos_emb)))), 'learned_distance_mlp is only compatible with rel_proj_pos_bias, not rotary or polar positional embeddings'
+        assert not (exists(learned_distance_mlp) and any(map(exists, (rotary_pos_emb, context_rotary_pos_emb, polar_pos_emb, dual_rotary_pos_emb, dual_polar_pos_emb)))), 'learned_distance_mlp is only compatible with rel_proj_pos_bias, not rotary or polar positional embeddings'
 
         n, heads, kv_heads, device = q.shape[-2], q.shape[1], k.shape[1], q.device
 
@@ -1088,6 +1226,14 @@ class Attend(Module):
         ))
 
         causal = default(causal, self.causal)
+        rel_pos_emb_max_past = default(rel_pos_emb_max_past, self.rel_pos_emb_max_past)
+
+        if exists(rel_pos_emb_max_past):
+            assert is_valid_rel_pos_emb_max_past(rel_pos_emb_max_past), (
+                f'rel_pos_emb_max_past must be None or a non-negative int, got {rel_pos_emb_max_past!r}'
+            )
+            assert causal, 'rel_pos_emb_max_past requires causal = True'
+            assert not exists(learned_distance_mlp), 'rel_pos_emb_max_past is not supported with learned_distance_mlp'
 
         # handle key padding mask
 
@@ -1098,15 +1244,22 @@ class Attend(Module):
 
         # handle kv cached decoding
 
-        if n == 1 and causal:
+        if n == 1 and causal and not exists(rel_pos_emb_max_past):
             causal = False
 
         resolved_sink = default(sink_logits, self.head_attn_sink)
+        gm_q, gm_k, gm_v, gm_bias = resolve_grad_masks(grad_mask, grad_mask_q, grad_mask_k, grad_mask_v, grad_mask_bias)
+        has_gm = has_any_grad_mask(gm_q, gm_k, gm_v, gm_bias)
+        gm_kw = dict(grad_mask_q = gm_q, grad_mask_k = gm_k, grad_mask_v = gm_v, grad_mask_bias = gm_bias)
+
         pos_emb_kwargs = dict(
             rotary_pos_emb = rotary_pos_emb,
             context_rotary_pos_emb = context_rotary_pos_emb,
             polar_pos_emb = polar_pos_emb,
             rel_proj_pos_bias = rel_proj_pos_bias,
+            dual_rotary_pos_emb = dual_rotary_pos_emb,
+            dual_polar_pos_emb = dual_polar_pos_emb,
+            rel_pos_emb_max_past = rel_pos_emb_max_past,
             pos_emb_prefix_kv = pos_emb_prefix_kv
         )
         has_fused_pos_emb = has_pos_emb(pos_emb_kwargs)
@@ -1115,10 +1268,12 @@ class Attend(Module):
             or self.softclamp_logits
             or exists(resolved_sink)
             or has_fused_pos_emb
+            or exists(rel_pos_emb_max_past)
             or exists(minkowski_curvature)
             or self.l2_distance_antipodal
             or self.cog_signed
             or exists(learned_distance_mlp)
+            or has_gm
         )
         use_flash = self.flash and not exists(attn_delta) and num_unrotated_kv == 0
 
@@ -1131,8 +1286,23 @@ class Attend(Module):
             minkowski_antipodal = minkowski_antipodal,
             learned_distance_mlp = learned_distance_mlp,
             pos_emb_kwargs = pos_emb_kwargs,
-            allow_triton = has_fused_only or self.l2_distance or exists(mask)
+            grad_mask_kwargs = gm_kw,
+            allow_triton = has_fused_only or self.l2_distance or exists(mask) or has_forward_ad(q, k, v, attn_bias, resolved_sink, minkowski_curvature)
         )
+
+        fused_required = required_fused_feature(pos_emb_kwargs)
+        if exists(fused_required):
+            if not self.flash:
+                raise RuntimeError(f'{fused_required} requires flash = True with a fused MPS or Triton backend')
+            if exists(dual_polar_pos_emb) and self.add_zero_kv:
+                raise RuntimeError('add_zero_kv is not compatible with fused dual_polar_pos_emb')
+            if not use_flash or is_block_mask or exists(prev_attn):
+                raise RuntimeError(f'{fused_required} requires fused flash attention and cannot be combined with attn_delta, qkvo_rope prefix, prev_attn, or BlockMask')
+            if self.flash_fn is F.scaled_dot_product_attention or (not exists(self.flash_fn) and not exists(auto_backend)):
+                raise RuntimeError(
+                    f'{fused_required} requires a fused MPS or Triton flash attention backend '
+                    f'(got device={device}, dtype={q.dtype}, talking_heads={self.has_talking_heads}, attn_bias={exists(attn_bias)}, dropout={self.dropout if self.training else 0.})'
+                )
 
         if use_flash and has_fused_only and not exists(self.flash_fn) and not exists(auto_backend):
             use_flash = False
@@ -1146,7 +1316,8 @@ class Attend(Module):
         )
 
         grouped_kv = 1 < kv_heads < heads and not (
-            self.flash or is_block_mask or self.l2_distance or self.l2_distance_antipodal
+            self.flash or is_block_mask or has_gm or exists(learned_distance_mlp)
+            or self.l2_distance or self.l2_distance_antipodal
             or exists(minkowski_curvature) or num_unrotated_kv > 0
         )
 
@@ -1159,7 +1330,7 @@ class Attend(Module):
 
         if is_block_mask:
             assert not causal, 'causal masking should be encoded inside the BlockMask'
-            assert not exists(attn_bias) and not exists(prev_attn) and not self.add_zero_kv and not has_fused_pos_emb
+            assert not exists(attn_bias) and not exists(prev_attn) and not self.add_zero_kv and not has_fused_pos_emb and not has_gm
             assert not exists(attn_delta) and num_unrotated_kv == 0 and not exists(minkowski_curvature) and not self.l2_distance and not self.l2_distance_antipodal and not self.cog_signed and not exists(learned_distance_mlp)
 
             if k.ndim == 3:
@@ -1174,12 +1345,15 @@ class Attend(Module):
         # handle zero kv, as means for allowing network to attend to nothing
 
         if self.add_zero_kv:
-            assert not exists(polar_pos_emb), 'add_zero_kv is not compatible with fused polar_pos_emb'
+            assert not exists(polar_pos_emb) and not exists(dual_polar_pos_emb), 'add_zero_kv is not compatible with fused polar_pos_emb or dual_polar_pos_emb'
             k, v = tuple(pad_left_at_dim(t, 1, dim = -2, value = 0.) for t in (k, v))
             pos_emb_kwargs['pos_emb_prefix_kv'] = pos_emb_prefix_kv + 1
 
             mask = maybe(pad_left_at_dim)(mask, 1, value = True)
             attn_bias = maybe(pad_left_at_dim)(attn_bias, 1, value = 0.)
+            if has_gm:
+                gm_q, gm_k, gm_v, gm_bias = pad_grad_masks_cols((gm_q, gm_k, gm_v, gm_bias), 1, 1.0)
+                gm_kw = dict(grad_mask_q = gm_q, grad_mask_k = gm_k, grad_mask_v = gm_v, grad_mask_bias = gm_bias)
 
         if use_flash:
             assert not exists(prev_attn), 'residual attention not compatible with flash attention'
@@ -1194,34 +1368,62 @@ class Attend(Module):
                 minkowski_geodesic = minkowski_geodesic,
                 minkowski_antipodal = minkowski_antipodal,
                 learned_distance_mlp = learned_distance_mlp,
+                **gm_kw,
                 **pos_emb_kwargs
             )
 
         assert not has_fused_pos_emb, 'fused positional embeddings require flash = True with MPS/Triton flash attention or a compatible flash_fn'
 
         kv_einsum_eq = 'b j d' if k.ndim == 3 else 'b h j d'
+        m_q = m_k = m_v = m_bias = None
+        if has_gm:
+            m_q, m_k, m_v, m_bias = materialize_grad_masks(
+                (gm_q, gm_k, gm_v, gm_bias), q.shape[0], heads, q.shape[-2], k.shape[-2], device, torch.float32
+            )
 
-        if exists(learned_distance_mlp):
-            sim = learned_distance_pairwise(q, k, learned_distance_mlp)
-        elif exists(minkowski_curvature):
-            if minkowski_antipodal:
-                sim = qk_antipodal_minkowski_sim(q, k, minkowski_curvature)
-            elif minkowski_geodesic:
-                sim = qk_minkowski_geodesic_sim(q, k, minkowski_curvature)
-            else:
-                sim = qk_minkowski_sim(q, k, minkowski_curvature)
-        elif self.l2_distance_antipodal:
-            sim = qk_antipodal_euclidean_sim(q, k)
-        elif self.l2_distance:
-            sim = -qk_l2_dist_squared(q, k)
-        elif grouped_kv:
+        if grouped_kv:
             grouped_q = rearrange(q, 'b (r h) i d -> b r h i d', h = kv_heads)
             sim = einsum('b r h i d, b h j d -> b r h i j', grouped_q, k)
-            sim = rearrange(sim, 'b r h i j -> b (r h) i j')
+            sim = rearrange(sim, 'b r h i j -> b (r h) i j') * scale
+        elif exists(learned_distance_mlp) and not has_gm:
+            sim = learned_distance_pairwise(q, k, learned_distance_mlp) * scale
         else:
-            sim = einsum(f'b h i d, {kv_einsum_eq} -> b h i j', q, k)
+            if exists(learned_distance_mlp):
+                ld_spec = extract_fusable_mlp(learned_distance_mlp)
+                if exists(ld_spec):
+                    n_rest = len(ld_spec.rest_weights)
+                    sim_params = (ld_spec.w1, ld_spec.b1, *ld_spec.rest_weights, *ld_spec.rest_biases)
+                    def _raw_sim(qi, ki, ps):
+                        spec_i = replace(ld_spec, w1 = ps[0], b1 = ps[1], rest_weights = ps[2 : 2 + n_rest], rest_biases = ps[2 + n_rest:])
+                        return learned_distance_pairwise(qi, ki, spec_i) * scale
+                else:
+                    ld_named = tuple(learned_distance_mlp.named_parameters())
+                    ld_names = tuple(n for n, _ in ld_named)
+                    ld_bufs = dict(learned_distance_mlp.named_buffers())
+                    sim_params = tuple(p for _, p in ld_named)
+                    def _raw_sim(qi, ki, ps):
+                        state = {**ld_bufs, **dict(zip(ld_names, ps))}
+                        return torch_naive_pairwise(qi, ki, lambda diff: torch.func.functional_call(learned_distance_mlp, state, (diff,))) * scale
+            else:
+                sim_params = (minkowski_curvature,) if exists(minkowski_curvature) else ()
+                def _raw_sim(qi, ki, ps):
+                    if exists(minkowski_curvature):
+                        c = ps[0]
+                        if minkowski_antipodal:
+                            s = qk_antipodal_minkowski_sim(qi, ki, c)
+                        elif minkowski_geodesic:
+                            s = qk_minkowski_geodesic_sim(qi, ki, c)
+                        else:
+                            s = qk_minkowski_sim(qi, ki, c)
+                    elif self.l2_distance_antipodal:
+                        s = qk_antipodal_euclidean_sim(qi, ki)
+                    elif self.l2_distance:
+                        s = -qk_l2_dist_squared(qi, ki)
+                    else:
+                        s = einsum(f'b h i d, {kv_einsum_eq} -> b h i j', qi, ki)
+                    return s * scale
 
-        sim = sim * scale
+            sim = modulate_sim_grad(_raw_sim, q, k, params = sim_params, m_q = m_q, m_k = m_k, m_bias = m_bias) if has_gm else _raw_sim(q, k, sim_params)
 
         if exists(prev_attn):
             sim = sim + prev_attn
@@ -1235,7 +1437,7 @@ class Attend(Module):
             sim = sim + self.pre_softmax_talking_heads(sim)
 
         if exists(attn_bias):
-            sim = sim + attn_bias
+            sim = sim + scale_grad(attn_bias, m_bias)
 
         if self.softclamp_logits:
             sim = softclamp(sim, self.logit_softclamp_value)
@@ -1272,7 +1474,7 @@ class Attend(Module):
             row_is_entirely_masked = ~mask.any(dim = -1)
 
         if exists(self.cope):
-            sim = sim + self.cope(q, sim)
+            sim = sim + scale_grad(self.cope(q, sim), m_bias)
 
         if self.selective:
             sim = selective_attn(sim)
@@ -1330,19 +1532,20 @@ class Attend(Module):
             attn = attn * pre_to_post_scale
 
         value_prefix_out = None
+        v_eq = 'bhij,bjd->bhid' if k.ndim == 3 else 'bhij,bhjd->bhid'
 
         if num_unrotated_kv > 0:
             prefix = num_unrotated_kv + int(self.add_zero_kv)
-            attn_prefix, attn_content = attn[..., :prefix], attn[..., prefix:]
-            v_prefix, v_content = v[..., :prefix, :], v[..., prefix:, :]
-            value_prefix_out = einsum(f'b h i j, {kv_einsum_eq} -> b h i d', attn_prefix, v_prefix)
-            out = einsum(f'b h i j, {kv_einsum_eq} -> b h i d', attn_content, v_content)
+            mv_prefix = slice_grad_mask_4d(m_v, 0, q.shape[-2], 0, prefix)
+            mv_content = slice_grad_mask_4d(m_v, 0, q.shape[-2], prefix, k.shape[-2])
+            value_prefix_out = modulate_v_out(attn[..., :prefix], v[..., :prefix, :], mv_prefix, v_eq)
+            out = modulate_v_out(attn[..., prefix:], v[..., prefix:, :], mv_content, v_eq)
         elif grouped_kv:
             grouped_attn = rearrange(attn, 'b (r h) i j -> b r h i j', h = kv_heads)
             out = einsum('b r h i j, b h j d -> b r h i d', grouped_attn, v)
             out = rearrange(out, 'b r h i d -> b (r h) i d')
         else:
-            out = einsum(f'b h i j, {kv_einsum_eq} -> b h i d', attn, v)
+            out = modulate_v_out(attn, v, m_v, v_eq)
 
         if exists(row_is_entirely_masked):
             out = out.masked_fill(row_is_entirely_masked[..., None], 0.)

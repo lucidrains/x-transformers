@@ -1,3 +1,14 @@
+# /// script
+# dependencies = [
+#   "accelerate",
+#   "fire",
+#   "numpy",
+#   "tqdm",
+#   "wandb",
+#   "x-transformers",
+# ]
+# ///
+
 import gzip
 import random
 import numpy as np

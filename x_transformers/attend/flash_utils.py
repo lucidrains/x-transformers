@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Callable
@@ -9,7 +10,8 @@ import torch
 from torch import Tensor
 import torch.nn.functional as F
 
-from einops import rearrange, repeat, einsum
+import einx
+from einops import rearrange, reduce, repeat, einsum
 from torch_einops_utils import (
     and_masks,
     pad_left_at_dim,
@@ -64,28 +66,72 @@ POS_EMB_KEYS = (
     'context_rotary_pos_emb',
     'polar_pos_emb',
     'rel_proj_pos_bias',
+    'dual_rotary_pos_emb',
+    'dual_polar_pos_emb',
+    'rel_pos_emb_max_past',
     'pos_emb_prefix_kv'
 )
 
 # bundles
 
 @dataclass(frozen = True)
+class DualRotaryPosEmb:
+    """Two-lane fused rotary positional embedding: intra-modality (same span) + inter-modality (cross span)."""
+    q_intra: Tensor | tuple[Tensor, Tensor | float | None]
+    k_intra: Tensor | tuple[Tensor, Tensor | float | None]
+    q_inter: Tensor | tuple[Tensor, Tensor | float | None]
+    k_inter: Tensor | tuple[Tensor, Tensor | float | None]
+    q_span_ids: Tensor
+    k_span_ids: Tensor
+
+@dataclass(frozen = True)
+class DualPolarPosEmb:
+    """Two-lane fused polar positional embedding (PoPE): intra-modality (same span) + inter-modality (cross span)."""
+    q_intra: Tensor | tuple[Tensor, Tensor | None]
+    k_intra: Tensor | tuple[Tensor, Tensor | None]
+    q_inter: Tensor | tuple[Tensor, Tensor | None]
+    k_inter: Tensor | tuple[Tensor, Tensor | None]
+    q_span_ids: Tensor
+    k_span_ids: Tensor
+    q_intra_bias_ids: Tensor | None = None
+
+@dataclass(frozen = True)
 class PreparedPosEmb:
     tensors: tuple[Tensor | None, ...] = (None, None, None, None, None, None)
+    span_tensors: tuple[Tensor | None, Tensor | None] = (None, None)
+    bias_id_tensor: Tensor | None = None
     has_rotary: bool = False
+    has_dual_rotary: bool = False
     has_pope: bool = False
+    has_dual_pope: bool = False
     has_pope_bias: bool = False
+    has_pope_inter_bias: bool = False
+    pope_intra_bias_mode: int = 0
+    num_intra_biases: int = 0
     has_rel_proj: bool = False
     q_pos_batched: bool = False
     k_pos_batched: bool = False
+    q_span_batched: bool = False
+    k_span_batched: bool = False
+    q_bias_batched: bool = False
     pos_q_sb: int = 0
     pos_k_sb: int = 0
+    span_q_sb: int = 0
+    span_k_sb: int = 0
+    bias_id_q_sb: int = 0
     rel_r: int = 0
     rel_max_dist: int = 0
     prefix_kv: int = 0
+    pos_max_past: int = -1
+    has_pos_cutoff: bool = False
     pope_bias_meta: tuple[torch.Size, torch.dtype] | None = None
+    pope_inter_bias_meta: tuple[torch.Size, torch.dtype] | None = None
     rel_w_meta: tuple[torch.Size, torch.dtype] | None = None
     rel_bank_meta: tuple[torch.Size, torch.dtype] | None = None
+
+    @property
+    def has_qk_pos_cutoff(self) -> bool:
+        return self.has_pos_cutoff and (self.has_rotary or self.has_dual_rotary or self.has_pope or self.has_dual_pope)
 
 @dataclass(frozen = True)
 class PreparedScoreMode:
@@ -143,8 +189,13 @@ def project_qk_layer1(
     if not spec.per_head:
         w1_2d = w1[0] if w1.ndim == 3 else w1
         b1_1d = (b1[0] if b1.ndim == 2 else b1) if exists(b1) else None
-        q_proj = F.linear(q, w1_2d, b1_1d)
-        k_proj = F.linear(k, w1_2d, None)
+        if has_forward_ad(q, k, w1_2d, b1_1d):
+            w1_t = w1_2d.mT
+            q_proj = torch.matmul(q, w1_t) + (b1_1d if exists(b1_1d) else 0.)
+            k_proj = torch.matmul(k, w1_t)
+        else:
+            q_proj = F.linear(q, w1_2d, b1_1d)
+            k_proj = F.linear(k, w1_2d, None)
         return q_proj, k_proj
 
     assert w1.shape[0] == heads, f'per-head MLP expects {w1.shape[0]} heads, got {heads}'
@@ -244,8 +295,92 @@ def tensor_meta(tensor: Tensor | None) -> tuple[torch.Size, torch.dtype] | None:
 def pos_emb_buffers(pos_tensors: tuple[Tensor | None, ...], dummy_f32: Tensor) -> tuple[Tensor, ...]:
     return tuple(default(t, dummy_f32) for t in pos_tensors)
 
+def add_optional(a: Tensor | None, b: Tensor | None) -> Tensor | None:
+    if not exists(a):
+        return b
+    return a + b if exists(b) else a
+
+def detach_optional(t: Tensor | None) -> Tensor | None:
+    return t.detach() if exists(t) else None
+
+def has_forward_ad(*tensors) -> bool:
+    return any(
+        exists(t) and torch.is_tensor(t) and (
+            exists(torch.autograd.forward_ad.unpack_dual(t).tangent)
+            or torch._C._functorch.is_functorch_wrapped_tensor(t)
+        )
+        for t in tensors
+    )
+
 def needs_autograd(*tensors) -> bool:
-    return torch.is_grad_enabled() and any(exists(t) and t.requires_grad for t in tensors)
+    return has_forward_ad(*tensors) or (
+        torch.is_grad_enabled() and any(exists(t) and torch.is_tensor(t) and t.requires_grad for t in tensors)
+    )
+
+def needs_higher_order(*tensors) -> bool:
+    return torch.is_grad_enabled() or has_forward_ad(*tensors)
+
+def unwrap_primal(t: Tensor) -> Tensor:
+    primal, _ = torch.autograd.forward_ad.unpack_dual(t.detach())
+    while torch._C._functorch.is_functorch_wrapped_tensor(primal):
+        primal = torch._C._functorch.get_unwrapped(primal)
+    return primal
+
+def unwrap_optional_primal(t: Tensor | None) -> Tensor | None:
+    return unwrap_primal(t) if exists(t) else None
+
+@contextmanager
+def raw_kernel_context():
+    with torch.no_grad(), torch._C._DisableFuncTorch():
+        yield
+
+def _splice_active(fn: Callable, primals: tuple[Tensor | None, ...], active_idx: list[int]) -> Callable:
+    def wrapped(*args):
+        full = list(primals)
+        for idx, val in zip(active_idx, args):
+            # clone avoids functorch ADInterpreters level assert when saving raw vjp leaves under jvp
+            full[idx] = val.clone()
+        return fn(*full)
+    return wrapped
+
+def eval_vjp(
+    fn: Callable,
+    primals: tuple[Tensor | None, ...],
+    grad_out: Tensor,
+    needs_grad: tuple[bool, ...]
+) -> tuple[Tensor | None, ...]:
+    active_idx = [i for i, (p, need) in enumerate(zip(primals, needs_grad)) if need and exists(p)]
+    if not active_idx:
+        return (None,) * len(primals)
+
+    _, vjp_fn = torch.func.vjp(_splice_active(fn, primals, active_idx), *(primals[i] for i in active_idx))
+    out: list[Tensor | None] = [None] * len(primals)
+    for idx, g in zip(active_idx, vjp_fn(grad_out)):
+        out[idx] = g
+    return tuple(out)
+
+def eval_jvp_via_vjp(
+    fn: Callable,
+    primals: tuple[Tensor | None, ...],
+    tangents: tuple[Tensor | None, ...],
+    out_like: Tensor
+) -> Tensor:
+    active_idx = [i for i, (p, t) in enumerate(zip(primals, tangents)) if exists(p) and exists(t)]
+    if not active_idx:
+        return torch.zeros_like(out_like)
+
+    wrapped = _splice_active(fn, primals, active_idx)
+    active_primals = tuple(primals[i] for i in active_idx)
+    active_tangents = tuple(tangents[i] for i in active_idx)
+
+    def vjp_dot(g):
+        _, vjp_fn = torch.func.vjp(wrapped, *active_primals)
+        terms = [(gr * t).sum() for gr, t in zip(vjp_fn(g), active_tangents) if exists(gr)]
+        return sum(terms) if terms else (g.sum() * 0.)
+
+    g_zero = torch.zeros_like(out_like)
+    out_val, vjp_g = torch.func.vjp(vjp_dot, g_zero)
+    return vjp_g(torch.ones_like(out_val))[0]
 
 @lru_cache(maxsize = 16)
 def _cached_dummy_buffers(device_type: str, device_index: int | None) -> tuple[Tensor, Tensor]:
@@ -256,13 +391,25 @@ def dummy_buffers(device: torch.device) -> tuple[Tensor, Tensor]:
     idx = torch.cuda.current_device() if (not exists(device.index) and device.type == 'cuda') else device.index
     return _cached_dummy_buffers(device.type, idx)
 
+@lru_cache(maxsize = 16)
+def _cached_dummy_i32(device_type: str, device_index: int | None) -> Tensor:
+    device = torch.device(device_type) if not exists(device_index) else torch.device(device_type, device_index)
+    return torch.full((1,), -1, dtype = torch.int32, device = device)
+
+def dummy_i32_buffer(device: torch.device) -> Tensor:
+    idx = torch.cuda.current_device() if (not exists(device.index) and device.type == 'cuda') else device.index
+    return _cached_dummy_i32(device.type, idx)
+
 def zero_output_with_grad(out_shape: tuple[int, ...], dtype: torch.dtype, device: torch.device, *tensors) -> Tensor:
     out = torch.zeros(out_shape, dtype = dtype, device = device)
     if not needs_autograd(*tensors):
         return out
 
-    zero = sum(t.sum() * 0. for t in tensors if exists(t) and t.requires_grad)
-    return out + zero.to(dtype)
+    active = [t for t in tensors if exists(t) and torch.is_tensor(t) and (t.requires_grad or has_forward_ad(t))]
+    if not active:
+        return out
+    zero = sum(t.sum().to(dtype) * 0. for t in active)
+    return out + zero
 
 def broadcast_strides_4d(tensor: Tensor) -> tuple[int, int, int]:
     b, h, q, k = shape(tensor, 'b h q k')
@@ -278,6 +425,21 @@ def restore_curv_grad(partials_f32: Tensor, curv_per_head: bool, meta: tuple[tor
         grad = grad.sum()
     return restore_grad(grad, meta)
 
+def _sink_prob_and_sign(
+    sink_f32: Tensor,
+    lse: Tensor,
+    sink_per_query: bool,
+    cog_mode: int,
+    cog_mask_bool: Tensor | None
+) -> tuple[Tensor, Tensor | float]:
+    sink_view = sink_f32 if sink_per_query else rearrange(sink_f32, 'h -> 1 h 1')
+    if cog_mode == COG_MODE_NONE:
+        return torch.exp2(sink_view * LOG2E - lse), 1.0
+
+    mask_view = rearrange(cog_mask_bool, 'h -> 1 h 1') if cog_mode == COG_MODE_PER_HEAD else None
+    sink_sign, sink_eff = split_cog_sign_mag(sink_view, mask_view)
+    return torch.exp2(sink_eff * LOG2E - lse), sink_sign
+
 def compute_sink_grad(
     sink_f32: Tensor,
     lse: Tensor,
@@ -287,15 +449,40 @@ def compute_sink_grad(
     cog_mode: int = COG_MODE_NONE,
     cog_mask_bool: Tensor | None = None
 ) -> Tensor:
-    sink_view = sink_f32 if sink_per_query else rearrange(sink_f32, 'h -> 1 h 1')
+    p_sink, sink_sign = _sink_prob_and_sign(sink_f32, lse, sink_per_query, cog_mode, cog_mask_bool)
+    grad_sink = -sink_sign * p_sink * delta_vec
+    return (grad_sink if sink_per_query else grad_sink.sum(dim = (0, 2))).to(sink_dtype)
 
-    if cog_mode == COG_MODE_NONE:
-        sink_sign, sink_eff = 1.0, sink_view
-    else:
-        mask_view = rearrange(cog_mask_bool, 'h -> 1 h 1') if cog_mode == COG_MODE_PER_HEAD else None
-        sink_sign, sink_eff = split_cog_sign_mag(sink_view, mask_view)
+def compute_sink_mu(
+    sink_f32: Tensor | None,
+    t_sink: Tensor | None,
+    lse: Tensor,
+    sink_per_query: bool,
+    cog_mode: int = COG_MODE_NONE,
+    cog_mask_bool: Tensor | None = None
+) -> Tensor | None:
+    if not exists(sink_f32) or not exists(t_sink):
+        return None
 
-    grad_sink = -sink_sign * torch.exp2(sink_eff * LOG2E - lse) * delta_vec
+    p_sink, sink_sign = _sink_prob_and_sign(sink_f32, lse, sink_per_query, cog_mode, cog_mask_bool)
+    t_view = t_sink.float() if sink_per_query else rearrange(t_sink.float(), 'h -> 1 h 1')
+    return p_sink * sink_sign * t_view
+
+def compute_sink_hvp(
+    sink_f32: Tensor,
+    t_sink: Tensor | None,
+    lse: Tensor,
+    mu: Tensor,
+    delta_vec: Tensor,
+    tau_vec: Tensor,
+    sink_per_query: bool,
+    sink_dtype: torch.dtype,
+    cog_mode: int = COG_MODE_NONE,
+    cog_mask_bool: Tensor | None = None
+) -> Tensor:
+    p_sink, sink_sign = _sink_prob_and_sign(sink_f32, lse, sink_per_query, cog_mode, cog_mask_bool)
+    t_eff = (sink_sign * (t_sink.float() if sink_per_query else rearrange(t_sink.float(), 'h -> 1 h 1'))) if exists(t_sink) else 0.0
+    grad_sink = -sink_sign * p_sink * ((t_eff - mu) * delta_vec + tau_vec)
     return (grad_sink if sink_per_query else grad_sink.sum(dim = (0, 2))).to(sink_dtype)
 
 # cog signed attention
@@ -408,9 +595,10 @@ def prepare_cog_signed(
     if not exists(mask_bool):
         return PreparedCogSigned(cog_mode = COG_MODE_ALL)
 
-    mask_bool = mask_bool.to(device)
-    fin = finalize if exists(finalize) else to_contiguous
-    mask_u8 = fin(mask_bool.to(torch.uint8))
+    with raw_kernel_context():
+        mask_bool = unwrap_primal(mask_bool).to(device)
+        fin = finalize if exists(finalize) else to_contiguous
+        mask_u8 = fin(mask_bool.to(torch.uint8))
     return PreparedCogSigned(cog_mode = COG_MODE_PER_HEAD, mask_u8 = mask_u8, mask_bool = mask_bool)
 
 def is_valid_cog_signed(cog_signed: CogSignedSpec, heads: int, device: torch.device) -> bool:
@@ -477,23 +665,26 @@ def normalize_flash_mask(
     causal: bool = False,
     window_size: int = 0
 ) -> tuple[Tensor | None, bool, tuple[int, int, int], Tensor | None]:
-    key_m4 = to_4d_bool_mask(key_mask, batch, heads, q_len, k_len, device, is_key_mask = True) if exists(key_mask) else None
-    attn_m4 = to_4d_bool_mask(attn_mask, batch, heads, q_len, k_len, device) if exists(attn_mask) else None
-    m4 = and_masks((key_m4, attn_m4))
+    with raw_kernel_context():
+        key_mask = unwrap_optional_primal(key_mask)
+        attn_mask = unwrap_optional_primal(attn_mask)
+        key_m4 = to_4d_bool_mask(key_mask, batch, heads, q_len, k_len, device, is_key_mask = True) if exists(key_mask) else None
+        attn_m4 = to_4d_bool_mask(attn_mask, batch, heads, q_len, k_len, device) if exists(attn_mask) else None
+        m4 = and_masks((key_m4, attn_m4))
 
-    if not exists(m4):
-        return None, False, (0, 0, 0), None
+        if not exists(m4):
+            return None, False, (0, 0, 0), None
 
-    mb, mh, mq, _ = shape(m4, 'mb mh mq mk')
+        mb, mh, mq, _ = shape(m4, 'mb mh mq mk')
 
-    if mh == 1 and mq == 1:
-        km = rearrange(m4, 'b 1 1 j -> b j')
-        if mb == 1 and batch > 1:
-            km = repeat(km, '1 j -> b j', b = batch)
-        return km.to(torch.uint8).contiguous(), False, (0, 0, 0), None
+        if mh == 1 and mq == 1:
+            km = rearrange(m4, 'b 1 1 j -> b j')
+            if mb == 1 and batch > 1:
+                km = repeat(km, '1 j -> b j', b = batch)
+            return km.to(torch.uint8).contiguous(), False, (0, 0, 0), None
 
-    row_alive = compute_row_alive(m4, q_len, k_len, causal, window_size) if mh > 1 else None
-    return m4.to(torch.uint8).contiguous(), True, broadcast_strides_4d(m4), row_alive
+        row_alive = compute_row_alive(m4, q_len, k_len, causal, window_size) if mh > 1 else None
+        return m4.to(torch.uint8).contiguous(), True, broadcast_strides_4d(m4), row_alive
 
 def normalize_attn_bias(
     attn_bias: Tensor | None,
@@ -623,13 +814,15 @@ def prepare_score_mode(
         )
         fin = finalize if exists(finalize) else to_contiguous
         per_head = minkowski_curvature.ndim == 1 and minkowski_curvature.shape[0] == heads and heads > 1
-        curv_f32 = fin(minkowski_curvature.detach().float().reshape(-1))
+        curv_meta = tensor_meta(minkowski_curvature)
+        with raw_kernel_context():
+            curv_f32 = fin(unwrap_primal(minkowski_curvature).float().reshape(-1))
         return PreparedScoreMode(
             score_mode = score_mode,
             curv_scalar = 0.0,
             curv_f32 = curv_f32,
             curv_per_head = per_head,
-            curv_meta = tensor_meta(minkowski_curvature)
+            curv_meta = curv_meta
         )
 
     assert isinstance(minkowski_curvature, (int, float)) and not isinstance(minkowski_curvature, bool), (
@@ -650,6 +843,31 @@ def unpack_polar_pair(polar_pos_emb) -> tuple[Tensor | None, Tensor | None]:
     if not exists(polar_pos_emb):
         return None, None
     return polar_pos_emb if isinstance(polar_pos_emb, tuple) else (polar_pos_emb, None)
+
+def unpack_dual_polar_biases(dual_polar_pos_emb: DualPolarPosEmb | None) -> tuple[Tensor | None, Tensor | None]:
+    if not exists(dual_polar_pos_emb):
+        return None, None
+    _, intra_bias = unpack_polar_pair(dual_polar_pos_emb.q_intra)
+    _, inter_bias = unpack_polar_pair(dual_polar_pos_emb.q_inter)
+    return intra_bias, inter_bias
+
+def normalize_pope_bias(bias: Tensor, heads: int, dim_qk: int, device: torch.device, multi: bool = False) -> tuple[Tensor, int]:
+    assert bias.device == device and bias.is_floating_point(), f'polar bias must be float on {device}'
+    raw_bias = unwrap_primal(bias)
+
+    if multi:
+        if is_shape(raw_bias, 'm h 1 d', h = heads, d = dim_qk):
+            multi_bias = rearrange(raw_bias, 'm h 1 d -> m h d')
+        else:
+            multi_bias = raw_bias
+
+        num_modalities, _, _ = shape(multi_bias, 'm h d', h = heads, d = dim_qk)
+        assert num_modalities >= 1, f'invalid multi polar bias shape {tuple(raw_bias.shape)}'
+        return multi_bias.float(), int(num_modalities)
+
+    bias_2d = rearrange(raw_bias, 'h 1 d -> h d') if is_shape(raw_bias, 'h 1 d') else raw_bias
+    shape(bias_2d, 'h d', h = heads, d = dim_qk)
+    return bias_2d.float(), 1
 
 def normalize_freqs_3d(freqs: Tensor, batch: int, device: torch.device) -> Tensor:
     assert freqs.device == device and freqs.is_floating_point(), (
@@ -672,114 +890,349 @@ def build_rotary_cos_sin(
     invert_scale: bool = False, prefix_pad: int = 0, finalize: Callable[[Tensor], Tensor] | None = None
 ) -> tuple[Tensor, Tensor, int, bool]:
     freqs, scale = unpack_rotary_pair(emb)
-    freqs = normalize_freqs_3d(freqs, batch, device)
     assert not freqs.requires_grad, 'rotary freqs must not require grad'
-
-    _, freqs_len, rot_dim = shape(freqs, 'b n d')
-    assert divisible_by(rot_dim, 2) and rot_dim <= dim_qk, f'invalid rotary dim {rot_dim} for dim_qk={dim_qk}'
-    assert seq_len == 0 or freqs_len >= seq_len, f'rotary freqs len {freqs_len} < seq_len {seq_len}'
-
-    half_freqs = slice_right_at_dim(freqs, seq_len, dim = -2)[..., ::2].float()
-
     if torch.is_tensor(scale):
         assert not scale.requires_grad, 'rotary xpos scale must not require grad'
-        scale = slice_right_at_dim(normalize_freqs_3d(scale, batch, device), seq_len, dim = -2)[..., ::2].float()
-        scale = scale.reciprocal() if invert_scale else scale
+
+    with raw_kernel_context():
+        freqs = normalize_freqs_3d(unwrap_primal(freqs), batch, device)
+
+        _, freqs_len, rot_dim = shape(freqs, 'b n d')
+        assert divisible_by(rot_dim, 2) and rot_dim <= dim_qk, f'invalid rotary dim {rot_dim} for dim_qk={dim_qk}'
+        assert seq_len == 0 or freqs_len >= seq_len, f'rotary freqs len {freqs_len} < seq_len {seq_len}'
+
+        half_freqs = slice_right_at_dim(freqs, seq_len, dim = -2)[..., ::2].float()
+
+        if torch.is_tensor(scale):
+            scale = slice_right_at_dim(normalize_freqs_3d(unwrap_primal(scale), batch, device), seq_len, dim = -2)[..., ::2].float()
+            scale = scale.reciprocal() if invert_scale else scale
+        else:
+            scale = (float(scale) ** -1.) if invert_scale else float(scale)
+
+        cos = pad_right_at_dim_to(half_freqs.cos() * scale, dim_qk_pad // 2, value = 1.)
+        sin = pad_right_at_dim_to(half_freqs.sin() * scale, dim_qk_pad // 2, value = 0.)
+
+        if prefix_pad > 0:
+            cos = pad_left_at_dim(cos, prefix_pad, dim = -2, value = 1.)
+            sin = pad_left_at_dim(sin, prefix_pad, dim = -2, value = 0.)
+
+        fin = finalize if exists(finalize) else to_contiguous
+        is_batched = size(cos, '[b] n m') > 1
+        stride_b = (seq_len + prefix_pad) * (dim_qk_pad // 2) if is_batched else 0
+        return fin(cos), fin(sin), stride_b, is_batched
+
+def normalize_span_ids_2d(
+    span_ids: Tensor,
+    batch: int,
+    seq_len: int,
+    device: torch.device,
+    prefix_pad: int = 0,
+    finalize: Callable[[Tensor], Tensor] | None = None
+) -> tuple[Tensor, int, bool]:
+    assert span_ids.device == device and not span_ids.is_floating_point() and span_ids.dtype != torch.bool, (
+        f'span_ids must be an integer tensor on {device}, got {span_ids.dtype} on {span_ids.device}'
+    )
+
+    with raw_kernel_context():
+        span_ids_i32 = unwrap_primal(span_ids).to(dtype = torch.int32)
+
+        if is_shape(span_ids_i32, 'n'):
+            span_ids_i32 = rearrange(span_ids_i32, 'n -> 1 n')
+
+        span_batch, span_len = shape(span_ids_i32, 'b n')
+        assert span_batch in (1, batch) and span_len >= seq_len, (
+            f'invalid span_ids shape {tuple(span_ids_i32.shape)} for batch={batch}, seq_len={seq_len}'
+        )
+
+        span_ids_i32 = slice_right_at_dim(span_ids_i32, seq_len, dim = -1)
+        if prefix_pad > 0:
+            span_ids_i32 = pad_left_at_dim(span_ids_i32, prefix_pad, dim = -1, value = -1)
+
+        finalize_fn = finalize if exists(finalize) else to_contiguous
+        is_batched = span_batch > 1
+        batch_stride = (seq_len + prefix_pad) if is_batched else 0
+        return finalize_fn(span_ids_i32), batch_stride, is_batched
+
+def prepare_pope_freqs(freqs: Tensor, batch: int, seq_len: int, dim_qk: int, device: torch.device, prefix_pad: int = 0) -> Tensor:
+    assert not freqs.requires_grad, 'polar freqs must not require grad'
+    freqs_3d = normalize_freqs_3d(unwrap_primal(freqs), batch, device)
+    _, freqs_len, freqs_dim = shape(freqs_3d, 'b n d')
+    assert freqs_dim == dim_qk, f'polar freqs dim {freqs_dim} != dim_qk {dim_qk}'
+    assert seq_len == 0 or freqs_len >= seq_len, f'polar freqs len {freqs_len} < seq_len {seq_len}'
+
+    freqs_slice = slice_right_at_dim(freqs_3d, seq_len, dim = -2).float()
+    return pad_left_at_dim(freqs_slice, prefix_pad, dim = -2, value = 0.) if prefix_pad > 0 else freqs_slice
+
+def extract_tail_phase(freqs: Tensor, max_past: int) -> Tensor:
+    seq_len = size(freqs, 'b [n] d')
+    if max_past <= 0 or seq_len <= 1:
+        return torch.zeros_like(freqs[:, :1, :])
+    if max_past < seq_len:
+        return freqs[:, max_past:max_past + 1, :] - freqs[:, :1, :]
+    return (freqs[:, 1:2, :] - freqs[:, :1, :]) * float(max_past)
+
+def build_rotary_tail_cos_sin(
+    emb, batch: int, dim_qk_pad: int, max_past: int, device: torch.device
+) -> tuple[Tensor, Tensor]:
+    freqs, _ = unpack_rotary_pair(emb)
+    with raw_kernel_context():
+        half_freqs = normalize_freqs_3d(unwrap_primal(freqs), batch, device)[..., ::2].float()
+        tail_phase = extract_tail_phase(half_freqs, max_past)
+        return (
+            pad_right_at_dim_to(tail_phase.cos(), dim_qk_pad // 2, value = 1.),
+            pad_right_at_dim_to(tail_phase.sin(), dim_qk_pad // 2, value = 0.),
+        )
+
+def is_valid_rel_pos_emb_max_past(val) -> bool:
+    return val is None or (isinstance(val, int) and not isinstance(val, bool) and val >= 0)
+
+def rotary_has_non_unit_scale(emb) -> bool:
+    if not exists(emb):
+        return False
+    _, scale = unpack_rotary_pair(emb)
+    return exists(scale) and (torch.is_tensor(scale) or float(scale) != 1.0)
+
+def any_rotary_non_unit_scale(rotary_pos_emb = None, context_rotary_pos_emb = None, dual_rotary_pos_emb = None) -> bool:
+    if rotary_has_non_unit_scale(rotary_pos_emb) or rotary_has_non_unit_scale(context_rotary_pos_emb):
+        return True
+    if not exists(dual_rotary_pos_emb):
+        return False
+    return any(rotary_has_non_unit_scale(lane) for lane in (
+        dual_rotary_pos_emb.q_intra, dual_rotary_pos_emb.k_intra,
+        dual_rotary_pos_emb.q_inter, dual_rotary_pos_emb.k_inter,
+    ))
+
+def assert_valid_pos_cutoff(
+    rel_pos_emb_max_past: int | None,
+    *,
+    causal: bool,
+    talking_heads: bool = False,
+    score_mode: int = SCORE_MODE_DOT,
+    rotary_pos_emb = None,
+    context_rotary_pos_emb = None,
+    polar_pos_emb = None,
+    dual_rotary_pos_emb = None,
+    dual_polar_pos_emb = None
+):
+    if exists(rel_pos_emb_max_past):
+        assert is_valid_rel_pos_emb_max_past(rel_pos_emb_max_past), (
+            f'rel_pos_emb_max_past must be None or a non-negative int, got {rel_pos_emb_max_past!r}'
+        )
+        assert causal, 'rel_pos_emb_max_past requires causal = True'
+        assert not talking_heads, 'rel_pos_emb_max_past is not supported with talking heads'
+        if score_mode != SCORE_MODE_DOT:
+            assert not any_rotary_non_unit_scale(rotary_pos_emb, context_rotary_pos_emb, dual_rotary_pos_emb), (
+                'rel_pos_emb_max_past with non-unit rotary scale requires standard dot-product attention'
+            )
+    if score_mode != SCORE_MODE_DOT and exists(dual_rotary_pos_emb):
+        assert not any_rotary_non_unit_scale(dual_rotary_pos_emb = dual_rotary_pos_emb), (
+            'dual_rotary_pos_emb with non-unit rotary scale requires standard dot-product attention'
+        )
+
+def match_batch(tensor: Tensor, batch: int) -> Tensor:
+    return tensor if size(tensor, '[b] ...') == batch else repeat(tensor, '1 ... -> b ...', b = batch)
+
+def pack_dual_lanes(intra: Tensor, inter: Tensor, tail: Tensor | None = None) -> tuple[Tensor, int, bool]:
+    packed_batch = max(size(intra, '[b] n d'), size(inter, '[b] n d'))
+    intra_matched = match_batch(intra, packed_batch)
+    inter_matched = match_batch(inter, packed_batch)
+
+    if exists(tail):
+        packed = torch.cat((intra_matched, inter_matched, match_batch(tail, packed_batch)), dim = 1)
     else:
-        scale = (float(scale) ** -1.) if invert_scale else float(scale)
+        packed = rearrange([intra_matched, inter_matched], 'l b n d -> b l n d')
 
-    cos = pad_right_at_dim_to(half_freqs.cos() * scale, dim_qk_pad // 2, value = 1.)
-    sin = pad_right_at_dim_to(half_freqs.sin() * scale, dim_qk_pad // 2, value = 0.)
-
-    if prefix_pad > 0:
-        cos = pad_left_at_dim(cos, prefix_pad, dim = -2, value = 1.)
-        sin = pad_left_at_dim(sin, prefix_pad, dim = -2, value = 0.)
-
-    fin = finalize if exists(finalize) else to_contiguous
-    is_batched = size(cos, '[b] n m') > 1
-    stride_b = (seq_len + prefix_pad) * (dim_qk_pad // 2) if is_batched else 0
-    return fin(cos), fin(sin), stride_b, is_batched
+    batch_stride = (packed.numel() // packed_batch) if packed_batch > 1 else 0
+    return packed, batch_stride, packed_batch > 1
 
 def prepare_pos_emb(
     rotary_pos_emb, context_rotary_pos_emb, polar_pos_emb, rel_proj_pos_bias,
     batch: int, heads: int, q_len: int, k_len: int, dim_qk: int, dim_qk_pad: int,
     prefix_kv: int, device: torch.device,
     *,
+    dual_rotary_pos_emb: DualRotaryPosEmb | None = None,
+    dual_polar_pos_emb: DualPolarPosEmb | None = None,
+    rel_pos_emb_max_past: int | None = None,
     finalize: Callable[[Tensor], Tensor] | None = None,
     transpose_rel_w: bool = False
 ) -> PreparedPosEmb:
-    fin = finalize if exists(finalize) else to_contiguous
+    assert is_valid_rel_pos_emb_max_past(rel_pos_emb_max_past), (
+        f'rel_pos_emb_max_past must be None or a non-negative int, got {rel_pos_emb_max_past!r}'
+    )
+    finalize_fn = finalize if exists(finalize) else to_contiguous
     polar_freqs, polar_bias = unpack_polar_pair(polar_pos_emb)
-    rel_w, rel_bank = rel_proj_pos_bias if exists(rel_proj_pos_bias) else (None, None)
+    rel_weights, rel_bank = rel_proj_pos_bias if exists(rel_proj_pos_bias) else (None, None)
 
-    pos_q0 = pos_q1 = pos_k0 = pos_k1 = rel_w_f32 = rel_bank_f32 = None
-    pope_bias_meta = rel_w_meta = rel_bank_meta = None
-    q_batched = k_batched = False
-    pos_q_sb = pos_k_sb = num_basis = max_dist = 0
+    pos_q0 = pos_q1 = pos_k0 = pos_k1 = rel_weights_float = rel_bank_float = None
+    q_span_i32 = k_span_i32 = q_bias_i32 = None
+    pope_bias_meta = pope_inter_bias_meta = rel_w_meta = rel_bank_meta = None
+    q_batched = k_batched = q_span_batched = k_span_batched = q_bias_batched = False
+    pos_q_sb = pos_k_sb = span_q_sb = span_k_sb = bias_id_q_sb = num_basis = max_dist = 0
+    pope_intra_bias_mode = num_intra_biases = 0
+    has_pope_inter_bias = False
 
-    has_rotary, has_pope, has_rel_proj = exists(rotary_pos_emb), exists(polar_freqs), exists(rel_w)
+    has_rotary, has_dual_rotary, has_pope, has_dual_pope, has_rel_proj = (
+        exists(rotary_pos_emb), exists(dual_rotary_pos_emb), exists(polar_freqs), exists(dual_polar_pos_emb), exists(rel_weights)
+    )
+    any_pos = has_rotary or has_dual_rotary or has_pope or has_dual_pope or has_rel_proj
+    has_pos_cutoff = exists(rel_pos_emb_max_past) and any_pos and (rel_pos_emb_max_past < k_len - 1)
+    pos_max_past = int(rel_pos_emb_max_past) if has_pos_cutoff else -1
+    has_qk_cutoff = has_pos_cutoff and (has_rotary or has_dual_rotary or has_pope or has_dual_pope)
 
-    if has_rotary or has_pope:
+    assert int(has_rotary) + int(has_dual_rotary) + int(has_pope) + int(has_dual_pope) <= 1, (
+        'rotary_pos_emb, dual_rotary_pos_emb, polar_pos_emb, and dual_polar_pos_emb are mutually exclusive'
+    )
+
+    if has_rotary or has_dual_rotary or has_pope or has_dual_pope:
         assert 0 <= prefix_kv <= k_len, f'invalid pos_emb_prefix_kv={prefix_kv} for k_len={k_len}'
 
-    if has_rotary:
-        pos_q0, pos_q1, pos_q_sb, q_batched = build_rotary_cos_sin(
-            rotary_pos_emb, batch, q_len, dim_qk, dim_qk_pad, device, finalize = fin
+    seq_k = k_len - prefix_kv
+
+    if has_dual_rotary:
+        q_intra_cos, q_intra_sin, _, _ = build_rotary_cos_sin(dual_rotary_pos_emb.q_intra, batch, q_len, dim_qk, dim_qk_pad, device)
+        q_inter_cos, q_inter_sin, _, _ = build_rotary_cos_sin(dual_rotary_pos_emb.q_inter, batch, q_len, dim_qk, dim_qk_pad, device)
+        pos_q0, pos_q_sb, q_batched = pack_dual_lanes(q_intra_cos, q_inter_cos)
+        pos_q1, _, _ = pack_dual_lanes(q_intra_sin, q_inter_sin)
+        pos_q0, pos_q1 = finalize_fn(pos_q0), finalize_fn(pos_q1)
+
+        k_intra_cos, k_intra_sin, _, _ = build_rotary_cos_sin(dual_rotary_pos_emb.k_intra, batch, seq_k, dim_qk, dim_qk_pad, device, invert_scale = True, prefix_pad = prefix_kv)
+        k_inter_cos, k_inter_sin, _, _ = build_rotary_cos_sin(dual_rotary_pos_emb.k_inter, batch, seq_k, dim_qk, dim_qk_pad, device, invert_scale = True, prefix_pad = prefix_kv)
+        tail_cos, tail_sin = build_rotary_tail_cos_sin(dual_rotary_pos_emb.k_inter, batch, dim_qk_pad, pos_max_past, device) if has_qk_cutoff else (None, None)
+        pos_k0, pos_k_sb, k_batched = pack_dual_lanes(k_intra_cos, k_inter_cos, tail_cos)
+        pos_k1, _, _ = pack_dual_lanes(k_intra_sin, k_inter_sin, tail_sin)
+        pos_k0, pos_k1 = finalize_fn(pos_k0), finalize_fn(pos_k1)
+
+        q_span_i32, span_q_sb, q_span_batched = normalize_span_ids_2d(dual_rotary_pos_emb.q_span_ids, batch, q_len, device, prefix_pad = 0, finalize = finalize_fn)
+        k_span_i32, span_k_sb, k_span_batched = normalize_span_ids_2d(dual_rotary_pos_emb.k_span_ids, batch, seq_k, device, prefix_pad = prefix_kv, finalize = finalize_fn)
+    elif has_dual_pope:
+        q_intra_raw, intra_bias = unpack_polar_pair(dual_polar_pos_emb.q_intra)
+        k_intra_raw, _ = unpack_polar_pair(dual_polar_pos_emb.k_intra)
+        q_inter_raw, inter_bias = unpack_polar_pair(dual_polar_pos_emb.q_inter)
+        k_inter_raw, _ = unpack_polar_pair(dual_polar_pos_emb.k_inter)
+
+        with raw_kernel_context():
+            q_intra_freqs = prepare_pope_freqs(q_intra_raw, batch, q_len, dim_qk, device)
+            q_inter_freqs = prepare_pope_freqs(q_inter_raw, batch, q_len, dim_qk, device)
+            pos_q0, pos_q_sb, q_batched = pack_dual_lanes(q_intra_freqs, q_inter_freqs)
+            pos_q0 = finalize_fn(pos_q0)
+
+            k_intra_freqs = prepare_pope_freqs(k_intra_raw, batch, seq_k, dim_qk, device, prefix_pad = prefix_kv)
+            k_inter_freqs = prepare_pope_freqs(k_inter_raw, batch, seq_k, dim_qk, device, prefix_pad = prefix_kv)
+            tail_phase = extract_tail_phase(normalize_freqs_3d(unwrap_primal(k_inter_raw), batch, device).float(), pos_max_past) if has_qk_cutoff else None
+            pos_k0, pos_k_sb, k_batched = pack_dual_lanes(k_intra_freqs, k_inter_freqs, tail_phase)
+            pos_k0 = finalize_fn(pos_k0)
+
+        if exists(intra_bias):
+            multi_intra = exists(dual_polar_pos_emb.q_intra_bias_ids)
+            pope_bias_meta = tensor_meta(intra_bias)
+            with raw_kernel_context():
+                bias_float, num_intra_biases = normalize_pope_bias(intra_bias, heads, dim_qk, device, multi = multi_intra)
+                pos_q1 = finalize_fn(bias_float)
+            pope_intra_bias_mode = 2 if multi_intra else 1
+            if multi_intra:
+                q_bias_i32, bias_id_q_sb, q_bias_batched = normalize_span_ids_2d(
+                    dual_polar_pos_emb.q_intra_bias_ids, batch, q_len, device, prefix_pad = 0, finalize = finalize_fn
+                )
+
+        if exists(inter_bias):
+            pope_inter_bias_meta = tensor_meta(inter_bias)
+            with raw_kernel_context():
+                bias_float, _ = normalize_pope_bias(inter_bias, heads, dim_qk, device, multi = False)
+                pos_k1 = finalize_fn(bias_float)
+            has_pope_inter_bias = True
+
+        q_span_i32, span_q_sb, q_span_batched = normalize_span_ids_2d(dual_polar_pos_emb.q_span_ids, batch, q_len, device, prefix_pad = 0, finalize = finalize_fn)
+        k_span_i32, span_k_sb, k_span_batched = normalize_span_ids_2d(dual_polar_pos_emb.k_span_ids, batch, seq_k, device, prefix_pad = prefix_kv, finalize = finalize_fn)
+    elif has_rotary:
+        pos_q0, pos_q1, pos_q_sb, q_batched = build_rotary_cos_sin(rotary_pos_emb, batch, q_len, dim_qk, dim_qk_pad, device, finalize = finalize_fn)
+        k_rotary_emb = default(context_rotary_pos_emb, rotary_pos_emb)
+        k_cos, k_sin, pos_k_sb, k_batched = build_rotary_cos_sin(
+            k_rotary_emb, batch, seq_k, dim_qk, dim_qk_pad, device,
+            invert_scale = True, prefix_pad = prefix_kv, finalize = None if has_qk_cutoff else finalize_fn
         )
-        pos_k0, pos_k1, pos_k_sb, k_batched = build_rotary_cos_sin(
-            default(context_rotary_pos_emb, rotary_pos_emb), batch, k_len - prefix_kv, dim_qk, dim_qk_pad, device,
-            invert_scale = True, prefix_pad = prefix_kv, finalize = fin
-        )
+        if has_qk_cutoff:
+            tail_cos, tail_sin = build_rotary_tail_cos_sin(k_rotary_emb, batch, dim_qk_pad, pos_max_past, device)
+            k_batch = size(k_cos, '[b] n m')
+            pos_k0 = finalize_fn(torch.cat((k_cos, match_batch(tail_cos, k_batch)), dim = -2))
+            pos_k1 = finalize_fn(torch.cat((k_sin, match_batch(tail_sin, k_batch)), dim = -2))
+            pos_k_sb = (k_len + 1) * (dim_qk_pad // 2) if k_batched else 0
+        else:
+            pos_k0, pos_k1 = k_cos, k_sin
     elif has_pope:
-        freqs = normalize_freqs_3d(polar_freqs, batch, device)
-        assert not freqs.requires_grad, 'polar freqs must not require grad'
+        assert not polar_freqs.requires_grad, 'polar freqs must not require grad'
+        with raw_kernel_context():
+            freqs = normalize_freqs_3d(unwrap_primal(polar_freqs), batch, device)
+            freqs_batch, freqs_len, freqs_dim = shape(freqs, 'b n d')
+            assert freqs_dim == dim_qk, f'polar freqs dim {freqs_dim} != dim_qk {dim_qk}'
+            assert freqs_len >= q_len and (seq_k == 0 or freqs_len >= seq_k), f'polar freqs len {freqs_len} too short'
 
-        freqs_batch, freqs_len, freqs_dim = shape(freqs, 'b n d')
-        seq_k = k_len - prefix_kv
-        assert freqs_dim == dim_qk, f'polar freqs dim {freqs_dim} != dim_qk {dim_qk}'
-        assert freqs_len >= q_len and (seq_k == 0 or freqs_len >= seq_k), f'polar freqs len {freqs_len} too short'
+            pos_q0 = finalize_fn(slice_right_at_dim(freqs, q_len, dim = -2).float())
+            k_freqs = slice_right_at_dim(freqs, seq_k, dim = -2).float()
+            k_padded = pad_left_at_dim(k_freqs, prefix_kv, dim = -2, value = 0.) if prefix_kv > 0 else k_freqs
+            if has_qk_cutoff:
+                tail_phase = extract_tail_phase(freqs.float(), pos_max_past)
+                pos_k0 = finalize_fn(torch.cat((k_padded, tail_phase), dim = -2))
+                k_rows = k_len + 1
+            else:
+                pos_k0 = finalize_fn(k_padded)
+                k_rows = k_len
 
-        pos_q0 = fin(slice_right_at_dim(freqs, q_len, dim = -2).float())
-        k_freqs = slice_right_at_dim(freqs, seq_k, dim = -2).float()
-        pos_k0 = fin(pad_left_at_dim(k_freqs, prefix_kv, dim = -2, value = 0.) if prefix_kv > 0 else k_freqs)
-
-        q_batched = k_batched = freqs_batch > 1
-        pos_q_sb = q_len * dim_qk if q_batched else 0
-        pos_k_sb = k_len * dim_qk if k_batched else 0
+            q_batched = k_batched = freqs_batch > 1
+            pos_q_sb = q_len * dim_qk if q_batched else 0
+            pos_k_sb = k_rows * dim_qk if k_batched else 0
 
         if exists(polar_bias):
-            assert polar_bias.device == device and polar_bias.is_floating_point(), f'polar bias must be float on {device}'
             pope_bias_meta = tensor_meta(polar_bias)
-            bias_2d = rearrange(polar_bias, 'h 1 d -> h d') if is_shape(polar_bias, 'h 1 d') else polar_bias
-            shape(bias_2d, 'h d', h = heads, d = dim_qk)
-            pos_q1 = fin(bias_2d.detach().float())
+            with raw_kernel_context():
+                bias_float, _ = normalize_pope_bias(polar_bias, heads, dim_qk, device, multi = False)
+                pos_q1 = finalize_fn(bias_float)
+            pope_intra_bias_mode = 1
+            num_intra_biases = 1
 
     if has_rel_proj:
-        assert rel_w.device == device and rel_bank.device == device, f'rel_proj_pos_bias must be on {device}'
-        assert rel_w.is_floating_point() and rel_bank.is_floating_point(), 'rel_proj_pos_bias must be floating point'
+        assert rel_weights.device == device and rel_bank.device == device, f'rel_proj_pos_bias must be on {device}'
+        assert rel_weights.is_floating_point() and rel_bank.is_floating_point(), 'rel_proj_pos_bias must be floating point'
 
-        _, _, _, num_basis = shape(rel_w, 'b h n r', b = batch, h = heads, n = q_len)
+        _, _, _, num_basis = shape(rel_weights, 'b h n r', b = batch, h = heads, n = q_len)
         _, max_dist = shape(rel_bank, 'r d', r = num_basis)
         assert num_basis >= 1 and max_dist >= 1
 
-        rel_w_meta, rel_bank_meta = tensor_meta(rel_w), tensor_meta(rel_bank)
-        rel_w_f32 = fin((rearrange(rel_w, 'b h n r -> b h r n') if transpose_rel_w else rel_w).detach().float())
-        rel_bank_f32 = fin(rel_bank.detach().float())
+        rel_w_meta, rel_bank_meta = tensor_meta(rel_weights), tensor_meta(rel_bank)
+        with raw_kernel_context():
+            rel_weights_raw = unwrap_primal(rel_weights)
+            rel_weights_float = finalize_fn((rearrange(rel_weights_raw, 'b h n r -> b h r n') if transpose_rel_w else rel_weights_raw).float())
+            rel_bank_float = finalize_fn(unwrap_primal(rel_bank).float())
 
     return PreparedPosEmb(
-        tensors = (pos_q0, pos_q1, pos_k0, pos_k1, rel_w_f32, rel_bank_f32),
+        tensors = (pos_q0, pos_q1, pos_k0, pos_k1, rel_weights_float, rel_bank_float),
+        span_tensors = (q_span_i32, k_span_i32),
+        bias_id_tensor = q_bias_i32,
         has_rotary = has_rotary,
+        has_dual_rotary = has_dual_rotary,
         has_pope = has_pope,
-        has_pope_bias = has_pope and exists(pos_q1),
+        has_dual_pope = has_dual_pope,
+        has_pope_bias = (has_pope and exists(pos_q1)) or (has_dual_pope and (pope_intra_bias_mode > 0 or has_pope_inter_bias)),
+        has_pope_inter_bias = has_pope_inter_bias,
+        pope_intra_bias_mode = pope_intra_bias_mode,
+        num_intra_biases = num_intra_biases,
         has_rel_proj = has_rel_proj,
         q_pos_batched = q_batched,
         k_pos_batched = k_batched,
+        q_span_batched = q_span_batched,
+        k_span_batched = k_span_batched,
+        q_bias_batched = q_bias_batched,
         pos_q_sb = pos_q_sb,
         pos_k_sb = pos_k_sb,
+        span_q_sb = span_q_sb,
+        span_k_sb = span_k_sb,
+        bias_id_q_sb = bias_id_q_sb,
         rel_r = num_basis,
         rel_max_dist = max_dist,
         prefix_kv = int(prefix_kv),
+        pos_max_past = pos_max_past,
+        has_pos_cutoff = has_pos_cutoff,
         pope_bias_meta = pope_bias_meta,
+        pope_inter_bias_meta = pope_inter_bias_meta,
         rel_w_meta = rel_w_meta,
         rel_bank_meta = rel_bank_meta
     )
@@ -790,16 +1243,132 @@ def rotate_qk_tensor(tensor: Tensor, cos: Tensor, sin: Tensor, dim_qk: int, dim_
     rotated = torch.stack((x0 * cos - x1 * sin, x1 * cos + x0 * sin), dim = -1)
     return slice_left_at_dim(rearrange(rotated, 'b h n m r -> b h n (m r)'), dim_qk).to(tensor.dtype)
 
-def materialize_rel_proj_bias(rel_proj_pos_bias: tuple[Tensor, Tensor], q_len: int, k_len: int, prefix_kv: int) -> Tensor:
+@dataclass(frozen = True)
+class TiledPosQK:
+    q_f: Tensor | None = None
+    k_f: Tensor | None = None
+    q_intra: Tensor | None = None
+    q_inter: Tensor | None = None
+    k_intra: Tensor | None = None
+    k_inter: Tensor | None = None
+    q_span_ids: Tensor | None = None
+    k_span_ids: Tensor | None = None
+    q_tail: Tensor | None = None
+    k_tail: Tensor | None = None
+
+    @property
+    def is_dual(self) -> bool:
+        return exists(self.q_intra)
+
+def expand_kv_heads_gqa(tensor: Tensor, heads: int, gqa_mod_layout: bool) -> Tensor:
+    kv_heads = size(tensor, 'b [hkv] n d')
+    if kv_heads == heads:
+        return tensor
+    pattern = 'b hkv n d -> b (g hkv) n d' if gqa_mod_layout else 'b hkv n d -> b (hkv g) n d'
+    return repeat(tensor, pattern, g = heads // kv_heads)
+
+def pope_bias_to_4d(bias: Tensor) -> Tensor:
+    return rearrange(bias, 'h d -> 1 h 1 d') if is_shape(bias, 'h d') else rearrange(bias, 'h 1 d -> 1 h 1 d')
+
+def subtract_pope_bias(theta: Tensor, bias: Tensor | None, bias_ids: Tensor | None = None) -> Tensor:
+    if not exists(bias):
+        return theta
+    if exists(bias_ids):
+        per_modality_bias = rearrange(bias.float(), 'm h 1 d -> m h d') if is_shape(bias, 'm h 1 d') else bias.float()
+        token_bias = rearrange(per_modality_bias[bias_ids.clamp(min = 0).long()], 'b n h d -> b h n d')
+        return theta - token_bias.masked_fill(rearrange(bias_ids < 0, 'b n -> b 1 n 1'), 0.0)
+    return theta - pope_bias_to_4d(bias).float()
+
+def prepare_tiled_qk_pos(
+    q: Tensor, k: Tensor,
+    polar_bias: Tensor | None, polar_inter_bias: Tensor | None,
+    pos: PreparedPosEmb, pos_tensors: tuple[Tensor | None, ...],
+    heads: int, gqa_mod_layout: bool
+) -> TiledPosQK:
+    k_len = size(k, 'b hkv [n] d')
+    dim_qk = size(q, 'b h n [d]')
+    q_raw = q.float()
+    k_raw = expand_kv_heads_gqa(k.float(), heads, gqa_mod_layout)
+
+    q_f = k_f = q_intra = q_inter = k_intra = k_inter = q_span_ids = k_span_ids = None
+
+    if pos.has_dual_rotary:
+        q_cos, q_sin, k_cos, k_sin = pos_tensors[:4]
+        dim_pad = size(q_cos, '... [m]') * 2
+
+        q_intra = rotate_qk_tensor(q_raw, q_cos[:, 0], q_sin[:, 0], dim_qk, dim_pad)
+        q_inter = rotate_qk_tensor(q_raw, q_cos[:, 1], q_sin[:, 1], dim_qk, dim_pad)
+
+        k_intra_cos, k_inter_cos = (k_cos[:, :k_len], k_cos[:, k_len : 2 * k_len]) if pos.has_qk_pos_cutoff else (k_cos[:, 0], k_cos[:, 1])
+        k_intra_sin, k_inter_sin = (k_sin[:, :k_len], k_sin[:, k_len : 2 * k_len]) if pos.has_qk_pos_cutoff else (k_sin[:, 0], k_sin[:, 1])
+        k_intra = rotate_qk_tensor(k_raw, k_intra_cos, k_intra_sin, dim_qk, dim_pad)
+        k_inter = rotate_qk_tensor(k_raw, k_inter_cos, k_inter_sin, dim_qk, dim_pad)
+        q_span_ids, k_span_ids = pos.span_tensors
+    elif pos.has_dual_pope:
+        q_freqs, k_freqs = pos_tensors[0], pos_tensors[2]
+        intra_bias_ids = pos.bias_id_tensor if pos.pope_intra_bias_mode == 2 else None
+        theta_q_intra = subtract_pope_bias(rearrange(q_freqs[:, 0], 'b n d -> b 1 n d'), polar_bias, intra_bias_ids)
+        theta_q_inter = subtract_pope_bias(rearrange(q_freqs[:, 1], 'b n d -> b 1 n d'), polar_inter_bias)
+
+        k_intra_freqs, k_inter_freqs = (k_freqs[:, :k_len], k_freqs[:, k_len : 2 * k_len]) if pos.has_qk_pos_cutoff else (k_freqs[:, 0], k_freqs[:, 1])
+        theta_k_intra = rearrange(k_intra_freqs, 'b n d -> b 1 n d')
+        theta_k_inter = rearrange(k_inter_freqs, 'b n d -> b 1 n d')
+
+        q_mag, k_mag = F.softplus(q_raw), F.softplus(k_raw)
+        q_intra = torch.cat((q_mag * theta_q_intra.cos(), q_mag * theta_q_intra.sin()), dim = -1)
+        q_inter = torch.cat((q_mag * theta_q_inter.cos(), q_mag * theta_q_inter.sin()), dim = -1)
+        k_intra = torch.cat((k_mag * theta_k_intra.cos(), k_mag * theta_k_intra.sin()), dim = -1)
+        k_inter = torch.cat((k_mag * theta_k_inter.cos(), k_mag * theta_k_inter.sin()), dim = -1)
+        q_span_ids, k_span_ids = pos.span_tensors
+    elif pos.has_rotary:
+        dim_pad = size(pos_tensors[0], 'b n [m]') * 2
+        q_f = rotate_qk_tensor(q_raw, pos_tensors[0], pos_tensors[1], dim_qk, dim_pad)
+        k_f = rotate_qk_tensor(k_raw, pos_tensors[2][:, :k_len], pos_tensors[3][:, :k_len], dim_qk, dim_pad)
+    elif pos.has_pope:
+        theta_q = subtract_pope_bias(rearrange(pos_tensors[0], 'b n d -> b 1 n d'), polar_bias)
+        theta_k = rearrange(pos_tensors[2][:, :k_len], 'b n d -> b 1 n d')
+        q_mag, k_mag = F.softplus(q_raw), F.softplus(k_raw)
+        q_f = torch.cat((q_mag * theta_q.cos(), q_mag * theta_q.sin()), dim = -1)
+        k_f = torch.cat((k_mag * theta_k.cos(), k_mag * theta_k.sin()), dim = -1)
+    else:
+        q_f, k_f = q_raw, k_raw
+
+    q_tail = k_tail = None
+    if pos.has_qk_pos_cutoff:
+        if pos.has_pope or pos.has_dual_pope:
+            tail_bias = polar_bias if pos.has_pope else polar_inter_bias
+            tail_phase = subtract_pope_bias(rearrange(pos_tensors[2][:, -1:], 'b 1 d -> b 1 1 d'), tail_bias)
+            q_mag, k_mag = F.softplus(q_raw), F.softplus(k_raw)
+            q_tail = torch.cat((q_mag * tail_phase.cos(), q_mag * tail_phase.sin()), dim = -1)
+            k_tail = torch.cat((k_mag, torch.zeros_like(k_mag)), dim = -1)
+        else:
+            dim_pad = size(pos_tensors[0], '... [m]') * 2
+            q_tail = rotate_qk_tensor(q_raw, pos_tensors[2][:, -1:], pos_tensors[3][:, -1:], dim_qk, dim_pad)
+            k_tail = k_raw
+
+    return TiledPosQK(
+        q_f = q_f, k_f = k_f,
+        q_intra = q_intra, q_inter = q_inter,
+        k_intra = k_intra, k_inter = k_inter,
+        q_span_ids = q_span_ids, k_span_ids = k_span_ids,
+        q_tail = q_tail, k_tail = k_tail
+    )
+
+def materialize_rel_proj_bias(
+    rel_proj_pos_bias: tuple[Tensor, Tensor], q_len: int, k_len: int, prefix_kv: int,
+    *, max_past: int | None = None
+) -> Tensor:
     weights, bank = rel_proj_pos_bias
     batch, heads, _, _ = shape(weights, 'b h n r')
     max_dist = size(bank, 'r [d]')
 
-    pos_q = rearrange(torch.arange(q_len, device = weights.device) + (k_len - q_len), 'i -> i 1')
-    pos_k = rearrange(torch.arange(k_len, device = weights.device), 'j -> 1 j')
-    rel_dist = pos_q - pos_k
+    pos_q = torch.arange(q_len, device = weights.device) + (k_len - q_len)
+    pos_k = torch.arange(k_len, device = weights.device)
+    rel_dist = einx.subtract('i, j -> i j', pos_q, pos_k)
 
-    valid = (pos_k >= prefix_kv) & (rel_dist >= 0) & (rel_dist < max_dist)
+    valid = (rearrange(pos_k, 'j -> 1 j') >= prefix_kv) & (rel_dist >= 0) & (rel_dist < max_dist)
+    if exists(max_past):
+        valid = valid & (rel_dist <= max_past)
     curves = einsum(weights.float(), bank.float(), 'b h n r, r d -> b h n d')
     idx = repeat(rel_dist.clamp(0, max_dist - 1), 'i j -> b h i j', b = batch, h = heads)
     return curves.gather(-1, idx).masked_fill(~valid, 0.)
@@ -841,8 +1410,19 @@ def apply_pos_emb_fallback(
 # shared capability checks & input validation
 
 def is_valid_mask_shape(mask: Tensor, batch: int, heads: int, q_len: int, key_len: int) -> bool:
-    if is_shape(mask, 'b j', b = batch, j = key_len) or is_shape(mask, '1 j', j = key_len):
-        return True
+    if mask.ndim == 2:
+        if mask.shape[1] != key_len:
+            return False
+        return mask.shape[0] in (1, batch, q_len)
+    if mask.ndim == 3:
+        if mask.shape[1] != q_len or mask.shape[2] != key_len:
+            return False
+        m0 = mask.shape[0]
+        if m0 == 1:
+            return True
+        if m0 == batch == heads:
+            return False
+        return m0 in (batch, heads)
     if not is_shape(mask, 'mb mh mq mk', mk = key_len):
         return False
 
@@ -869,6 +1449,42 @@ def is_valid_freq_tensor(tensor: Tensor, batch: int, device: torch.device) -> bo
         return size(tensor, '[fb] n d') in (1, batch)
     return is_shape(tensor, 'fb 1 n d') and size(tensor, '[fb] 1 n d') in (1, batch)
 
+def is_valid_span_ids_tensor(tensor: Tensor, batch: int, seq_len: int, device: torch.device) -> bool:
+    if not torch.is_tensor(tensor) or tensor.device != device or tensor.is_floating_point() or tensor.dtype == torch.bool:
+        return False
+    if is_shape(tensor, 'n'):
+        return size(tensor, '[n]') >= seq_len
+    return is_shape(tensor, 'b n') and size(tensor, '[b] n') in (1, batch) and size(tensor, 'b [n]') >= seq_len
+
+def is_valid_pope_bias(bias: Tensor, heads: int, dim_qk: int, device: torch.device, multi: bool = False) -> bool:
+    if not torch.is_tensor(bias) or bias.device != device or not bias.is_floating_point():
+        return False
+    if multi:
+        if is_shape(bias, 'm h 1 d', h = heads, d = dim_qk):
+            return size(bias, '[m] h 1 d') >= 1
+        return is_shape(bias, 'm h d', h = heads, d = dim_qk) and size(bias, '[m] h d') >= 1
+    return is_shape(bias, 'h d', h = heads, d = dim_qk) or is_shape(bias, 'h 1 d', h = heads, d = dim_qk)
+
+def is_valid_rotary_entry(emb, batch: int, seq_len: int, dim_qk: int, device: torch.device) -> bool:
+    freqs, scale = unpack_rotary_pair(emb)
+    if not is_valid_freq_tensor(freqs, batch, device):
+        return False
+    freqs_len, rot_dim = shape(freqs, '... [n] [d]')
+    if not (divisible_by(rot_dim, 2) and rot_dim <= dim_qk and (seq_len == 0 or freqs_len >= seq_len)):
+        return False
+    if torch.is_tensor(scale):
+        if not is_valid_freq_tensor(scale, batch, device):
+            return False
+        scale_len, scale_dim = shape(scale, '... [n] [d]')
+        return scale_dim == rot_dim and (seq_len == 0 or scale_len >= seq_len)
+    return True
+
+def is_valid_pope_freqs(freqs, batch: int, seq_len: int, dim_qk: int, device: torch.device) -> bool:
+    if not exists(freqs) or not is_valid_freq_tensor(freqs, batch, device):
+        return False
+    freqs_len, freqs_dim = shape(freqs, '... [n] [d]')
+    return freqs_dim == dim_qk and (seq_len == 0 or freqs_len >= seq_len)
+
 def is_valid_pos_emb(
     batch: int, heads: int, q_len: int, key_len: int, dim_qk: int, device: torch.device,
     *,
@@ -878,46 +1494,74 @@ def is_valid_pos_emb(
     context_rotary_pos_emb = None,
     polar_pos_emb = None,
     rel_proj_pos_bias = None,
+    dual_rotary_pos_emb: DualRotaryPosEmb | None = None,
+    dual_polar_pos_emb: DualPolarPosEmb | None = None,
+    rel_pos_emb_max_past: int | None = None,
     pos_emb_prefix_kv: int = 0
 ) -> bool:
-    if (exists(rotary_pos_emb) and exists(polar_pos_emb)) or not (0 <= pos_emb_prefix_kv <= key_len):
+    if not is_valid_rel_pos_emb_max_past(rel_pos_emb_max_past) or (exists(rel_pos_emb_max_past) and talking_heads):
         return False
 
-    if exists(rotary_pos_emb):
-        for emb, seq_len in ((rotary_pos_emb, q_len), (default(context_rotary_pos_emb, rotary_pos_emb), key_len - pos_emb_prefix_kv)):
-            freqs, scale = unpack_rotary_pair(emb)
-            if not is_valid_freq_tensor(freqs, batch, device) or (torch.is_tensor(scale) and not is_valid_freq_tensor(scale, batch, device)):
-                return False
+    if (int(exists(rotary_pos_emb)) + int(exists(polar_pos_emb)) + int(exists(dual_rotary_pos_emb)) + int(exists(dual_polar_pos_emb)) > 1) or not (0 <= pos_emb_prefix_kv <= key_len):
+        return False
 
-            freqs_len, rot_dim = shape(freqs, '... [n] [d]')
-            if not divisible_by(rot_dim, 2) or rot_dim > dim_qk or (seq_len > 0 and freqs_len < seq_len):
-                return False
+    seq_k = key_len - pos_emb_prefix_kv
+
+    if exists(dual_rotary_pos_emb):
+        if talking_heads or not isinstance(dual_rotary_pos_emb, DualRotaryPosEmb):
+            return False
+        lane_entries = (
+            (dual_rotary_pos_emb.q_intra, q_len), (dual_rotary_pos_emb.q_inter, q_len),
+            (dual_rotary_pos_emb.k_intra, seq_k), (dual_rotary_pos_emb.k_inter, seq_k),
+        )
+        if not all(is_valid_rotary_entry(lane, batch, lane_len, dim_qk, device) for lane, lane_len in lane_entries):
+            return False
+        if not (is_valid_span_ids_tensor(dual_rotary_pos_emb.q_span_ids, batch, q_len, device) and is_valid_span_ids_tensor(dual_rotary_pos_emb.k_span_ids, batch, seq_k, device)):
+            return False
+
+    if exists(dual_polar_pos_emb):
+        if talking_heads or not isinstance(dual_polar_pos_emb, DualPolarPosEmb):
+            return False
+        q_intra_freqs, intra_bias = unpack_polar_pair(dual_polar_pos_emb.q_intra)
+        k_intra_freqs, _ = unpack_polar_pair(dual_polar_pos_emb.k_intra)
+        q_inter_freqs, inter_bias = unpack_polar_pair(dual_polar_pos_emb.q_inter)
+        k_inter_freqs, _ = unpack_polar_pair(dual_polar_pos_emb.k_inter)
+        lane_freqs = ((q_intra_freqs, q_len), (q_inter_freqs, q_len), (k_intra_freqs, seq_k), (k_inter_freqs, seq_k))
+        if not all(is_valid_pope_freqs(freqs, batch, lane_len, dim_qk, device) for freqs, lane_len in lane_freqs):
+            return False
+        multi_intra = exists(dual_polar_pos_emb.q_intra_bias_ids)
+        if multi_intra and not is_valid_span_ids_tensor(dual_polar_pos_emb.q_intra_bias_ids, batch, q_len, device):
+            return False
+        if exists(intra_bias) and not is_valid_pope_bias(intra_bias, heads, dim_qk, device, multi = multi_intra):
+            return False
+        if exists(inter_bias) and not is_valid_pope_bias(inter_bias, heads, dim_qk, device, multi = False):
+            return False
+        if not (is_valid_span_ids_tensor(dual_polar_pos_emb.q_span_ids, batch, q_len, device) and is_valid_span_ids_tensor(dual_polar_pos_emb.k_span_ids, batch, seq_k, device)):
+            return False
+
+    if exists(rotary_pos_emb):
+        k_rotary = default(context_rotary_pos_emb, rotary_pos_emb)
+        if not (is_valid_rotary_entry(rotary_pos_emb, batch, q_len, dim_qk, device) and is_valid_rotary_entry(k_rotary, batch, seq_k, dim_qk, device)):
+            return False
 
     if exists(polar_pos_emb):
         if talking_heads and dim_qk * 2 > 256:
             return False
-
         freqs, bias = unpack_polar_pair(polar_pos_emb)
-        if not is_valid_freq_tensor(freqs, batch, device):
+        if not is_valid_pope_freqs(freqs, batch, max(q_len, seq_k), dim_qk, device):
             return False
-
-        freqs_len, freqs_dim = shape(freqs, '... [n] [d]')
-        if freqs_dim != dim_qk or freqs_len < max(q_len, key_len - pos_emb_prefix_kv):
+        if exists(bias) and not is_valid_pope_bias(bias, heads, dim_qk, device):
             return False
-
-        if exists(bias):
-            valid_shape = is_shape(bias, 'h d', h = heads, d = dim_qk) or is_shape(bias, 'h 1 d', h = heads, d = dim_qk)
-            if bias.device != device or not bias.is_floating_point() or not valid_shape:
-                return False
 
     if exists(rel_proj_pos_bias):
         if (talking_heads and not allow_rel_proj_talking) or not (isinstance(rel_proj_pos_bias, tuple) and len(rel_proj_pos_bias) == 2):
             return False
-
         weights, bank = rel_proj_pos_bias
         if weights.device != device or bank.device != device or not (weights.is_floating_point() and bank.is_floating_point()):
             return False
         if not is_shape(weights, 'b h n r', b = batch, h = heads, n = q_len) or not is_shape(bank, 'r d', r = size(weights, 'b h n [r]')):
+            return False
+        if size(weights, 'b h n [r]') < 1 or size(bank, 'r [d]') < 1:
             return False
 
     return True
@@ -942,17 +1586,28 @@ def check_flash_shapes(
     context_rotary_pos_emb = None,
     polar_pos_emb = None,
     rel_proj_pos_bias = None,
+    dual_rotary_pos_emb: DualRotaryPosEmb | None = None,
+    dual_polar_pos_emb: DualPolarPosEmb | None = None,
+    rel_pos_emb_max_past: int | None = None,
     pos_emb_prefix_kv: int = 0
 ) -> tuple[int, int, int, int, int] | None:
     if (l2_distance or l2_distance_antipodal) and exists(minkowski_curvature):
         return None
     if (minkowski_geodesic or minkowski_antipodal) and not exists(minkowski_curvature):
         return None
+    non_dot = l2_distance or l2_distance_antipodal or exists(minkowski_curvature)
+    if non_dot and exists(dual_rotary_pos_emb) and any_rotary_non_unit_scale(dual_rotary_pos_emb = dual_rotary_pos_emb):
+        return None
+    if exists(rel_pos_emb_max_past) and non_dot:
+        if any_rotary_non_unit_scale(rotary_pos_emb, context_rotary_pos_emb, dual_rotary_pos_emb):
+            return None
 
     if not is_shape(q, 'b h n d'):
         return None
 
     batch, heads, q_len, dim_qk = shape(q, 'b h n d')
+    if heads < 1:
+        return None
 
     if not is_valid_minkowski_curvature(minkowski_curvature, heads, q.device):
         return None
@@ -968,7 +1623,7 @@ def check_flash_shapes(
 
     _, kv_heads, key_len, _ = shape(k, 'b hkv nk d')
 
-    if not divisible_by(heads, kv_heads) or not is_shape(v, 'b hkv nk dv', b = batch, hkv = kv_heads, nk = key_len):
+    if kv_heads < 1 or not divisible_by(heads, kv_heads) or not is_shape(v, 'b hkv nk dv', b = batch, hkv = kv_heads, nk = key_len):
         return None
 
     dim_v = size(v, 'b hkv nk [dv]')
@@ -982,7 +1637,10 @@ def check_flash_shapes(
         batch, heads, q_len, key_len, dim_qk, q.device,
         talking_heads = talking_heads, allow_rel_proj_talking = allow_rel_proj_talking,
         rotary_pos_emb = rotary_pos_emb, context_rotary_pos_emb = context_rotary_pos_emb,
-        polar_pos_emb = polar_pos_emb, rel_proj_pos_bias = rel_proj_pos_bias, pos_emb_prefix_kv = pos_emb_prefix_kv
+        polar_pos_emb = polar_pos_emb, rel_proj_pos_bias = rel_proj_pos_bias,
+        dual_rotary_pos_emb = dual_rotary_pos_emb, dual_polar_pos_emb = dual_polar_pos_emb,
+        rel_pos_emb_max_past = rel_pos_emb_max_past,
+        pos_emb_prefix_kv = pos_emb_prefix_kv
     ):
         return None
 
@@ -1015,6 +1673,241 @@ def validate_flash_qkv(q: Tensor, k: Tensor, v: Tensor, max_dim: int = 256) -> t
     shape(q, 'b (g hkv) n d', hkv = kv_heads)
     assert 1 <= dim_qk <= max_dim and 1 <= dim_v <= max_dim
     return k, v, batch, heads, kv_heads, q_len, k_len, dim_qk, dim_v
+
+# cpu cutoff inference attention (unrotated kv cache + recent/tail split)
+
+def apply_rotary_3d(tensor: Tensor, freqs_3d: Tensor, dim_qk: int, scale = 1., invert_scale: bool = False, prefix_pad: int = 0) -> Tensor:
+    dim_qk_pad = round_up_multiple(dim_qk, 2)
+    half_freqs = freqs_3d[..., ::2].float()
+
+    if torch.is_tensor(scale):
+        freq_scale = scale[..., ::2].float()
+        freq_scale = freq_scale.reciprocal() if invert_scale else freq_scale
+    else:
+        freq_scale = (float(scale) ** -1.) if invert_scale else float(scale)
+
+    cos = pad_right_at_dim_to(half_freqs.cos() * freq_scale, dim_qk_pad // 2, value = 1.)
+    sin = pad_right_at_dim_to(half_freqs.sin() * freq_scale, dim_qk_pad // 2, value = 0.)
+
+    if prefix_pad > 0:
+        cos = pad_left_at_dim(cos, prefix_pad, dim = -2, value = 1.)
+        sin = pad_left_at_dim(sin, prefix_pad, dim = -2, value = 0.)
+
+    return rotate_qk_tensor(tensor, cos, sin, dim_qk, dim_qk_pad)
+
+def pope_dot_product(q_mag: Tensor, theta_q: Tensor, k_mag: Tensor, theta_k: Tensor) -> Tensor:
+    return (
+        einsum(q_mag * theta_q.cos(), k_mag * theta_k.cos(), 'b h i d, b h j d -> b h i j')
+        + einsum(q_mag * theta_q.sin(), k_mag * theta_k.sin(), 'b h i d, b h j d -> b h i j')
+    )
+
+def can_use_cpu_cutoff_inference(
+    q: Tensor, k: Tensor, v: Tensor,
+    *,
+    training: bool = False,
+    dropout: float = 0.,
+    rel_pos_emb_max_past: int | None = None,
+    talking_heads: bool = False,
+    l2_distance: bool = False,
+    l2_distance_antipodal: bool = False,
+    minkowski_curvature = None,
+    cog_signed = False,
+    learned_distance_mlp = None,
+    rotary_pos_emb = None,
+    context_rotary_pos_emb = None,
+    dual_rotary_pos_emb = None,
+    **kwargs
+) -> bool:
+    if q.device.type != 'cpu' or k.device.type != 'cpu' or v.device.type != 'cpu':
+        return False
+    if training and (torch.is_grad_enabled() or dropout > 0.):
+        return False
+    if not exists(rel_pos_emb_max_past) or not is_valid_rel_pos_emb_max_past(rel_pos_emb_max_past):
+        return False
+    if talking_heads or l2_distance_antipodal or exists(minkowski_curvature) or has_cog_signed(cog_signed) or exists(learned_distance_mlp):
+        return False
+    if l2_distance and any_rotary_non_unit_scale(rotary_pos_emb, context_rotary_pos_emb, dual_rotary_pos_emb):
+        return False
+    return True
+
+def cpu_cutoff_inference_attention(
+    q: Tensor, k: Tensor, v: Tensor,
+    *,
+    causal: bool = True,
+    scale: float | None = None,
+    key_mask: Tensor | None = None,
+    attn_bias: Tensor | None = None,
+    softclamp_value: float | None = None,
+    sink_logits: Tensor | None = None,
+    gqa_mod_layout: bool = True,
+    l2_distance: bool = False,
+    rotary_pos_emb = None,
+    context_rotary_pos_emb = None,
+    polar_pos_emb = None,
+    dual_rotary_pos_emb: DualRotaryPosEmb | None = None,
+    dual_polar_pos_emb: DualPolarPosEmb | None = None,
+    rel_proj_pos_bias: tuple[Tensor, Tensor] | None = None,
+    pos_emb_prefix_kv: int = 0,
+    rel_pos_emb_max_past: int | None = None,
+    **_unused
+) -> Tensor:
+    if is_shape(k, 'b n d'):
+        k, v = rearrange(k, 'b n d -> b 1 n d'), rearrange(v, 'b n d -> b 1 n d')
+
+    batch, heads, q_len, dim_qk = shape(q, 'b h n d')
+    _, kv_heads, k_len, _ = shape(k, 'b hkv n d', b = batch, d = dim_qk)
+    dim_v = size(v, 'b hkv n [dv]', b = batch, hkv = kv_heads, n = k_len)
+    device, out_dtype = q.device, q.dtype
+
+    if q_len == 0 or k_len == 0:
+        return torch.zeros((batch, heads, q_len, dim_v), device = device, dtype = out_dtype)
+
+    assert causal and exists(rel_pos_emb_max_past) and is_valid_rel_pos_emb_max_past(rel_pos_emb_max_past)
+    cutoff = int(rel_pos_emb_max_past)
+    prefix_kv = int(pos_emb_prefix_kv)
+    seq_k = k_len - prefix_kv
+    causal_offset = k_len - q_len
+    score_scale = float(default(scale, dim_qk ** -0.5))
+
+    # split keys at tail_end: keys < tail_end are strictly past cutoff for every query
+    # and stay unrotated; keys >= tail_end hold at most q_len + cutoff recent entries
+
+    tail_end = max(0, causal_offset - cutoff)
+    has_past_tail = tail_end > 0
+    has_recent_tail_overlap = (q_len > 1) and ((q_len - 1 + causal_offset - tail_end) > cutoff)
+    needs_tail_scores = has_past_tail or has_recent_tail_overlap
+    recent_prefix = max(0, prefix_kv - tail_end)
+    recent_k_start = max(0, tail_end - prefix_kv)
+
+    q_float = q.float()
+    k_float = expand_kv_heads_gqa(k.float(), heads, gqa_mod_layout)
+    v_float = expand_kv_heads_gqa(v.float(), heads, gqa_mod_layout)
+    k_recent = k_float[:, :, tail_end:]
+
+    is_pope = exists(polar_pos_emb) or exists(dual_polar_pos_emb)
+    q_base, k_base = (F.softplus(q_float), F.softplus(k_float)) if is_pope else (q_float, k_float)
+    q_tail = dot_recent = None
+
+    def rotate_slice(tensor: Tensor, emb, target_len: int, *, start: int = 0, invert_scale: bool = False, prefix_pad: int = 0) -> tuple[Tensor, Tensor]:
+        raw_freqs, raw_scale = unpack_rotary_pair(emb)
+        full_freqs = normalize_freqs_3d(raw_freqs, batch, device)
+        freqs_slice = slice_right_at_dim(full_freqs, target_len, dim = -2)[:, start:]
+        scale_slice = slice_right_at_dim(normalize_freqs_3d(raw_scale, batch, device), target_len, dim = -2)[:, start:] if torch.is_tensor(raw_scale) else raw_scale
+        return apply_rotary_3d(tensor, freqs_slice, dim_qk, scale = scale_slice, invert_scale = invert_scale, prefix_pad = prefix_pad), full_freqs
+
+    def recent_key_pope_theta(full_freqs: Tensor) -> Tensor:
+        freqs_slice = slice_right_at_dim(full_freqs, seq_k, dim = -2)[:, recent_k_start:]
+        return rearrange(pad_left_at_dim(freqs_slice, recent_prefix, dim = -2, value = 0.), 'b n d -> b 1 n d')
+
+    def same_span_recent(q_span_ids_raw: Tensor, k_span_ids_raw: Tensor) -> Tensor:
+        q_spans = normalize_span_ids_2d(q_span_ids_raw, batch, q_len, device)[0]
+        k_spans = normalize_span_ids_2d(k_span_ids_raw, batch, seq_k, device, prefix_pad = prefix_kv)[0][:, tail_end:]
+        span_batch = max(size(q_spans, '[b] i'), size(k_spans, '[b] j'))
+        q_spans, k_spans = match_batch(q_spans, span_batch), match_batch(k_spans, span_batch)
+        return einx.equal('b i, b j -> b 1 i j', q_spans, k_spans) & rearrange(q_spans >= 0, 'b i -> b 1 i 1')
+
+    if exists(rotary_pos_emb):
+        q_rotated, _ = rotate_slice(q_float, rotary_pos_emb, q_len)
+        k_rotated_recent, full_k_freqs = rotate_slice(
+            k_recent, default(context_rotary_pos_emb, rotary_pos_emb), seq_k,
+            start = recent_k_start, invert_scale = True, prefix_pad = recent_prefix,
+        )
+        dot_recent = einsum(q_rotated, k_rotated_recent, 'b h i d, b h j d -> b h i j')
+        if needs_tail_scores:
+            q_tail = apply_rotary_3d(q_float, extract_tail_phase(full_k_freqs, cutoff), dim_qk)
+
+    elif exists(polar_pos_emb):
+        polar_freqs, polar_bias = unpack_polar_pair(polar_pos_emb)
+        full_freqs = normalize_freqs_3d(polar_freqs, batch, device).float()
+        theta_q = subtract_pope_bias(rearrange(slice_right_at_dim(full_freqs, q_len, dim = -2), 'b n d -> b 1 n d'), polar_bias)
+        dot_recent = pope_dot_product(q_base, theta_q, k_base[:, :, tail_end:], recent_key_pope_theta(full_freqs))
+        if needs_tail_scores:
+            tail_phase = subtract_pope_bias(rearrange(extract_tail_phase(full_freqs, cutoff), 'b 1 d -> b 1 1 d'), polar_bias)
+            q_tail = q_base * tail_phase.cos()
+
+    elif exists(dual_rotary_pos_emb):
+        dual_rotary = dual_rotary_pos_emb
+        q_intra, _ = rotate_slice(q_float, dual_rotary.q_intra, q_len)
+        q_inter, _ = rotate_slice(q_float, dual_rotary.q_inter, q_len)
+        k_intra_recent, _ = rotate_slice(k_recent, dual_rotary.k_intra, seq_k, start = recent_k_start, invert_scale = True, prefix_pad = recent_prefix)
+        k_inter_recent, inter_k_freqs_full = rotate_slice(k_recent, dual_rotary.k_inter, seq_k, start = recent_k_start, invert_scale = True, prefix_pad = recent_prefix)
+        dot_recent = torch.where(
+            same_span_recent(dual_rotary.q_span_ids, dual_rotary.k_span_ids),
+            einsum(q_intra, k_intra_recent, 'b h i d, b h j d -> b h i j'),
+            einsum(q_inter, k_inter_recent, 'b h i d, b h j d -> b h i j'),
+        )
+        if needs_tail_scores:
+            q_tail = apply_rotary_3d(q_float, extract_tail_phase(inter_k_freqs_full, cutoff), dim_qk)
+
+    elif exists(dual_polar_pos_emb):
+        dual_polar = dual_polar_pos_emb
+        q_intra_raw, intra_bias = unpack_polar_pair(dual_polar.q_intra)
+        q_inter_raw, inter_bias = unpack_polar_pair(dual_polar.q_inter)
+        k_intra_raw, _ = unpack_polar_pair(dual_polar.k_intra)
+        k_inter_raw, _ = unpack_polar_pair(dual_polar.k_inter)
+
+        k_intra_full = normalize_freqs_3d(k_intra_raw, batch, device).float()
+        k_inter_full = normalize_freqs_3d(k_inter_raw, batch, device).float()
+        intra_bias_ids = normalize_span_ids_2d(dual_polar.q_intra_bias_ids, batch, q_len, device)[0] if exists(dual_polar.q_intra_bias_ids) else None
+
+        q_intra_freqs = slice_right_at_dim(normalize_freqs_3d(q_intra_raw, batch, device).float(), q_len, dim = -2)
+        q_inter_freqs = slice_right_at_dim(normalize_freqs_3d(q_inter_raw, batch, device).float(), q_len, dim = -2)
+        theta_q_intra = subtract_pope_bias(rearrange(q_intra_freqs, 'b n d -> b 1 n d'), intra_bias, intra_bias_ids)
+        theta_q_inter = subtract_pope_bias(rearrange(q_inter_freqs, 'b n d -> b 1 n d'), inter_bias)
+
+        k_mag_recent = k_base[:, :, tail_end:]
+        dot_recent = torch.where(
+            same_span_recent(dual_polar.q_span_ids, dual_polar.k_span_ids),
+            pope_dot_product(q_base, theta_q_intra, k_mag_recent, recent_key_pope_theta(k_intra_full)),
+            pope_dot_product(q_base, theta_q_inter, k_mag_recent, recent_key_pope_theta(k_inter_full)),
+        )
+        if needs_tail_scores:
+            tail_phase = subtract_pope_bias(rearrange(extract_tail_phase(k_inter_full, cutoff), 'b 1 d -> b 1 1 d'), inter_bias)
+            q_tail = q_base * tail_phase.cos()
+
+    else:
+        dot = einsum(q_float, k_float, 'b h i d, b h j d -> b h i j')
+
+    rel_dist = einx.subtract('i, j -> i j', torch.arange(q_len, device = device) + causal_offset, torch.arange(k_len, device = device))
+
+    if exists(dot_recent):
+        if has_recent_tail_overlap:
+            in_window_recent = rearrange(rel_dist[:, tail_end:] <= cutoff, 'i j -> 1 1 i j')
+            dot_recent = torch.where(in_window_recent, dot_recent, einsum(q_tail, k_base[:, :, tail_end:], 'b h i d, b h j d -> b h i j'))
+        if has_past_tail:
+            dot_past = einsum(q_tail, k_base[:, :, :tail_end], 'b h i d, b h j d -> b h i j')
+            dot = torch.cat((dot_past, dot_recent), dim = -1)
+        else:
+            dot = dot_recent
+
+    if l2_distance:
+        q_norm_sq = reduce(q_base.square(), 'b h i d -> b h i 1', 'sum')
+        k_norm_sq = reduce(k_base.square(), 'b h j d -> b h 1 j', 'sum')
+        sim = (2.0 * dot - q_norm_sq - k_norm_sq) * score_scale
+    else:
+        sim = dot * score_scale
+
+    if exists(attn_bias):
+        sim = sim + normalize_attn_bias(attn_bias, batch, heads, q_len, k_len, device)[0]
+
+    if exists(rel_proj_pos_bias):
+        sim = sim + materialize_rel_proj_bias(rel_proj_pos_bias, q_len, k_len, prefix_kv, max_past = cutoff)
+
+    if exists(softclamp_value) and softclamp_value > 0.:
+        sim = torch.tanh(sim / softclamp_value) * softclamp_value
+
+    valid_mask = rearrange(rel_dist >= 0, 'i j -> 1 1 i j')
+    if exists(key_mask):
+        valid_mask = valid_mask & to_4d_bool_mask(key_mask.bool(), batch, heads, q_len, k_len, device, is_key_mask = True)
+    sim = sim.masked_fill(~valid_mask, float('-inf'))
+
+    if exists(sink_logits):
+        sink_col = repeat(sink_logits.float(), 'h -> b h q 1', b = batch, q = q_len) if is_shape(sink_logits, 'h') else rearrange(sink_logits.float(), 'b h q -> b h q 1')
+        attn_weights = torch.cat((sim, sink_col), dim = -1).softmax(dim = -1)[..., :-1]
+    else:
+        attn_weights = torch.nan_to_num(sim.softmax(dim = -1), nan = 0.0)
+
+    return einsum(attn_weights, v_float, 'b h i j, b h j d -> b h i d').to(out_dtype)
 
 def prepare_lucid_decode(
     q_new: Tensor, k_new: Tensor, v_new: Tensor, k_past: Tensor, y_past: Tensor, beta_new: Tensor | None,
@@ -1073,3 +1966,550 @@ def prepare_lucid_decode(
         y_new_out = torch.empty_like(v_new)
     )
     return plan, None
+
+# shared O(N)-memory differentiable tiled fallbacks (used by MPS & Triton AD / JVP / 2nd-order)
+
+def rmsnorm_jvp(k_norm: Tensor, inv_rms: Tensor, t_k: Tensor | None) -> tuple[Tensor | None, Tensor | None]:
+    if not exists(t_k):
+        return None, None
+    tk_f = t_k.float()
+    alpha = (inv_rms / float(k_norm.shape[-1])) * (tk_f * k_norm).sum(dim = -1)
+    t_k_norm = rearrange(inv_rms, 'b h n -> b h n 1') * tk_f - rearrange(alpha, 'b h n -> b h n 1') * k_norm
+    return t_k_norm.contiguous(), alpha.contiguous()
+
+def bias_to_4d(attn_bias: Tensor | None) -> Tensor | None:
+    if not exists(attn_bias):
+        return None
+    bf = attn_bias.float()
+    if bf.ndim == 2:
+        return rearrange(bf, 'i j -> 1 1 i j')
+    if bf.ndim == 3:
+        return rearrange(bf, 'h i j -> 1 h i j')
+    return bf
+
+def prep_sink_eff(sink_logits: Tensor | None, has_cog: bool, cog_mask_4d: Tensor | None) -> Tensor | None:
+    if not exists(sink_logits):
+        return None
+    sf = sink_logits.float()
+    s4 = rearrange(sf, 'h -> 1 h 1 1') if sf.ndim == 1 else rearrange(sf, 'b h i -> b h i 1')
+    return split_cog_sign_mag(s4, cog_mask_4d)[1] if has_cog else s4
+
+def tile_valid_mask(
+    q_start: int, q_end: int, k_start: int, k_end: int,
+    q_len: int, k_len: int, causal: bool, window_size: int,
+    mask_u8: Tensor | None, is_full_mask: bool, device: torch.device
+) -> Tensor | None:
+    causal_offset = k_len - q_len
+    qi = torch.arange(q_start, q_end, device = device)
+    kj = torch.arange(k_start, k_end, device = device)
+    dist = einx.subtract('i, j -> 1 1 i j', qi + causal_offset, kj)
+
+    valid = None
+    if causal:
+        valid = dist >= 0
+    if window_size > 0:
+        w = dist < window_size
+        valid = w if not exists(valid) else (valid & w)
+
+    if exists(mask_u8):
+        if is_full_mask:
+            q_sl = slice(q_start, q_end) if mask_u8.shape[2] > 1 else slice(None)
+            m_tile = mask_u8[:, :, q_sl, k_start:k_end] != 0
+        else:
+            m_tile = rearrange(mask_u8[:, k_start:k_end] != 0, 'b j -> b 1 1 j')
+        valid = m_tile if not exists(valid) else (valid & m_tile)
+
+    return valid
+
+def online_softmax_init(
+    sink_eff: Tensor | None, batch: int, heads: int, q_start: int, q_end: int, device: torch.device
+) -> tuple[Tensor, Tensor]:
+    ql = q_end - q_start
+    if exists(sink_eff):
+        s_slice = sink_eff[:, :, q_start:q_end] if sink_eff.shape[2] > 1 else sink_eff.expand(batch, heads, ql, 1)
+        with raw_kernel_context():
+            m_val = unwrap_primal(s_slice).clone()
+            is_neg_inf = torch.isneginf(m_val)
+            m_safe = torch.where(is_neg_inf, 0.0, m_val)
+        l_val = torch.where(is_neg_inf, 0.0, torch.exp(s_slice - m_safe))
+        return m_val, l_val
+    return (
+        torch.full((batch, heads, ql, 1), float('-inf'), device = device, dtype = torch.float32),
+        torch.zeros((batch, heads, ql, 1), device = device, dtype = torch.float32)
+    )
+
+def online_softmax_step(
+    sim_mag: Tensor, valid: Tensor | None, m_val: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
+    if exists(valid):
+        sim_mag = sim_mag.masked_fill(~valid, float('-inf'))
+    with raw_kernel_context():
+        tile_max = unwrap_primal(sim_mag).amax(dim = -1, keepdim = True)
+        new_m = torch.maximum(m_val, tile_max)
+        new_m_safe = torch.where(torch.isneginf(new_m), 0.0, new_m)
+        alpha = torch.where(torch.isneginf(m_val), 0.0, torch.exp(m_val - new_m_safe))
+    p = torch.exp(sim_mag - new_m_safe)
+    if exists(valid):
+        p = p.masked_fill(~valid, 0.0)
+    return p, alpha, new_m
+
+def eval_tiled_raw_score(
+    q_c: Tensor, k_c: Tensor,
+    score_mode: int, curv_val: Tensor | float
+) -> Tensor:
+    dot = einsum(q_c, k_c, 'b h i d, b h j d -> b h i j')
+    if score_mode == SCORE_MODE_DOT:
+        return dot
+
+    q_sq = reduce(q_c.square(), 'b h i d -> b h i 1', 'sum')
+    k_sq = reduce(k_c.square(), 'b h j d -> b h 1 j', 'sum')
+
+    if score_mode == SCORE_MODE_EUCLIDEAN:
+        return 2.0 * dot - q_sq - k_sq
+
+    if score_mode == SCORE_MODE_ANTIPODAL_EUCLIDEAN:
+        sum_sq = q_sq + k_sq
+        two_dot = 2.0 * dot
+        dp = ((sum_sq + two_dot).clamp(min = 0.0) + ANTIPODAL_EPS).sqrt()
+        dm = ((sum_sq - two_dot).clamp(min = 0.0) + ANTIPODAL_EPS).sqrt()
+        return dp - dm
+
+    from x_transformers.spaces import lorentz_sq_to_geodesic, minkowski_hyp_term
+
+    if torch.is_tensor(curv_val):
+        c = rearrange(curv_val.float(), '... -> (...)')
+        c = rearrange(c, 'h -> 1 h 1 1') if c.numel() > 1 else rearrange(c, '1 -> 1 1 1 1')
+    else:
+        c = float(curv_val)
+
+    hyp = minkowski_hyp_term(q_sq, k_sq, c)
+    if score_mode == SCORE_MODE_MINKOWSKI:
+        return dot - hyp
+
+    sm = (2.0 * (hyp - dot)).clamp(min = 0.0) + ANTIPODAL_EPS
+    gm = lorentz_sq_to_geodesic(sm, c)
+    if score_mode == SCORE_MODE_MINKOWSKI_GEOD:
+        return -gm
+
+    sp = (2.0 * (hyp + dot)).clamp(min = 0.0) + ANTIPODAL_EPS
+    return lorentz_sq_to_geodesic(sp, c) - gm
+
+def flash_tiled_forward(
+    q: Tensor, k: Tensor, v: Tensor,
+    *,
+    attn_bias: Tensor | None = None,
+    sink_logits: Tensor | None = None,
+    polar_bias: Tensor | None = None,
+    polar_inter_bias: Tensor | None = None,
+    rel_w: Tensor | None = None,
+    rel_bank: Tensor | None = None,
+    curv_in: Tensor | None = None,
+    mask_u8: Tensor | None = None,
+    is_full_mask: bool = False,
+    causal: bool = False,
+    scale: float = 1.0,
+    softclamp_value: float = 0.0,
+    window_size: int = 0,
+    gqa_mod_layout: bool = True,
+    pos: PreparedPosEmb,
+    pos_tensors: tuple[Tensor | None, ...],
+    score: PreparedScoreMode,
+    cog_mode: int,
+    cog_mask_bool: Tensor | None,
+    dropout_tile_fn: Callable[[int, int, int, int], Tensor] | None = None,
+    grad_masks: tuple = (None, None, None, None),
+    q_bucket: int = 64,
+    k_bucket: int = 64
+) -> Tensor:
+    from x_transformers.attend.grad_mask import (
+        has_any_grad_mask, materialize_grad_masks,
+        modulate_v_out, scale_grad, slice_grad_mask_4d
+    )
+
+    out_dtype = q.dtype
+    batch, heads, q_len, _ = shape(q, 'b h n d')
+    k_len, dim_v, device = k.shape[-2], v.shape[-1], q.device
+    causal_offset = k_len - q_len
+
+    has_gm = has_any_grad_mask(*grad_masks)
+    gm_q_4d = gm_k_4d = gm_v_4d = gm_b_4d = None
+    if has_gm:
+        gm_q_4d, gm_k_4d, gm_v_4d, gm_b_4d = materialize_grad_masks(grad_masks, batch, heads, q_len, k_len, device, torch.float32)
+
+    has_pope_bias_ad = (exists(polar_bias) and polar_bias.requires_grad) or (exists(polar_inter_bias) and polar_inter_bias.requires_grad)
+    split_pope_ad = has_gm and has_pope_bias_ad and (gm_q_4d is not gm_b_4d)
+    tiled = prepare_tiled_qk_pos(q, k, polar_bias, polar_inter_bias, pos, pos_tensors, heads, gqa_mod_layout)
+    tiled_det_pb = prepare_tiled_qk_pos(q, k, detach_optional(polar_bias), detach_optional(polar_inter_bias), pos, pos_tensors, heads, gqa_mod_layout) if split_pope_ad else None
+    tiled_pb_only = prepare_tiled_qk_pos(q.detach(), k.detach(), polar_bias, polar_inter_bias, pos, pos_tensors, heads, gqa_mod_layout) if split_pope_ad else None
+    v_f = expand_kv_heads_gqa(v.float(), heads, gqa_mod_layout)
+    bias_4d = bias_to_4d(attn_bias)
+
+    curv_val = curv_in if exists(curv_in) else score.curv_scalar
+    has_cog = cog_mode != COG_MODE_NONE
+    cog_mask_4d = rearrange(cog_mask_bool, 'h -> 1 h 1 1') if cog_mode == COG_MODE_PER_HEAD else None
+    sink_eff = prep_sink_eff(sink_logits, has_cog, cog_mask_4d)
+
+    out_chunks = []
+    for q_start in range(0, q_len, q_bucket):
+        q_end = min(q_len, q_start + q_bucket)
+        m_val, l_val = online_softmax_init(sink_eff, batch, heads, q_start, q_end, device)
+        acc = torch.zeros((batch, heads, q_end - q_start, dim_v), device = device, dtype = torch.float32)
+
+        k_lo = max(0, q_start + causal_offset - window_size + 1) if window_size > 0 else 0
+        k_hi = min(k_len, q_end - 1 + causal_offset + 1) if causal else k_len
+
+        for k_start in range(k_lo, k_hi, k_bucket):
+            k_end = min(k_hi, k_start + k_bucket)
+            mq_t = slice_grad_mask_4d(gm_q_4d, q_start, q_end, k_start, k_end) if has_gm else None
+            mk_t = slice_grad_mask_4d(gm_k_4d, q_start, q_end, k_start, k_end) if has_gm else None
+            mv_t = slice_grad_mask_4d(gm_v_4d, q_start, q_end, k_start, k_end) if has_gm else None
+            mb_t = slice_grad_mask_4d(gm_b_4d, q_start, q_end, k_start, k_end) if has_gm else None
+
+            def _tile_sim(src_tiled, q_det: bool, k_det: bool, curv_v):
+                if src_tiled.is_dual:
+                    qi_c = src_tiled.q_intra[:, :, q_start:q_end]
+                    qe_c = src_tiled.q_inter[:, :, q_start:q_end]
+                    ki_c = src_tiled.k_intra[:, :, k_start:k_end]
+                    ke_c = src_tiled.k_inter[:, :, k_start:k_end]
+                    if q_det:
+                        qi_c, qe_c = qi_c.detach(), qe_c.detach()
+                    if k_det:
+                        ki_c, ke_c = ki_c.detach(), ke_c.detach()
+                    sim_intra = eval_tiled_raw_score(qi_c, ki_c, score.score_mode, curv_v)
+                    sim_inter = eval_tiled_raw_score(qe_c, ke_c, score.score_mode, curv_v)
+                    q_spans, k_spans = src_tiled.q_span_ids[:, q_start:q_end], src_tiled.k_span_ids[:, k_start:k_end]
+                    span_b = max(size(q_spans, '[b] i'), size(k_spans, '[b] j'))
+                    q_spans, k_spans = match_batch(q_spans, span_b), match_batch(k_spans, span_b)
+                    same_span = einx.equal('b i, b j -> b 1 i j', q_spans, k_spans) & rearrange(q_spans >= 0, 'b i -> b 1 i 1')
+                    s_out = torch.where(same_span, sim_intra, sim_inter) * scale
+                else:
+                    q_c = src_tiled.q_f[:, :, q_start:q_end]
+                    k_c = src_tiled.k_f[:, :, k_start:k_end]
+                    if q_det:
+                        q_c = q_c.detach()
+                    if k_det:
+                        k_c = k_c.detach()
+                    s_out = eval_tiled_raw_score(q_c, k_c, score.score_mode, curv_v) * scale
+                if pos.has_qk_pos_cutoff:
+                    q_idx_l = torch.arange(q_start, q_end, device = device)
+                    k_idx_l = torch.arange(k_start, k_end, device = device)
+                    rel_d_l = einx.subtract('i, j -> i j', q_idx_l + causal_offset, k_idx_l)
+                    in_pos_w = rearrange(rel_d_l <= pos.pos_max_past, 'i j -> 1 1 i j')
+                    qt_c = src_tiled.q_tail[:, :, q_start:q_end]
+                    kt_c = src_tiled.k_tail[:, :, k_start:k_end]
+                    if q_det:
+                        qt_c = qt_c.detach()
+                    if k_det:
+                        kt_c = kt_c.detach()
+                    s_tail = eval_tiled_raw_score(qt_c, kt_c, score.score_mode, curv_v) * scale
+                    s_out = torch.where(in_pos_w, s_out, s_tail)
+                return s_out
+
+            if not has_gm:
+                sim = _tile_sim(tiled, False, False, curv_val)
+            elif (mq_t is mk_t) and (not (torch.is_tensor(curv_val) and curv_val.requires_grad) or mq_t is mb_t) and not split_pope_ad:
+                sim = scale_grad(_tile_sim(tiled, False, False, curv_val), mq_t)
+            else:
+                curv_d = curv_val.detach() if torch.is_tensor(curv_val) else curv_val
+                sim = _tile_sim(tiled, True, True, curv_d)
+                branches = [
+                    (_tile_sim(default(tiled_det_pb, tiled), False, True, curv_d), mq_t),
+                    (_tile_sim(tiled, True, False, curv_d), mk_t),
+                ]
+                if split_pope_ad:
+                    branches.append((_tile_sim(tiled_pb_only, False, True, curv_d), mb_t))
+                if torch.is_tensor(curv_val) and curv_val.requires_grad:
+                    branches.append((_tile_sim(tiled, True, True, curv_val), mb_t))
+                for s_br, m_br in branches:
+                    sim = sim + (scale_grad(s_br, m_br) - s_br.detach())
+
+            if exists(bias_4d):
+                q_sl = slice(q_start, q_end) if bias_4d.shape[2] > 1 else slice(None)
+                sim = sim + scale_grad(bias_4d[:, :, q_sl, k_start:k_end], mb_t)
+
+            if pos.has_rel_proj and exists(rel_w) and exists(rel_bank):
+                q_idx = torch.arange(q_start, q_end, device = device)
+                k_idx = torch.arange(k_start, k_end, device = device)
+                rel_dist = einx.subtract('i, j -> i j', q_idx + causal_offset, k_idx)
+                rel_valid = (rearrange(k_idx, 'j -> 1 j') >= pos.prefix_kv) & (rel_dist >= 0) & (rel_dist < pos.rel_max_dist)
+                if pos.has_pos_cutoff:
+                    rel_valid = rel_valid & (rel_dist <= pos.pos_max_past)
+                curves = einsum(rel_w[:, :, q_start:q_end].float(), rel_bank.float(), 'b h i r, r d -> b h i d')
+                dist_idx = repeat(rel_dist.clamp(0, pos.rel_max_dist - 1), 'i j -> b h i j', b = batch, h = heads)
+                rel_b = curves.gather(-1, dist_idx).masked_fill(rearrange(~rel_valid, 'i j -> 1 1 i j'), 0.0)
+                sim = sim + scale_grad(rel_b, mb_t)
+
+            if softclamp_value > 0.:
+                sim = torch.tanh(sim / softclamp_value) * softclamp_value
+
+            sim_sign, sim_mag = split_cog_sign_mag(sim, cog_mask_4d) if has_cog else (None, sim)
+            valid = tile_valid_mask(q_start, q_end, k_start, k_end, q_len, k_len, causal, window_size, mask_u8, is_full_mask, device)
+            p, alpha, m_val = online_softmax_step(sim_mag, valid, m_val)
+
+            l_val = l_val * alpha + p.sum(dim = -1, keepdim = True)
+            p_eff = (p * sim_sign) if has_cog else p
+            if exists(dropout_tile_fn):
+                p_eff = p_eff * dropout_tile_fn(q_start, q_end, k_start, k_end)
+            acc = acc * alpha + modulate_v_out(p_eff, v_f[:, :, k_start:k_end], mv_t, 'bhij,bhjd->bhid')
+
+        out_chunks.append((acc / torch.where(l_val == 0.0, 1.0, l_val)).to(out_dtype))
+
+    return torch.cat(out_chunks, dim = -2)
+
+def talking_heads_tiled_forward(
+    q: Tensor, k: Tensor, v: Tensor,
+    *,
+    attn_bias: Tensor | None = None,
+    sink_logits: Tensor | None = None,
+    pre_w: Tensor | None = None,
+    post_w: Tensor | None = None,
+    ps_w: Tensor | None = None,
+    curv_in: Tensor | None = None,
+    mask_u8: Tensor | None = None,
+    is_full_mask: bool = False,
+    causal: bool = False,
+    scale: float = 1.0,
+    softclamp_value: float = 0.0,
+    window_size: int = 0,
+    gqa_mod_layout: bool = True,
+    score: PreparedScoreMode,
+    cog_mode: int,
+    cog_mask_bool: Tensor | None,
+    dropout_tile_fn: Callable[[int, int, int, int], Tensor] | None = None,
+    grad_masks: tuple = (None, None, None, None),
+    q_bucket: int = 32,
+    k_bucket: int = 64
+) -> Tensor:
+    from x_transformers.attend.grad_mask import (
+        has_any_grad_mask, materialize_grad_masks, modulate_sim_grad,
+        modulate_v_out, scale_grad, slice_grad_mask_4d
+    )
+
+    out_dtype = q.dtype
+    batch, heads, q_len, _ = shape(q, 'b h n d')
+    k_len, dim_v, device = k.shape[-2], v.shape[-1], q.device
+    causal_offset = k_len - q_len
+
+    has_gm = has_any_grad_mask(*grad_masks)
+    gm_q_4d = gm_k_4d = gm_v_4d = gm_b_4d = None
+    if has_gm:
+        gm_q_4d, gm_k_4d, gm_v_4d, gm_b_4d = materialize_grad_masks(grad_masks, batch, heads, q_len, k_len, device, torch.float32)
+
+    q_f = q.float()
+    k_f = expand_kv_heads_gqa(k.float(), heads, gqa_mod_layout)
+    v_f = expand_kv_heads_gqa(v.float(), heads, gqa_mod_layout)
+    bias_4d = bias_to_4d(attn_bias)
+
+    curv_val = curv_in if exists(curv_in) else score.curv_scalar
+    has_cog = cog_mode != COG_MODE_NONE
+    cog_mask_4d = rearrange(cog_mask_bool, 'h -> 1 h 1 1') if cog_mode == COG_MODE_PER_HEAD else None
+    sink_eff = prep_sink_eff(sink_logits, has_cog, cog_mask_4d)
+
+    def norm_w(w: Tensor | None) -> Tensor | None:
+        return (rearrange(w, 'h1 h2 1 1 -> h1 h2') if w.ndim == 4 else w).float() if exists(w) else None
+
+    pre_m, post_m, ps_m = norm_w(pre_w), norm_w(post_w), norm_w(ps_w)
+
+    def score_tile(qc: Tensor, kc: Tensor, q_start: int, q_end: int, k_start: int, k_end: int):
+        mq_t = slice_grad_mask_4d(gm_q_4d, q_start, q_end, k_start, k_end) if has_gm else None
+        mk_t = slice_grad_mask_4d(gm_k_4d, q_start, q_end, k_start, k_end) if has_gm else None
+        mb_t = slice_grad_mask_4d(gm_b_4d, q_start, q_end, k_start, k_end) if has_gm else None
+        raw_sim = modulate_sim_grad(
+            lambda qi, ki, ps: eval_tiled_raw_score(qi, ki, score.score_mode, ps[0]) * scale,
+            qc, kc, params = (curv_val,), m_q = mq_t, m_k = mk_t, m_bias = mb_t
+        )
+        ps_scale = einsum(raw_sim, ps_m, 'b h i j, o h -> b o i j') if exists(ps_m) else None
+        sim = einsum(raw_sim, pre_m, 'b h i j, o h -> b o i j') if exists(pre_m) else raw_sim
+        if exists(bias_4d):
+            q_sl = slice(q_start, q_end) if bias_4d.shape[2] > 1 else slice(None)
+            sim = sim + scale_grad(bias_4d[:, :, q_sl, k_start:k_end], mb_t)
+        if softclamp_value > 0.:
+            sim = torch.tanh(sim / softclamp_value) * softclamp_value
+        sim_sign, sim_mag = split_cog_sign_mag(sim, cog_mask_4d) if has_cog else (None, sim)
+        return sim_mag, sim_sign, ps_scale
+
+    out_chunks = []
+    for q_start in range(0, q_len, q_bucket):
+        q_end = min(q_len, q_start + q_bucket)
+        qc = q_f[:, :, q_start:q_end]
+        k_lo = max(0, q_start + causal_offset - window_size + 1) if window_size > 0 else 0
+        k_hi = min(k_len, q_end - 1 + causal_offset + 1) if causal else k_len
+
+        m_val, l_val = online_softmax_init(sink_eff, batch, heads, q_start, q_end, device)
+        for k_start in range(k_lo, k_hi, k_bucket):
+            k_end = min(k_hi, k_start + k_bucket)
+            sim_mag, _, _ = score_tile(qc, k_f[:, :, k_start:k_end], q_start, q_end, k_start, k_end)
+            valid = tile_valid_mask(q_start, q_end, k_start, k_end, q_len, k_len, causal, window_size, mask_u8, is_full_mask, device)
+            p, alpha, m_val = online_softmax_step(sim_mag, valid, m_val)
+            l_val = l_val * alpha + p.sum(dim = -1, keepdim = True)
+
+        empty = l_val == 0.0
+        lse = m_val + torch.where(empty, 0.0, torch.where(empty, 1.0, l_val).log())
+        lse_safe = torch.where(torch.isneginf(lse), 0.0, lse)
+
+        acc = torch.zeros((batch, heads, q_end - q_start, dim_v), device = device, dtype = torch.float32)
+        for k_start in range(k_lo, k_hi, k_bucket):
+            k_end = min(k_hi, k_start + k_bucket)
+            mv_t = slice_grad_mask_4d(gm_v_4d, q_start, q_end, k_start, k_end) if has_gm else None
+            sim_mag, sim_sign, ps_scale = score_tile(qc, k_f[:, :, k_start:k_end], q_start, q_end, k_start, k_end)
+            valid = tile_valid_mask(q_start, q_end, k_start, k_end, q_len, k_len, causal, window_size, mask_u8, is_full_mask, device)
+            if exists(valid):
+                sim_mag = sim_mag.masked_fill(~valid, float('-inf'))
+            p = torch.exp(sim_mag - lse_safe)
+            if exists(valid):
+                p = p.masked_fill(~valid, 0.0)
+            if has_cog:
+                p = p * sim_sign
+            if exists(dropout_tile_fn):
+                p = p * dropout_tile_fn(q_start, q_end, k_start, k_end)
+            if exists(post_m):
+                p = einsum(p, post_m, 'b h i j, o h -> b o i j')
+            if exists(ps_scale):
+                p = p * ps_scale
+            acc = acc + modulate_v_out(p, v_f[:, :, k_start:k_end], mv_t, 'bhij,bhjd->bhid')
+
+        out_chunks.append(acc.to(out_dtype))
+
+    return torch.cat(out_chunks, dim = -2)
+
+def ld_eval_tile(
+    qc: Tensor,
+    kc: Tensor,
+    w_flat: Tensor,
+    b_flat: Tensor,
+    spec: FusableMLPSpec,
+    rest_layout: tuple[tuple[int, int, int, int, int], ...]
+) -> Tensor:
+    from x_transformers.attend.learned_distance_mlp import ACTIVATION_ID_TO_FN
+
+    h_mlp = w_flat.shape[0]
+    wf = w_flat.float()
+    bf = b_flat.float()
+    h = ACTIVATION_ID_TO_FN[spec.act_ids[0]](qc.unsqueeze(-2) - kc.unsqueeze(-3))
+
+    for in_dim, out_dim, w_off, b_off, act_id in rest_layout:
+        w_slice = wf[:, w_off : w_off + in_dim * out_dim].reshape(h_mlp, in_dim, out_dim)
+        b_slice = bf[:, b_off : b_off + out_dim].reshape(h_mlp, out_dim)
+        if spec.per_head:
+            h = einsum(h, w_slice, 'b h i j m, h m o -> b h i j o') + b_slice.view(1, h_mlp, 1, 1, out_dim)
+        else:
+            h = torch.matmul(h, w_slice[0]) + b_slice[0]
+        if act_id >= 0:
+            h = ACTIVATION_ID_TO_FN[act_id](h)
+
+    return h.squeeze(-1)
+
+def ld_pairwise_chunked(
+    q_proj: Tensor,
+    k_proj: Tensor,
+    w_flat: Tensor,
+    b_flat: Tensor,
+    spec: FusableMLPSpec,
+    rest_layout: tuple[tuple[int, int, int, int, int], ...],
+    gqa_mod_layout: bool,
+    q_bucket: int = 32
+) -> Tensor:
+    batch, heads, m, _ = shape(q_proj, 'b h m c')
+    n = k_proj.shape[-2]
+    if m == 0 or n == 0:
+        return zero_output_with_grad((batch, heads, m, n), torch.float32, q_proj.device, q_proj, k_proj, w_flat, b_flat)
+
+    with torch.amp.autocast(device_type = q_proj.device.type, enabled = False):
+        sign_scale = -1.0 if spec.negate else 1.0
+        qf = q_proj.float()
+        kf = expand_kv_heads_gqa(k_proj.float(), heads, gqa_mod_layout)
+
+        chunks = []
+        for q_start in range(0, m, q_bucket):
+            q_end = min(m, q_start + q_bucket)
+            chunk = ld_eval_tile(qf[:, :, q_start:q_end], kf, w_flat, b_flat, spec, rest_layout)
+            chunks.append(chunk * sign_scale if spec.negate else chunk)
+
+        return torch.cat(chunks, dim = -2) if len(chunks) > 1 else chunks[0]
+
+def ld_flash_tiled(
+    q_proj: Tensor,
+    k_proj: Tensor,
+    v: Tensor,
+    w_flat: Tensor,
+    b_flat: Tensor,
+    sink_logits: Tensor | None,
+    attn_bias: Tensor | None,
+    rel_w: Tensor | None,
+    rel_bank: Tensor | None,
+    mask_u8: Tensor | None,
+    is_full_mask: bool,
+    causal: bool,
+    eff_scale: float,
+    softclamp_value: float,
+    window_size: int,
+    gqa_mod_layout: bool,
+    pos: PreparedPosEmb,
+    spec: FusableMLPSpec,
+    rest_layout: tuple[tuple[int, int, int, int, int], ...],
+    cog_mode: int,
+    cog_mask_bool: Tensor | None,
+    dropout_tile_fn: Callable[[int, int, int, int], Tensor] | None = None,
+    q_bucket: int = 32,
+    k_bucket: int = 32
+) -> Tensor:
+    out_dtype = q_proj.dtype
+    batch, heads, q_len, _ = shape(q_proj, 'b h n c')
+    k_len = k_proj.shape[-2]
+    dim_v = v.shape[-1]
+    device = q_proj.device
+    causal_offset = k_len - q_len
+
+    with torch.amp.autocast(device_type = device.type, enabled = False):
+        qf = q_proj.float()
+        kf = expand_kv_heads_gqa(k_proj.float(), heads, gqa_mod_layout)
+        vf = expand_kv_heads_gqa(v.float(), heads, gqa_mod_layout)
+        bias_4d = bias_to_4d(attn_bias)
+
+        has_cog = cog_mode != COG_MODE_NONE
+        cog_mask_4d = rearrange(cog_mask_bool, 'h -> 1 h 1 1') if cog_mode == COG_MODE_PER_HEAD else None
+        sink_eff = prep_sink_eff(sink_logits, has_cog, cog_mask_4d)
+
+        out_chunks = []
+        for q_start in range(0, q_len, q_bucket):
+            q_end = min(q_len, q_start + q_bucket)
+            qc = qf[:, :, q_start:q_end]
+            m_val, l_val = online_softmax_init(sink_eff, batch, heads, q_start, q_end, device)
+            acc = torch.zeros((batch, heads, q_end - q_start, dim_v), device = device, dtype = torch.float32)
+
+            k_lo = max(0, q_start + causal_offset - window_size + 1) if window_size > 0 else 0
+            k_hi = min(k_len, q_end - 1 + causal_offset + 1) if causal else k_len
+
+            for k_start in range(k_lo, k_hi, k_bucket):
+                k_end = min(k_hi, k_start + k_bucket)
+                sim = ld_eval_tile(qc, kf[:, :, k_start:k_end], w_flat, b_flat, spec, rest_layout) * eff_scale
+
+                if exists(bias_4d):
+                    q_sl = slice(q_start, q_end) if bias_4d.shape[2] > 1 else slice(None)
+                    sim = sim + bias_4d[:, :, q_sl, k_start:k_end]
+
+                if pos.has_rel_proj and exists(rel_w) and exists(rel_bank):
+                    qi = torch.arange(q_start, q_end, device = device).unsqueeze(1)
+                    kj = torch.arange(k_start, k_end, device = device).unsqueeze(0)
+                    dist = qi + causal_offset - kj
+                    r_valid = (kj >= pos.prefix_kv) & (dist >= 0) & (dist < pos.rel_max_dist)
+                    curves = einsum(rel_w[:, :, q_start:q_end].float(), rel_bank.float(), 'b h i r, r d -> b h i d')
+                    idx = repeat(dist.clamp(0, pos.rel_max_dist - 1), 'i j -> b h i j', b = batch, h = heads)
+                    sim = sim + curves.gather(-1, idx).masked_fill(~r_valid, 0.0)
+
+                if softclamp_value > 0.:
+                    sim = torch.tanh(sim / softclamp_value) * softclamp_value
+
+                sim_sign, sim_mag = split_cog_sign_mag(sim, cog_mask_4d) if has_cog else (None, sim)
+                valid = tile_valid_mask(q_start, q_end, k_start, k_end, q_len, k_len, causal, window_size, mask_u8, is_full_mask, device)
+                p, alpha, m_val = online_softmax_step(sim_mag, valid, m_val)
+
+                l_val = l_val * alpha + p.sum(dim = -1, keepdim = True)
+                p_eff = (p * sim_sign) if has_cog else p
+                if exists(dropout_tile_fn):
+                    p_eff = p_eff * dropout_tile_fn(q_start, q_end, k_start, k_end)
+                acc = acc * alpha + einsum(p_eff, vf[:, :, k_start:k_end], 'b h i j, b h j d -> b h i d')
+
+            out_chunks.append((acc / torch.where(l_val == 0.0, 1.0, l_val)).to(out_dtype))
+
+        return torch.cat(out_chunks, dim = -2)

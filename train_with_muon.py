@@ -1,5 +1,7 @@
 # /// script
 # dependencies = [
+#   "numpy",
+#   "tqdm",
 #   "x-transformers",
 #   "adam-atan2-pytorch>=0.2.4",
 # ]

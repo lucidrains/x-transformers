@@ -42,7 +42,7 @@ def with_seed(seed):
     return decorator
 
 @param('query_len', (1, 5))
-@param('metric', ('dot', 'l2', 'antipodal', 'minkowski'))
+@param('metric', ('dot', 'l2', 'antipodal', 'minkowski', 'grad_mask'))
 def test_grouped_attention_matches_repeated_kv(query_len, metric):
     attend = Attend(
         heads = 6,
@@ -55,6 +55,9 @@ def test_grouped_attention_matches_repeated_kv(query_len, metric):
     k = torch.randn(2, 2, 9, 8, requires_grad = True)
     v = torch.randn(2, 2, 9, 4, requires_grad = True)
     kwargs = dict(mask = torch.rand(2, 9) > 0.5, minkowski_curvature = 0.5 if metric == 'minkowski' else None)
+
+    if metric == 'grad_mask':
+        kwargs['grad_mask'] = torch.rand(2, 6, query_len, 9)
 
     out, intermediate = attend(q, k, v, **kwargs)
     expected, reference = attend(q, k.repeat(1, 3, 1, 1), v.repeat(1, 3, 1, 1), **kwargs)
@@ -1754,7 +1757,50 @@ def test_beam_search(stochastic):
     assert beams.shape == (4, 2, 10)
     assert scores.shape == (4, 2)
 
-def test_beam_search_kv_cache_parity():
+    # unbatched prompt + single-step sorting
+
+    single_beams, single_scores = wrapper.beam_search(x[0, :1], 1, beams = 4, return_beams_and_scores = True, stochastic = stochastic)
+
+    assert single_beams.shape == (4, 1) and single_scores.shape == (4,)
+    assert (single_scores[:-1] >= single_scores[1:]).all()
+
+    # eos completion, score preservation, prompt-eos immunity, and early stopping
+
+    probs = torch.tensor([[0.05, 0.45, 0.49, 0.01], [0.60, 0.01, 0.38, 0.01], [0.30, 0.68, 0.01, 0.01], [0.25] * 4])
+
+    class TransitionModel(Module):
+        max_seq_len, can_cache_kv, add_continuous_pred_head = 16, False, False
+        def forward(self, x, **kwargs):
+            return probs[x].log(), None
+
+    eos_wrapper = AutoregressiveWrapper(TransitionModel(), pad_value = 3)
+    prompts = torch.tensor([[0, 1], [0, 2]])
+    expected = torch.tensor([[[0, 3, 3], [1, 0, 3]], [[2, 1, 0], [0, 3, 3]]])
+
+    for seq_len in (2, 8):
+        eos_beams, eos_scores = eos_wrapper.beam_search(
+            prompts, seq_len, beams = 2, eos_token = 0,
+            stochastic = stochastic, filter_logits_fn = 'top_k', filter_kwargs = dict(k = 2),
+            return_beams_and_scores = True
+        )
+        second = 0.38 * 0.68 * (0.60 if seq_len > 2 else 1.)
+        assert torch.equal(eos_beams, expected[..., :seq_len])
+        assert torch.allclose(eos_scores, torch.tensor([[0.60, 0.68 * 0.60], [second, 0.30]]).log())
+
+    if stochastic:
+        st_beams, st_scores = eos_wrapper.beam_search(prompts, 5, beams = 2, eos_token = 0, stochastic = True, return_beams_and_scores = True)
+        assert (st_scores[0] >= st_scores[1]).all()
+        for b in range(2):
+            for k in range(2):
+                seq = st_beams[k, b].tolist()
+                end = seq.index(0) + 1 if 0 in seq else len(seq)
+                assert all(tok == 3 for tok in seq[end:])
+                states = [prompts[b, -1].item(), *seq[:end]]
+                expected_score = sum(probs[s, t].log().item() for s, t in zip(states, states[1:]))
+                assert torch.isclose(st_scores[k, b], torch.tensor(expected_score))
+
+@param('use_eos', (False, True))
+def test_beam_search_kv_cache_parity(use_eos):
     from x_transformers import TransformerWrapper, Decoder, AutoregressiveWrapper
 
     torch.manual_seed(0)
@@ -1768,40 +1814,29 @@ def test_beam_search_kv_cache_parity():
             heads = 2,
             rotary_pos_emb = True
         )
-    )
+    ).eval()
 
-    wrapper = AutoregressiveWrapper(model)
+    wrapper = AutoregressiveWrapper(model, pad_value = 10)
     prompts = torch.tensor([[1, 2, 3], [4, 5, 6]])
 
-    uncached_beams, uncached_scores = wrapper.beam_search(
-        prompts,
-        seq_len = 5,
-        beams = 3,
-        cache_kv = False,
-        return_beams_and_scores = True
-    )
+    first_log_probs = model(prompts)[0, -1].log_softmax(dim = -1)
+    eos_token = first_log_probs.argmax().item() if use_eos else None
+    kwargs = dict(seq_len = 5, beams = 3, eos_token = eos_token)
 
-    cached_beams, cached_scores = wrapper.beam_search(
-        prompts,
-        seq_len = 5,
-        beams = 3,
-        cache_kv = True,
-        return_beams_and_scores = True
-    )
+    uncached_beams, uncached_scores = wrapper.beam_search(prompts, cache_kv = False, return_beams_and_scores = True, **kwargs)
+    cached_beams, cached_scores = wrapper.beam_search(prompts, cache_kv = True, return_beams_and_scores = True, **kwargs)
+    unrestricted_beams, unrestricted_scores = wrapper.beam_search(prompts, restrict_to_max_seq_len = False, return_beams_and_scores = True, **kwargs)
 
     assert torch.equal(cached_beams, uncached_beams)
     assert torch.allclose(cached_scores, uncached_scores, atol = 1e-5)
 
-    unrestricted_beams, unrestricted_scores = wrapper.beam_search(
-        prompts,
-        seq_len = 5,
-        beams = 3,
-        restrict_to_max_seq_len = False,
-        return_beams_and_scores = True
-    )
-
     assert torch.equal(unrestricted_beams, uncached_beams)
     assert torch.allclose(unrestricted_scores, uncached_scores, atol = 1e-5)
+
+    if use_eos:
+        assert torch.equal(wrapper.beam_search(prompts, **kwargs), cached_beams[0])
+        assert cached_beams[0, 0, 0] == eos_token and (cached_beams[0, 0, 1:] == wrapper.pad_value).all()
+        assert torch.allclose(cached_scores[0, 0], first_log_probs[eos_token], atol = 1e-5)
 
 @param('cache_kv', (False, True))
 @param('per_layer', (False, True))
@@ -2125,8 +2160,10 @@ def test_accept_layer_intermediates():
     assert embeds.shape == (3, 16, 64)
 
 @param('use_loss_weight', (False, True))
+@param('schedule', ('linear', 'cosine'))
 def test_simple_mdlm(
-    use_loss_weight
+    use_loss_weight,
+    schedule
 ):
     from x_transformers.nonautoregressive_wrapper import NonAutoregressiveWrapper
 
@@ -2143,12 +2180,14 @@ def test_simple_mdlm(
     nar = NonAutoregressiveWrapper(
         model,
         mask_id = 128,
+        schedule = schedule,
         use_simple_mdlm_loss_weight = use_loss_weight
     )
 
-    seq = torch.randint(0, 128, (1, 32))
+    seq = torch.randint(0, 128, (2, 32))
 
     loss = nar(seq)
+    assert torch.isfinite(loss.loss) and loss.loss.item() > 0
     loss.loss.backward()
 
 def test_nar_custom_schedule():
@@ -2178,6 +2217,34 @@ def test_nar_custom_schedule():
 
     sampled = nar.generate()
     assert sampled.shape == (32,)
+
+    # retained token remasking and critic labels on unmasked positions
+
+    base_logits = torch.tensor([[[5., 0., -10.], [3., 0., -10.], [2., 0., -10.], [1., 0., -10.]]])
+    flip_logits = torch.tensor([[[0., 5., -10.], [3., 0., -10.], [2., 0., -10.], [1., 0., -10.]]])
+
+    class StubNet(Module):
+        emb_dim, num_tokens, max_seq_len, output_is_log_prob = 4, 3, 4, False
+        def forward(self, seq, return_logits_and_embeddings = False, **kwargs):
+            logits = flip_logits if (seq != 2).any() else base_logits
+            return (logits, None) if return_logits_and_embeddings else logits
+
+    stub = StubNet()
+
+    for can_remask in (False, True):
+        remask_nar = NonAutoregressiveWrapper(stub, mask_id = 2, steps = 4, can_mask_prev_unmasked = can_remask)
+        assert remask_nar.generate(start_temperature = 0.).tolist() == [int(can_remask), 0, 0, 0]
+
+    orig_seq = torch.ones((1, 4), dtype = torch.long)
+    critic_nar = NonAutoregressiveWrapper(
+        stub,
+        mask_id = 2,
+        schedule = lambda t: torch.full_like(t, 0.25),
+        token_critic = lambda x: torch.where(x != orig_seq, 10., -10.)[..., None],
+        use_simple_mdlm_loss_weight = False
+    )
+
+    assert critic_nar(orig_seq, only_train_critic = True, generator_sample_temperature = 1e-3).critic_loss < 1e-3
 
 def test_qk_clip_attn():
     from x_transformers import Attention
@@ -2559,6 +2626,61 @@ def test_continuous_transformer_external_projects():
     logits = model(x)
 
     assert logits.shape == (1, 16, 16)
+
+def test_continuous_transformer_return_mems():
+    from x_transformers.continuous import ContinuousTransformerWrapper
+
+    torch.manual_seed(0)
+
+    model = ContinuousTransformerWrapper(
+        dim_in = 8,
+        dim_out = 8,
+        max_seq_len = 32,
+        max_mem_len = 10,
+        attn_layers = Decoder(
+            dim = 16,
+            depth = 2,
+            heads = 2
+        )
+    )
+    model.eval()
+
+    x1 = torch.randn(2, 6, 8)
+    x2 = torch.randn(2, 6, 8)
+
+    out1, mems1 = model(x1, return_mems = True)
+    assert out1.shape == (2, 6, 8)
+    assert len(mems1) == 2
+    assert all(m.shape == (2, 6, 16) and not m.requires_grad for m in mems1)
+
+    out2, mems2 = model(x2, mems = mems1, return_mems = True)
+    assert out2.shape == (2, 6, 8)
+    assert all(m.shape == (2, 10, 16) and not m.requires_grad for m in mems2)
+    assert not torch.allclose(out2, model(x2))
+
+    out2_interm, interm2 = model(x2, mems = mems1, return_mems = True, return_intermediates = True)
+    assert torch.allclose(out2_interm, out2, atol = 1e-6)
+    assert interm2.mems is not None
+    expected_mems2 = [torch.cat((m, h), dim = -2)[:, -10:] for m, h in zip(mems1, interm2.hiddens)]
+    for got, expected, interm_mem in zip(mems2, expected_mems2, interm2.mems):
+        assert torch.allclose(got, expected, atol = 1e-6)
+        assert torch.allclose(interm_mem, expected, atol = 1e-6)
+        assert not interm_mem.requires_grad
+
+    model_no_mem = ContinuousTransformerWrapper(
+        dim_in = 8,
+        dim_out = 8,
+        max_seq_len = 32,
+        max_mem_len = 0,
+        attn_layers = Decoder(
+            dim = 16,
+            depth = 2,
+            heads = 2
+        )
+    )
+    _, empty_mems1 = model_no_mem(x1, return_mems = True)
+    _, empty_mems2 = model_no_mem(x2, mems = empty_mems1, return_mems = True)
+    assert all(m.shape == (2, 0, 16) for m in empty_mems2)
 
 @param('qkv_receive_diff_residuals', (False, True))
 def test_attn_aggregated_residuals(
@@ -5709,9 +5831,10 @@ def test_custom_final_norm_with_hyperbolic():
     out = cond_dec(torch.randn(2, 6, 32), condition = torch.randn(2, 16))
     assert out.shape == (2, 6, 32) and torch.isfinite(out).all()
 
-@param('wrapper_type', ('xl', 'full_bandwidth'))
+@param('wrapper_type', ('autoregressive', 'xl', 'full_bandwidth'))
 @param('seq_len', (6, 32))
 def test_generate_pads_after_eos(wrapper_type, seq_len):
+    from x_transformers import AutoregressiveWrapper
     from x_transformers.xl_autoregressive_wrapper import XLAutoregressiveWrapper
     from x_transformers.full_bandwidth import FullBandwidth
 
@@ -5733,7 +5856,11 @@ def test_generate_pads_after_eos(wrapper_type, seq_len):
         )
     )
 
-    wrapper_klass = XLAutoregressiveWrapper if wrapper_type == 'xl' else FullBandwidth
+    wrapper_klass = dict(
+        autoregressive = AutoregressiveWrapper,
+        xl = XLAutoregressiveWrapper,
+        full_bandwidth = FullBandwidth
+    )[wrapper_type]
     wrapper = wrapper_klass(model, pad_value = pad_value)
 
     # an eos token in the prompt does not end the generation
@@ -5757,3 +5884,36 @@ def test_generate_pads_after_eos(wrapper_type, seq_len):
         seq[seq_len:] = pad_value
 
     assert torch.equal(eos_out, expected)
+
+@param('silu_values', (False, True))
+@param('value_activation', (None, F.gelu, nn.PReLU(4)))
+def test_value_activation(silu_values, value_activation):
+    if silu_values and value_activation is not None:
+        with pytest.raises(AssertionError):
+            Decoder(dim = 32, depth = 1, heads = 4, attn_silu_values = True, attn_value_activation = value_activation)
+        return
+
+    model = TransformerWrapper(
+        num_tokens = 64,
+        max_seq_len = 32,
+        attn_layers = Decoder(
+            dim = 32,
+            depth = 2,
+            heads = 4,
+            rotary_pos_emb = True,
+            attn_silu_values = silu_values,
+            attn_value_activation = value_activation
+        )
+    )
+
+    x = torch.randint(0, 64, (2, 16))
+    logits = model(x)
+    logits.sum().backward()
+
+    model.eval()
+    with torch.no_grad():
+        full = model(x)
+        _, cache = model(x[:, :-1], return_intermediates = True)
+        cached, _ = model(x, cache = cache, return_intermediates = True)
+
+    assert torch.allclose(full[:, -1:], cached[:, -1:], atol = 1e-5)

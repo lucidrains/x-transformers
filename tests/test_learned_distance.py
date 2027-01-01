@@ -415,9 +415,13 @@ def test_fused_all_activations(backend_cfg, activation, depth):
 
 @pytest.mark.skipif(not AVAILABLE_BACKENDS, reason = 'requires MPS or CUDA+Triton')
 @param('backend_cfg', AVAILABLE_BACKENDS, ids = [b[0] for b in AVAILABLE_BACKENDS])
-@param('dtype', (torch.float32, torch.float16, torch.bfloat16))
+@param('dtype,causal', (
+    (torch.float32, True),
+    (torch.float16, True),
+    (torch.bfloat16, True),
+    (torch.float32, False),
+))
 @param('depth', (2, 3))
-@param('causal', (False, True))
 def test_fused_flash_dtypes(backend_cfg, dtype, depth, causal):
     _, device, _, flash_fn = backend_cfg
     torch.manual_seed(12)

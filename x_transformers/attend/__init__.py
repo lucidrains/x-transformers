@@ -1,3 +1,8 @@
+from x_transformers.attend.flash_utils import (
+    DualPolarPosEmb,
+    DualRotaryPosEmb
+)
+
 from x_transformers.attend.attend import (
     Attend,
     Intermediates,
@@ -12,6 +17,11 @@ from x_transformers.attend.attend import (
     inspect_fn_params,
     is_mps_flash_available,
     is_triton_flash_available
+)
+
+from x_transformers.attend.grad_mask import (
+    GradMask,
+    GradMaskInput
 )
 
 from x_transformers.attend.hyperbolic import (

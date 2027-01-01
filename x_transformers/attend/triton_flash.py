@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from torch import Tensor
@@ -12,6 +12,8 @@ from torch_einops_utils.shape import shape, size, exists, default
 
 from x_transformers.attend.flash_utils import (
     CogSignedSpec,
+    DualPolarPosEmb,
+    DualRotaryPosEmb,
     LOG2E,
     PreparedCogSigned,
     PreparedPosEmb,
@@ -25,16 +27,24 @@ from x_transformers.attend.flash_utils import (
     DIST_MODE_ANTIPODAL_MINKOWSKI,
     default_score_scale,
     is_minkowski_score_mode,
+    add_optional,
     apply_pos_emb_fallback,
+    assert_valid_pos_cutoff,
     ceil_div,
     check_flash_shapes,
     check_lucid_shapes,
     compute_sink_grad,
+    detach_optional,
     dummy_buffers,
+    dummy_i32_buffer,
+    eval_jvp_via_vjp,
+    eval_vjp,
     needs_autograd,
+    needs_higher_order,
     next_pow2_ge16,
     normalize_attn_bias,
     normalize_flash_mask,
+    normalize_pope_bias,
     normalize_sink,
     normalize_talking_heads,
     pos_emb_buffers,
@@ -42,12 +52,25 @@ from x_transformers.attend.flash_utils import (
     prepare_lucid_decode,
     prepare_pos_emb,
     prepare_score_mode,
+    raw_kernel_context,
     restore_curv_grad,
     restore_grad,
     tensor_meta,
+    unpack_dual_polar_biases,
     unpack_polar_pair,
+    unwrap_optional_primal,
+    unwrap_primal,
     validate_flash_qkv,
     zero_output_with_grad
+)
+from x_transformers.attend.grad_mask import (
+    GM_NONE,
+    GradMask,
+    GradMaskInput,
+    all_valid_grad_masks,
+    has_any_grad_mask,
+    pack_grad_masks,
+    resolve_grad_masks
 )
 
 try:
@@ -83,6 +106,7 @@ class FlashConfig:
     pos: PreparedPosEmb = PreparedPosEmb()
     score: PreparedScoreMode = PreparedScoreMode()
     cog: PreparedCogSigned = PreparedCogSigned()
+    grad_masks: tuple[GradMask | None, GradMask | None, GradMask | None, GradMask | None] = (None, None, None, None)
 
     @property
     def inv_softclamp(self) -> float:
@@ -101,7 +125,11 @@ class FlashConfig:
 
     def pos_runtime_args(self) -> tuple:
         p = self.pos
-        return (p.pos_q_sb, p.pos_k_sb, p.rel_max_dist, p.prefix_kv)
+        return (p.pos_q_sb, p.pos_k_sb, p.rel_max_dist, p.prefix_kv, max(0, p.pos_max_past))
+
+    def span_runtime_args(self) -> tuple:
+        p = self.pos
+        return (p.span_q_sb, p.span_k_sb, p.bias_id_q_sb)
 
     def score_kernel_flags(self) -> dict:
         s = self.score
@@ -115,10 +143,17 @@ class FlashConfig:
         p = self.pos
         return dict(
             HAS_ROTARY = p.has_rotary,
+            HAS_DUAL_ROTARY = p.has_dual_rotary,
             HAS_POPE = p.has_pope,
+            HAS_DUAL_POPE = p.has_dual_pope,
             HAS_POPE_BIAS = p.has_pope_bias,
+            HAS_POPE_INTER_BIAS = p.has_pope_inter_bias,
+            POPE_INTRA_BIAS_MODE = p.pope_intra_bias_mode,
+            NUM_INTRA_BIASES = p.num_intra_biases,
             HAS_REL_PROJ = p.has_rel_proj,
-            REL_R = max(1, p.rel_r)
+            REL_R = max(1, p.rel_r),
+            HAS_POS_CUTOFF = p.has_pos_cutoff,
+            HAS_QK_POS_CUTOFF = p.has_qk_pos_cutoff
         )
 
     def kernel_flags(self, has_mask: bool, has_bias: bool, include_dropout: bool = True) -> dict:
@@ -204,15 +239,27 @@ def can_use_triton_flash(
     context_rotary_pos_emb = None,
     polar_pos_emb = None,
     rel_proj_pos_bias = None,
-    pos_emb_prefix_kv: int = 0
+    dual_rotary_pos_emb: DualRotaryPosEmb | None = None,
+    dual_polar_pos_emb: DualPolarPosEmb | None = None,
+    rel_pos_emb_max_past: int | None = None,
+    pos_emb_prefix_kv: int = 0,
+    causal: bool | None = None,
+    grad_mask: GradMaskInput = None,
+    grad_mask_q: GradMaskInput = None,
+    grad_mask_k: GradMaskInput = None,
+    grad_mask_v: GradMaskInput = None,
+    grad_mask_bias: GradMaskInput = None
 ) -> bool:
+    if exists(rel_pos_emb_max_past) and causal is False:
+        return False
+
     if not is_triton_flash_available() or not is_valid_triton_device(q.device) or not (0. <= dropout < 1.):
         return False
 
     if not (k.device == q.device == v.device and is_supported_triton_dtype(q.dtype, q.device) and k.dtype == q.dtype == v.dtype):
         return False
 
-    return exists(check_flash_shapes(
+    dims = check_flash_shapes(
         q, k, v,
         max_dim = 256,
         max_talking_heads = 64,
@@ -231,8 +278,16 @@ def can_use_triton_flash(
         context_rotary_pos_emb = context_rotary_pos_emb,
         polar_pos_emb = polar_pos_emb,
         rel_proj_pos_bias = rel_proj_pos_bias,
+        dual_rotary_pos_emb = dual_rotary_pos_emb,
+        dual_polar_pos_emb = dual_polar_pos_emb,
+        rel_pos_emb_max_past = rel_pos_emb_max_past,
         pos_emb_prefix_kv = pos_emb_prefix_kv
-    ))
+    )
+    if not exists(dims):
+        return False
+    batch, heads, q_len, _, _ = dims
+    k_len = k.shape[-2]
+    return all_valid_grad_masks((grad_mask, grad_mask_q, grad_mask_k, grad_mask_v, grad_mask_bias), batch, heads, q_len, k_len, q.device)
 
 def can_use_triton_lucid(k: Tensor, v: Tensor) -> bool:
     return (
@@ -326,6 +381,43 @@ if HAS_TRITON:
         return c, s
 
     @triton.jit
+    def _load_dual_rotary_cs(Cos_ptr, Sin_ptr, batch_idx, offs_r, r_valid, cs_sb, seq_len, LANE: tl.constexpr, D_HALF: tl.constexpr):
+        offs_h = tl.arange(0, D_HALF)
+        lane_off = (tl.full((), 1, dtype = tl.int64) * seq_len * D_HALF) if LANE == 1 else 0
+        offs = batch_idx.to(tl.int64) * cs_sb + lane_off + offs_r[:, None].to(tl.int64) * D_HALF + offs_h[None, :]
+        c = tl.load(Cos_ptr + offs, mask = r_valid[:, None], other = 1.0)
+        s = tl.load(Sin_ptr + offs, mask = r_valid[:, None], other = 0.0)
+        return c, s
+
+    @triton.jit
+    def _load_tail_rotary_cs(Cos_ptr, Sin_ptr, batch_idx, cs_sb, seq_len, IS_DUAL: tl.constexpr, D_HALF: tl.constexpr):
+        offs_h = tl.arange(0, D_HALF)
+        row_off = (2 if IS_DUAL else 1) * tl.full((), 1, dtype = tl.int64) * seq_len * D_HALF
+        offs = batch_idx.to(tl.int64) * cs_sb + row_off + offs_h
+        c = tl.load(Cos_ptr + offs)
+        s = tl.load(Sin_ptr + offs)
+        return c, s
+
+    @triton.jit
+    def _load_tail_pope_theta(
+        Freqs_ptr, Bias_ptr, batch_idx, head_q, offs_dk,
+        freq_sb, seq_len, IS_DUAL: tl.constexpr, D_QK: tl.constexpr, SUB_BIAS: tl.constexpr,
+    ):
+        d_valid = offs_dk < D_QK
+        row_off = (2 if IS_DUAL else 1) * tl.full((), 1, dtype = tl.int64) * seq_len * D_QK
+        f_offs = batch_idx.to(tl.int64) * freq_sb + row_off + offs_dk
+        theta = tl.load(Freqs_ptr + f_offs, mask = d_valid, other = 0.0)
+        if SUB_BIAS:
+            b = tl.load(Bias_ptr + head_q.to(tl.int64) * D_QK + offs_dk, mask = d_valid, other = 0.0)
+            theta = theta - b
+        return theta
+
+    @triton.jit
+    def _load_span_ids(Span_ptr, batch_idx, offs_r, r_valid, span_sb):
+        offs = batch_idx.to(tl.int64) * span_sb + offs_r.to(tl.int64)
+        return tl.load(Span_ptr + offs, mask = r_valid, other = -1)
+
+    @triton.jit
     def _apply_rope(x, c, s, BLOCK_R: tl.constexpr, D_PAD: tl.constexpr, INVERSE: tl.constexpr):
         x0, x1 = tl.split(tl.reshape(x.to(tl.float32), (BLOCK_R, D_PAD // 2, 2)))
         if INVERSE:
@@ -350,6 +442,36 @@ if HAS_TRITON:
         return theta
 
     @triton.jit
+    def _load_dual_pope_theta(
+        Freqs_ptr, Bias_ptr, BiasId_ptr, batch_idx, head_q, H_q, offs_r, r_valid, offs_dk,
+        freq_sb, bias_id_sb, seq_len, LANE: tl.constexpr, D_QK: tl.constexpr,
+        BIAS_MODE: tl.constexpr,
+    ):
+        d_valid = offs_dk < D_QK
+        lane_off = (tl.full((), 1, dtype = tl.int64) * seq_len * D_QK) if LANE == 1 else 0
+        f_offs = batch_idx.to(tl.int64) * freq_sb + lane_off + offs_r[:, None].to(tl.int64) * D_QK + offs_dk[None, :]
+        theta = tl.load(Freqs_ptr + f_offs, mask = r_valid[:, None] & d_valid[None, :], other = 0.0)
+        if BIAS_MODE == 1:
+            b = tl.load(Bias_ptr + head_q.to(tl.int64) * D_QK + offs_dk, mask = d_valid, other = 0.0)
+            theta = theta - b[None, :]
+        elif BIAS_MODE == 2:
+            bid = tl.load(BiasId_ptr + batch_idx.to(tl.int64) * bias_id_sb + offs_r.to(tl.int64), mask = r_valid, other = -1)
+            b_valid = (bid[:, None] >= 0) & d_valid[None, :]
+            safe_bid = tl.maximum(bid, 0).to(tl.int64)
+            b = tl.load(Bias_ptr + (safe_bid[:, None] * H_q + head_q.to(tl.int64)) * D_QK + offs_dk[None, :], mask = b_valid, other = 0.0)
+            theta = theta - b
+        return theta
+
+    @triton.jit
+    def _pope_mu_only(x_raw, r_valid, offs_dk, D_QK: tl.constexpr):
+        valid_mask = r_valid[:, None] & (offs_dk[None, :] < D_QK)
+        return tl.where(valid_mask, _softplus(x_raw.to(tl.float32)), 0.0)
+
+    @triton.jit
+    def _pope_from_mu(mu, theta, out_dtype: tl.constexpr):
+        return (mu * tl.cos(theta)).to(out_dtype), (mu * tl.sin(theta)).to(out_dtype)
+
+    @triton.jit
     def _pope_cs_full(x_raw, theta, r_valid, offs_dk, D_QK: tl.constexpr, out_dtype: tl.constexpr):
         valid_mask = r_valid[:, None] & (offs_dk[None, :] < D_QK)
         mu = tl.where(valid_mask, _softplus(x_raw.to(tl.float32)), 0.0)
@@ -363,19 +485,16 @@ if HAS_TRITON:
         return mu, c, s
 
     @triton.jit
-    def _pope_cs(x_raw, theta, r_valid, offs_dk, D_QK: tl.constexpr, out_dtype: tl.constexpr):
-        _, _, _, c, s = _pope_cs_full(x_raw, theta, r_valid, offs_dk, D_QK, out_dtype)
-        return c, s
-
-    @triton.jit
     def _eval_rel_proj_bias(
         RelW_ptr, RelBank_ptr, w_head_base,
         q_pos, k_pos, in_bounds,
         N_q, causal_offset, prefix_kv, rel_max_dist,
         REL_R: tl.constexpr,
+        pos_max_past = 0, HAS_POS_CUTOFF: tl.constexpr = False,
     ):
         rel_dist = (q_pos + causal_offset) - k_pos
-        d_ok = in_bounds & (k_pos >= prefix_kv) & (rel_dist >= 0) & (rel_dist < rel_max_dist)
+        eff_max_dist = tl.minimum(rel_max_dist, pos_max_past + 1) if HAS_POS_CUTOFF else rel_max_dist
+        d_ok = in_bounds & (k_pos >= prefix_kv) & (rel_dist >= 0) & (rel_dist < eff_max_dist)
         q_in = q_pos < N_q
         n_q_i64 = tl.full((), 1, dtype = tl.int64) * N_q
         max_dist_i64 = tl.full((), 1, dtype = tl.int64) * rel_max_dist
@@ -392,9 +511,11 @@ if HAS_TRITON:
         ds, w_head_base, offs_m, m_valid, offs_n, valid,
         N_q, causal_offset, prefix_kv, rel_max_dist,
         REL_R: tl.constexpr, DO_REL_W: tl.constexpr, DO_REL_BANK: tl.constexpr,
+        pos_max_past = 0, HAS_POS_CUTOFF: tl.constexpr = False,
     ):
         rel_dist = (offs_m[:, None] + causal_offset) - offs_n[None, :]
-        d_ok = valid & (offs_n[None, :] >= prefix_kv) & (rel_dist >= 0) & (rel_dist < rel_max_dist)
+        eff_max_dist = tl.minimum(rel_max_dist, pos_max_past + 1) if HAS_POS_CUTOFF else rel_max_dist
+        d_ok = valid & (offs_n[None, :] >= prefix_kv) & (rel_dist >= 0) & (rel_dist < eff_max_dist)
         n_q_i64 = tl.full((), 1, dtype = tl.int64) * N_q
         max_dist_i64 = tl.full((), 1, dtype = tl.int64) * rel_max_dist
         for r in range(REL_R):
@@ -408,13 +529,6 @@ if HAS_TRITON:
             if DO_REL_BANK:
                 w_r = tl.load(RelW_ptr + r_off_w + offs_m, mask = m_valid, other = 0.0)
                 tl.atomic_add(dRelBank_ptr + r_off_b + rel_dist, ds * w_r[:, None], mask = d_ok)
-
-    @triton.jit
-    def _maybe_rope(x, Cos_ptr, Sin_ptr, batch_idx, offs_r, r_valid, cs_sb, BLOCK_R: tl.constexpr, D_PAD: tl.constexpr, HAS_ROTARY: tl.constexpr):
-        if HAS_ROTARY:
-            c, s = _load_rotary_cs(Cos_ptr, Sin_ptr, batch_idx, offs_r, r_valid, cs_sb, D_PAD // 2)
-            x = _apply_rope(x, c, s, BLOCK_R, D_PAD, False).to(x.dtype)
-        return x
 
     @triton.jit
     def _pope_qk_dot(a_c, a_s, b_c, b_s):
@@ -534,11 +648,16 @@ if HAS_TRITON:
         return aw_dot, aw_self, aw_dc
 
     @triton.jit
-    def _rel_proj_overlaps(q_start, k_start, causal_offset, prefix_kv, rel_max_dist, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, HAS_REL_PROJ: tl.constexpr):
+    def _rel_proj_overlaps(
+        q_start, k_start, causal_offset, prefix_kv, rel_max_dist,
+        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, HAS_REL_PROJ: tl.constexpr,
+        pos_max_past = 0, HAS_POS_CUTOFF: tl.constexpr = False,
+    ):
         if HAS_REL_PROJ:
             d_min = q_start + causal_offset - (k_start + BLOCK_N - 1)
             d_max = q_start + BLOCK_M - 1 + causal_offset - k_start
-            overlap = (d_max >= 0) & (d_min < rel_max_dist) & (k_start + BLOCK_N > prefix_kv)
+            eff_max_dist = tl.minimum(rel_max_dist, pos_max_past + 1) if HAS_POS_CUTOFF else rel_max_dist
+            overlap = (d_max >= 0) & (d_min < eff_max_dist) & (k_start + BLOCK_N > prefix_kv)
         else:
             overlap = False
         return overlap
@@ -549,6 +668,7 @@ if HAS_TRITON:
         q_pos, k_pos, in_bounds, overlap,
         N_q, causal_offset, prefix_kv, rel_max_dist,
         ROWS: tl.constexpr, COLS: tl.constexpr, HAS_REL_PROJ: tl.constexpr, REL_R: tl.constexpr,
+        pos_max_past = 0, HAS_POS_CUTOFF: tl.constexpr = False,
     ):
         if HAS_REL_PROJ:
             rel_b = tl.zeros([ROWS, COLS], dtype = tl.float32)
@@ -556,7 +676,8 @@ if HAS_TRITON:
                 rel_b = _eval_rel_proj_bias(
                     RelW_ptr, RelBank_ptr, w_head_base,
                     q_pos, k_pos, in_bounds,
-                    N_q, causal_offset, prefix_kv, rel_max_dist, REL_R
+                    N_q, causal_offset, prefix_kv, rel_max_dist, REL_R,
+                    pos_max_past, HAS_POS_CUTOFF
                 )
         else:
             rel_b = 0.0
@@ -650,6 +771,15 @@ if HAS_TRITON:
         return valid
 
     @triton.jit
+    def _load_full_mask_f32(
+        Mask_ptr, batch_idx, head, q_pos, k_pos, in_bounds,
+        mask_sb, mask_sh, mask_sq,
+    ):
+        # Load 2D mask as u8->f32 so SM120 TritonGPUReduceDataDuplication never converts an i1 tile into dot_op
+        fm_offs = _strided_offset(batch_idx, head, q_pos, k_pos, mask_sb, mask_sh, mask_sq)
+        return tl.minimum(tl.load(Mask_ptr + fm_offs, mask = in_bounds, other = 0), 1).to(tl.float32)
+
+    @triton.jit
     def _store_dbias(
         dBias_ptr, ds, batch_idx, head, q_pos, k_pos, valid, in_bounds,
         bias_sb, bias_sh, bias_sq, BIAS_IS_BROADCAST: tl.constexpr,
@@ -668,6 +798,161 @@ if HAS_TRITON:
         alpha = tl.where((run_max == -float('inf')) | (new_max == run_max), 1.0, tl.exp2(run_max - safe_new))
         return new_max, safe_new, alpha
 
+    # composable 2-buffer GradMask bytecode evaluator (compiled out when MODE == 0)
+
+    @triton.jit
+    def _gm_u62(GM_ibuf_ptr, idx):
+        lo = tl.load(GM_ibuf_ptr + idx).to(tl.int64)
+        hi = tl.load(GM_ibuf_ptr + idx + 1).to(tl.int64)
+        return lo | (hi << 31)
+
+    @triton.jit
+    def _gm_track_load_f(GM_ibuf_ptr, GM_fbuf_ptr, meta_base, tid, batch_idx, head, q_pos, k_pos, in_bounds):
+        t_off = meta_base + tid * 10
+        base = _gm_u62(GM_ibuf_ptr, t_off)
+        sb = _gm_u62(GM_ibuf_ptr, t_off + 2)
+        sh = _gm_u62(GM_ibuf_ptr, t_off + 4)
+        sq = _gm_u62(GM_ibuf_ptr, t_off + 6)
+        sk = _gm_u62(GM_ibuf_ptr, t_off + 8)
+        offs = (
+            base
+            + batch_idx.to(tl.int64) * sb
+            + head.to(tl.int64) * sh
+            + q_pos.to(tl.int64) * sq
+            + k_pos.to(tl.int64) * sk
+            + tl.zeros(in_bounds.shape, dtype = tl.int64)
+        )
+        return tl.load(GM_fbuf_ptr + offs, mask = in_bounds, other = 0.0)
+
+    @triton.jit
+    def _gm_track_load_seg(GM_ibuf_ptr, meta_base, tid, batch_idx, pos, seq_len):
+        t_off = meta_base + tid * 10
+        base = _gm_u62(GM_ibuf_ptr, t_off)
+        sb = _gm_u62(GM_ibuf_ptr, t_off + 2)
+        sp = _gm_u62(GM_ibuf_ptr, t_off + 6) + _gm_u62(GM_ibuf_ptr, t_off + 8)
+        offs = base + batch_idx.to(tl.int64) * sb + pos.to(tl.int64) * sp
+        return tl.load(GM_ibuf_ptr + offs, mask = pos < seq_len, other = -1)
+
+    @triton.jit
+    def _gm_eval_seg_rule(GM_ibuf_ptr, GM_fbuf_ptr, meta_base, q_tid, k_tid, r_tid, batch_idx, q_pos, k_pos, N_q, N_k):
+        qs = _gm_track_load_seg(GM_ibuf_ptr, meta_base, q_tid, batch_idx, q_pos, N_q)
+        ks = _gm_track_load_seg(GM_ibuf_ptr, meta_base, k_tid, batch_idx, k_pos, N_k)
+        rt = meta_base + r_tid * 10
+        r_base = _gm_u62(GM_ibuf_ptr, rt)
+        r_s = _gm_u62(GM_ibuf_ptr, rt + 6)
+        ok = (qs >= 0) & (qs < r_s) & (ks >= 0) & (ks < r_s)
+        r_idx = r_base + tl.where(ok, qs.to(tl.int64) * r_s + ks.to(tl.int64), 0)
+        return tl.load(GM_fbuf_ptr + r_idx, mask = ok, other = 0.0)
+
+    @triton.jit
+    def _eval_grad_mask(
+        GM_ibuf_ptr, GM_fbuf_ptr,
+        batch_idx, head, q_pos, k_pos, in_bounds, N_q, N_k, causal_offset,
+        SLOT: tl.constexpr, MODE: tl.constexpr
+    ):
+        if MODE == 0:
+            return 1.0
+        else:
+            meta_base = tl.load(GM_ibuf_ptr + 16)
+            slot_a = tl.load(GM_ibuf_ptr + SLOT * 4 + 1)
+            if MODE == 3:
+                return _gm_track_load_f(GM_ibuf_ptr, GM_fbuf_ptr, meta_base, slot_a, batch_idx, head, q_pos, k_pos, in_bounds)
+            else:
+                op_count = tl.load(GM_ibuf_ptr + SLOT * 4 + 2)
+                bstack = tl.zeros(in_bounds.shape, dtype = tl.int32)
+                zeros_f = tl.zeros(in_bounds.shape, dtype = tl.float32)
+                f0 = tl.zeros(in_bounds.shape, dtype = tl.float32)
+                f1 = tl.zeros(in_bounds.shape, dtype = tl.float32)
+                f2 = tl.zeros(in_bounds.shape, dtype = tl.float32)
+                f3 = tl.zeros(in_bounds.shape, dtype = tl.float32)
+
+                for ip in range(op_count):
+                    p = slot_a + ip * 4
+                    op = tl.load(GM_ibuf_ptr + p)
+                    a0 = tl.load(GM_ibuf_ptr + p + 1)
+                    a1 = tl.load(GM_ibuf_ptr + p + 2)
+                    a2 = tl.load(GM_ibuf_ptr + p + 3)
+
+                    if op == 0:
+                        bstack = (bstack << 1) | 1
+                    elif op == 1:
+                        bstack = bstack << 1
+                    elif op == 2:
+                        bstack = (bstack << 1) | ((q_pos >= a0) & (q_pos < a1)).to(tl.int32)
+                    elif op == 3:
+                        bstack = (bstack << 1) | ((k_pos >= a0) & (k_pos < a1)).to(tl.int32)
+                    elif op == 4:
+                        dist = q_pos + a2 * causal_offset - k_pos
+                        bstack = (bstack << 1) | ((dist >= a0) & (dist <= a1)).to(tl.int32)
+                    elif op == 5:
+                        bstack = (bstack << 1) | ((head >= a0) & (head < a1)).to(tl.int32)
+                    elif op == 6:
+                        bstack = (bstack << 1) | ((batch_idx >= a0) & (batch_idx < a1)).to(tl.int32)
+                    elif op == 7:
+                        v = _gm_track_load_f(GM_ibuf_ptr, GM_fbuf_ptr, meta_base, a0, batch_idx, head, q_pos, k_pos, in_bounds)
+                        bstack = (bstack << 1) | (v != 0.0).to(tl.int32)
+                    elif op == 8:
+                        qs = _gm_track_load_seg(GM_ibuf_ptr, meta_base, a0, batch_idx, q_pos, N_q)
+                        ks = _gm_track_load_seg(GM_ibuf_ptr, meta_base, a1, batch_idx, k_pos, N_k)
+                        c0 = (qs >= 0) & (qs == ks)
+                        c1 = qs != ks
+                        c2 = (qs >= 0) & (ks >= 0) & (ks <= qs)
+                        c3 = (qs >= 0) & (ks >= 0) & (ks < qs)
+                        cm = tl.where(a2 == 0, c0, tl.where(a2 == 1, c1, tl.where(a2 == 2, c2, c3)))
+                        bstack = (bstack << 1) | cm.to(tl.int32)
+                    elif op == 9:
+                        rv = _gm_eval_seg_rule(GM_ibuf_ptr, GM_fbuf_ptr, meta_base, a0, a1, a2, batch_idx, q_pos, k_pos, N_q, N_k)
+                        bstack = (bstack << 1) | (rv != 0.0).to(tl.int32)
+                    elif op == 10:
+                        bstack = bstack ^ 1
+                    elif op == 11:
+                        bstack = ((bstack >> 1) & (-2)) | (bstack & (bstack >> 1) & 1)
+                    elif op == 12:
+                        bstack = ((bstack >> 1) & (-2)) | ((bstack | (bstack >> 1)) & 1)
+                    elif op == 13:
+                        bstack = ((bstack >> 1) & (-2)) | ((bstack ^ (bstack >> 1)) & 1)
+
+                    if MODE == 2:
+                        if op == 14:
+                            f3 = f2; f2 = f1; f1 = f0
+                            f0 = zeros_f + tl.load(GM_fbuf_ptr + a0)
+                        elif op == 15:
+                            c = tl.load(GM_fbuf_ptr + a0)
+                            bit = (bstack & 1) != 0
+                            bstack = bstack >> 1
+                            f3 = f2; f2 = f1; f1 = f0
+                            f0 = tl.where(bit, c, 0.0) + zeros_f
+                        elif op == 16:
+                            f3 = f2; f2 = f1; f1 = f0
+                            f0 = _gm_track_load_f(GM_ibuf_ptr, GM_fbuf_ptr, meta_base, a0, batch_idx, head, q_pos, k_pos, in_bounds)
+                        elif op == 17:
+                            f3 = f2; f2 = f1; f1 = f0
+                            f0 = _gm_eval_seg_rule(GM_ibuf_ptr, GM_fbuf_ptr, meta_base, a0, a1, a2, batch_idx, q_pos, k_pos, N_q, N_k) + zeros_f
+                        elif op == 18:
+                            f0 = f1 + f0; f1 = f2; f2 = f3
+                        elif op == 19:
+                            f0 = f1 - f0; f1 = f2; f2 = f3
+                        elif op == 20:
+                            f0 = f1 * f0; f1 = f2; f2 = f3
+                        elif op == 21:
+                            f0 = -f0
+                        elif op == 22:
+                            bit = (bstack & 1) != 0
+                            bstack = bstack >> 1
+                            f0 = tl.where(bit, f1, f0); f1 = f2; f2 = f3
+                        elif op == 23:
+                            f0 = tl.maximum(f0, tl.load(GM_fbuf_ptr + a0))
+                        elif op == 24:
+                            f0 = tl.minimum(f0, tl.load(GM_fbuf_ptr + a0))
+
+                if MODE == 1:
+                    f_idx = tl.load(GM_ibuf_ptr + SLOT * 4 + 3)
+                    wt = tl.load(GM_fbuf_ptr + f_idx)
+                    wf = tl.load(GM_fbuf_ptr + f_idx + 1)
+                    return tl.where((bstack & 1) != 0, wt, wf) + zeros_f
+                else:
+                    return f0
+
     # flash attention
 
     @triton.jit
@@ -676,12 +961,13 @@ if HAS_TRITON:
         Mask_ptr, Bias_ptr, Sink_ptr,
         PosQ0_ptr, PosQ1_ptr, PosK0_ptr, PosK1_ptr,
         RelW_ptr, RelBank_ptr, Curv_ptr, CogMask_ptr,
+        QSpan_ptr, KSpan_ptr, QBiasId_ptr,
         N_q, N_k, H_q, H_kv,
         scale, softclamp, inv_softclamp, window_size,
         mask_sb, mask_sh, mask_sq,
         bias_sb, bias_sh, bias_sq,
         dropout_p, inv_keep_prob, rng_seed,
-        pos_q_sb, pos_k_sb, rel_max_dist, prefix_kv, curv_scalar,
+        pos_q_sb, pos_k_sb, rel_max_dist, prefix_kv, pos_max_past, span_q_sb, span_k_sb, bias_id_q_sb, curv_scalar,
         D_QK: tl.constexpr, D_V: tl.constexpr,
         D_QK_PAD: tl.constexpr, D_V_PAD: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
@@ -690,8 +976,10 @@ if HAS_TRITON:
         HAS_BIAS: tl.constexpr, HAS_SOFTCLAMP: tl.constexpr,
         HAS_SINK: tl.constexpr, SINK_PER_QUERY: tl.constexpr,
         HAS_DROPOUT: tl.constexpr, GQA_MOD_LAYOUT: tl.constexpr, COG_MODE: tl.constexpr,
-        HAS_ROTARY: tl.constexpr, HAS_POPE: tl.constexpr, HAS_POPE_BIAS: tl.constexpr,
+        HAS_ROTARY: tl.constexpr, HAS_DUAL_ROTARY: tl.constexpr, HAS_POPE: tl.constexpr, HAS_DUAL_POPE: tl.constexpr,
+        HAS_POPE_BIAS: tl.constexpr, HAS_POPE_INTER_BIAS: tl.constexpr, POPE_INTRA_BIAS_MODE: tl.constexpr, NUM_INTRA_BIASES: tl.constexpr,
         HAS_REL_PROJ: tl.constexpr, REL_R: tl.constexpr,
+        HAS_POS_CUTOFF: tl.constexpr, HAS_QK_POS_CUTOFF: tl.constexpr,
         SCORE_MODE: tl.constexpr, CURV_IS_TENSOR: tl.constexpr, CURV_PER_HEAD: tl.constexpr,
     ):
         q_block = _lpt_q_block(tl.program_id(0), N_q, BLOCK_M, HAS_CAUSAL)
@@ -713,13 +1001,48 @@ if HAS_TRITON:
         m_valid = offs_m < N_q
 
         q = _load_tile(Q_ptr, q_base, offs_m, m_valid, offs_dk, D_QK)
+        q_tail = q
         q_sq = 0.0
         if HAS_POPE:
             theta_q = _load_pope_theta(PosQ0_ptr, PosQ1_ptr, batch_idx, head_q, offs_m, m_valid, offs_dk, pos_q_sb, D_QK, HAS_POPE_BIAS)
             mu_q, q_c, q_s = _pope_mu_cs(q, theta_q, m_valid, offs_dk, D_QK, q.dtype)
+            if HAS_QK_POS_CUTOFF:
+                tail_theta = _load_tail_pope_theta(PosK0_ptr, PosQ1_ptr, batch_idx, head_q, offs_dk, pos_k_sb, N_k, False, D_QK, HAS_POPE_BIAS)
+                q_tail = (mu_q * tl.cos(tail_theta)[None, :]).to(q.dtype)
             if SCORE_MODE != 0:
                 q_sq = tl.sum(mu_q * mu_q, axis = 1)
+        elif HAS_DUAL_POPE:
+            mu_q = _pope_mu_only(q, m_valid, offs_dk, D_QK)
+            if HAS_QK_POS_CUTOFF:
+                tail_theta = _load_tail_pope_theta(PosK0_ptr, PosK1_ptr, batch_idx, head_q, offs_dk, pos_k_sb, N_k, True, D_QK, HAS_POPE_INTER_BIAS)
+                q_tail = (mu_q * tl.cos(tail_theta)[None, :]).to(q.dtype)
+            theta_qi = _load_dual_pope_theta(PosQ0_ptr, PosQ1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_m, m_valid, offs_dk, pos_q_sb, bias_id_q_sb, N_q, 0, D_QK, POPE_INTRA_BIAS_MODE)
+            theta_qe = _load_dual_pope_theta(PosQ0_ptr, PosK1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_m, m_valid, offs_dk, pos_q_sb, bias_id_q_sb, N_q, 1, D_QK, 1 if HAS_POPE_INTER_BIAS else 0)
+            q_ic, q_is = _pope_from_mu(mu_q, theta_qi, q.dtype)
+            q_ec, q_es = _pope_from_mu(mu_q, theta_qe, q.dtype)
+            q_span = _load_span_ids(QSpan_ptr, batch_idx, offs_m, m_valid, span_q_sb)
+            q_min = tl.min(q_span, axis = 0)
+            q_max = tl.max(q_span, axis = 0)
+            if SCORE_MODE != 0:
+                q_sq = tl.sum(mu_q * mu_q, axis = 1)
+        elif HAS_DUAL_ROTARY:
+            if HAS_QK_POS_CUTOFF:
+                tail_c, tail_s = _load_tail_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, pos_k_sb, N_k, True, D_QK_PAD // 2)
+                q_tail = _apply_rope(q, tail_c[None, :], tail_s[None, :], BLOCK_M, D_QK_PAD, False).to(q.dtype)
+            qi_cos, qi_sin = _load_dual_rotary_cs(PosQ0_ptr, PosQ1_ptr, batch_idx, offs_m, m_valid, pos_q_sb, N_q, 0, D_QK_PAD // 2)
+            qe_cos, qe_sin = _load_dual_rotary_cs(PosQ0_ptr, PosQ1_ptr, batch_idx, offs_m, m_valid, pos_q_sb, N_q, 1, D_QK_PAD // 2)
+            q_intra = _apply_rope(q, qi_cos, qi_sin, BLOCK_M, D_QK_PAD, False).to(q.dtype)
+            q_inter = _apply_rope(q, qe_cos, qe_sin, BLOCK_M, D_QK_PAD, False).to(q.dtype)
+            q_span = _load_span_ids(QSpan_ptr, batch_idx, offs_m, m_valid, span_q_sb)
+            q_min = tl.min(q_span, axis = 0)
+            q_max = tl.max(q_span, axis = 0)
+            if SCORE_MODE != 0:
+                q_f32 = q.to(tl.float32)
+                q_sq = tl.sum(q_f32 * q_f32, axis = 1)
         elif HAS_ROTARY:
+            if HAS_QK_POS_CUTOFF:
+                tail_c, tail_s = _load_tail_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, pos_k_sb, N_k, False, D_QK_PAD // 2)
+                q_tail = _apply_rope(q, tail_c[None, :], tail_s[None, :], BLOCK_M, D_QK_PAD, False).to(q.dtype)
             q_cos, q_sin = _load_rotary_cs(PosQ0_ptr, PosQ1_ptr, batch_idx, offs_m, m_valid, pos_q_sb, D_QK_PAD // 2)
             q_rot = _apply_rope(q, q_cos, q_sin, BLOCK_M, D_QK_PAD, False)
             if SCORE_MODE != 0:
@@ -743,8 +1066,9 @@ if HAS_TRITON:
             else:
                 sink_val = tl.full([BLOCK_M], tl.load(Sink_ptr + head_q), dtype = tl.float32)
             sink_eff = _cog_mag(sink_val, head_cog_1d, COG_MODE)
-            run_max = tl.where(m_valid, sink_eff * LOG2E_C, -float('inf'))
-            run_sum = tl.where(m_valid, 1.0, 0.0)
+            sink_ok = m_valid & (sink_eff > -float('inf'))
+            run_max = tl.where(sink_ok, sink_eff * LOG2E_C, -float('inf'))
+            run_sum = tl.where(sink_ok, 1.0, 0.0)
         else:
             run_max = tl.full([BLOCK_M], -float('inf'), dtype = tl.float32)
             run_sum = tl.zeros([BLOCK_M], dtype = tl.float32)
@@ -761,33 +1085,111 @@ if HAS_TRITON:
             k = _load_tile(K_ptr, kv_base, offs_n, n_valid, offs_dk, D_QK)
             v = _load_tile(V_ptr, kv_base, offs_n, n_valid, offs_dv, D_V)
 
-            k_sq = 0.0
-            if HAS_POPE:
-                theta_k = _load_pope_theta(PosK0_ptr, PosQ1_ptr, batch_idx, head_q, offs_n, n_valid, offs_dk, pos_k_sb, D_QK, False)
-                mu_k, k_c, k_s = _pope_mu_cs(k, theta_k, n_valid, offs_dk, D_QK, k.dtype)
-                if SCORE_MODE != 0:
-                    k_sq = tl.sum(mu_k * mu_k, axis = 1)
-                qk = _pope_qk_dot(q_c, q_s, k_c, k_s)
-            elif HAS_ROTARY:
-                k_cos, k_sin = _load_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, offs_n, n_valid, pos_k_sb, D_QK_PAD // 2)
-                k_rot = _apply_rope(k, k_cos, k_sin, BLOCK_N, D_QK_PAD, False)
-                if SCORE_MODE != 0:
-                    k_sq = tl.sum(k_rot * k_rot, axis = 1)
-                k = k_rot.to(k.dtype)
-                qk = tl.dot(q, tl.trans(k), input_precision = 'ieee')
+            if HAS_QK_POS_CUTOFF:
+                cutoff_max_dist = (q_start + BLOCK_M - 1) + causal_offset - k_start
+                cutoff_min_dist = q_start + causal_offset - (k_start + BLOCK_N - 1)
+                cutoff_pure_tail = cutoff_min_dist > pos_max_past
+                cutoff_pure_pos = cutoff_max_dist <= pos_max_past
             else:
-                if SCORE_MODE != 0:
-                    k_f32 = k.to(tl.float32)
-                    k_sq = tl.sum(k_f32 * k_f32, axis = 1)
-                qk = tl.dot(q, tl.trans(k), input_precision = 'ieee')
+                cutoff_pure_tail = False
+                cutoff_pure_pos = True
+
+            k_sq = tl.zeros([BLOCK_N], dtype = tl.float32) if SCORE_MODE != 0 else 0.0
+            if HAS_QK_POS_CUTOFF and cutoff_pure_tail:
+                if HAS_POPE or HAS_DUAL_POPE:
+                    mu_k = _pope_mu_only(k, n_valid, offs_dk, D_QK)
+                    if SCORE_MODE != 0:
+                        k_sq = tl.sum(mu_k * mu_k, axis = 1)
+                    qk = tl.dot(q_tail, tl.trans(mu_k.to(k.dtype)), input_precision = 'ieee')
+                else:
+                    if SCORE_MODE != 0:
+                        k_f32 = k.to(tl.float32)
+                        k_sq = tl.sum(k_f32 * k_f32, axis = 1)
+                    qk = tl.dot(q_tail, tl.trans(k), input_precision = 'ieee')
+            else:
+                if HAS_POPE:
+                    theta_k = _load_pope_theta(PosK0_ptr, PosQ1_ptr, batch_idx, head_q, offs_n, n_valid, offs_dk, pos_k_sb, D_QK, False)
+                    mu_k, k_c, k_s = _pope_mu_cs(k, theta_k, n_valid, offs_dk, D_QK, k.dtype)
+                    if SCORE_MODE != 0:
+                        k_sq = tl.sum(mu_k * mu_k, axis = 1)
+                    qk = _pope_qk_dot(q_c, q_s, k_c, k_s)
+                elif HAS_DUAL_POPE:
+                    mu_k = _pope_mu_only(k, n_valid, offs_dk, D_QK)
+                    if SCORE_MODE != 0:
+                        k_sq = tl.sum(mu_k * mu_k, axis = 1)
+                    k_span = _load_span_ids(KSpan_ptr, batch_idx, offs_n, n_valid, span_k_sb)
+                    k_min = tl.min(k_span, axis = 0)
+                    k_max = tl.max(k_span, axis = 0)
+                    pure_intra = (q_min >= 0) & (q_min == q_max) & (k_min == q_min) & (k_max == q_min)
+                    pure_inter = (q_max < 0) | (k_max < 0) | (q_max < k_min) | (k_max < q_min)
+                    if pure_intra:
+                        theta_ki = _load_dual_pope_theta(PosK0_ptr, PosQ1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_n, n_valid, offs_dk, pos_k_sb, bias_id_q_sb, N_k, 0, D_QK, 0)
+                        k_ic, k_is = _pope_from_mu(mu_k, theta_ki, k.dtype)
+                        qk = _pope_qk_dot(q_ic, q_is, k_ic, k_is)
+                    elif pure_inter:
+                        theta_ke = _load_dual_pope_theta(PosK0_ptr, PosQ1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_n, n_valid, offs_dk, pos_k_sb, bias_id_q_sb, N_k, 1, D_QK, 0)
+                        k_ec, k_es = _pope_from_mu(mu_k, theta_ke, k.dtype)
+                        qk = _pope_qk_dot(q_ec, q_es, k_ec, k_es)
+                    else:
+                        theta_ki = _load_dual_pope_theta(PosK0_ptr, PosQ1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_n, n_valid, offs_dk, pos_k_sb, bias_id_q_sb, N_k, 0, D_QK, 0)
+                        theta_ke = _load_dual_pope_theta(PosK0_ptr, PosQ1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_n, n_valid, offs_dk, pos_k_sb, bias_id_q_sb, N_k, 1, D_QK, 0)
+                        k_ic, k_is = _pope_from_mu(mu_k, theta_ki, k.dtype)
+                        k_ec, k_es = _pope_from_mu(mu_k, theta_ke, k.dtype)
+                        same_span = (q_span[:, None] >= 0) & (q_span[:, None] == k_span[None, :])
+                        qk = tl.where(same_span, _pope_qk_dot(q_ic, q_is, k_ic, k_is), _pope_qk_dot(q_ec, q_es, k_ec, k_es))
+                elif HAS_DUAL_ROTARY:
+                    if SCORE_MODE != 0:
+                        k_f32 = k.to(tl.float32)
+                        k_sq = tl.sum(k_f32 * k_f32, axis = 1)
+                    k_span = _load_span_ids(KSpan_ptr, batch_idx, offs_n, n_valid, span_k_sb)
+                    k_min = tl.min(k_span, axis = 0)
+                    k_max = tl.max(k_span, axis = 0)
+                    pure_intra = (q_min >= 0) & (q_min == q_max) & (k_min == q_min) & (k_max == q_min)
+                    pure_inter = (q_max < 0) | (k_max < 0) | (q_max < k_min) | (k_max < q_min)
+                    if pure_intra:
+                        ki_cos, ki_sin = _load_dual_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, offs_n, n_valid, pos_k_sb, N_k, 0, D_QK_PAD // 2)
+                        k_intra = _apply_rope(k, ki_cos, ki_sin, BLOCK_N, D_QK_PAD, False).to(k.dtype)
+                        qk = tl.dot(q_intra, tl.trans(k_intra), input_precision = 'ieee')
+                    elif pure_inter:
+                        ke_cos, ke_sin = _load_dual_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, offs_n, n_valid, pos_k_sb, N_k, 1, D_QK_PAD // 2)
+                        k_inter = _apply_rope(k, ke_cos, ke_sin, BLOCK_N, D_QK_PAD, False).to(k.dtype)
+                        qk = tl.dot(q_inter, tl.trans(k_inter), input_precision = 'ieee')
+                    else:
+                        ki_cos, ki_sin = _load_dual_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, offs_n, n_valid, pos_k_sb, N_k, 0, D_QK_PAD // 2)
+                        ke_cos, ke_sin = _load_dual_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, offs_n, n_valid, pos_k_sb, N_k, 1, D_QK_PAD // 2)
+                        k_intra = _apply_rope(k, ki_cos, ki_sin, BLOCK_N, D_QK_PAD, False).to(k.dtype)
+                        k_inter = _apply_rope(k, ke_cos, ke_sin, BLOCK_N, D_QK_PAD, False).to(k.dtype)
+                        same_span = (q_span[:, None] >= 0) & (q_span[:, None] == k_span[None, :])
+                        qk = tl.where(
+                            same_span,
+                            tl.dot(q_intra, tl.trans(k_intra), input_precision = 'ieee'),
+                            tl.dot(q_inter, tl.trans(k_inter), input_precision = 'ieee')
+                        )
+                elif HAS_ROTARY:
+                    k_cos, k_sin = _load_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, offs_n, n_valid, pos_k_sb, D_QK_PAD // 2)
+                    k_rot = _apply_rope(k, k_cos, k_sin, BLOCK_N, D_QK_PAD, False)
+                    if SCORE_MODE != 0:
+                        k_sq = tl.sum(k_rot * k_rot, axis = 1)
+                    k_pos = k_rot.to(k.dtype)
+                    qk = tl.dot(q, tl.trans(k_pos), input_precision = 'ieee')
+                else:
+                    if SCORE_MODE != 0:
+                        k_f32 = k.to(tl.float32)
+                        k_sq = tl.sum(k_f32 * k_f32, axis = 1)
+                    qk = tl.dot(q, tl.trans(k), input_precision = 'ieee')
+
+                if HAS_QK_POS_CUTOFF and (not cutoff_pure_pos):
+                    in_pos = (offs_m[:, None] + causal_offset - offs_n[None, :]) <= pos_max_past
+                    k_tail = mu_k.to(k.dtype) if (HAS_POPE or HAS_DUAL_POPE) else k
+                    qk = tl.where(in_pos, qk, tl.dot(q_tail, tl.trans(k_tail), input_precision = 'ieee'))
 
             u_k = tl.sqrt(1.0 + curv * k_sq) if (SCORE_MODE == 2 or SCORE_MODE >= 4) else 1.0
             qk = _eval_raw_score(qk, q_sq, u_q, k_sq, u_k, curv, SCORE_MODE)
 
-            rel_overlap = _rel_proj_overlaps(q_start, k_start, causal_offset, prefix_kv, rel_max_dist, BLOCK_M, BLOCK_N, HAS_REL_PROJ)
+            rel_overlap = _rel_proj_overlaps(q_start, k_start, causal_offset, prefix_kv, rel_max_dist, BLOCK_M, BLOCK_N, HAS_REL_PROJ, pos_max_past, HAS_POS_CUTOFF)
             rel_b = _load_rel_proj_tile(
                 RelW_ptr, RelBank_ptr, w_head_base, offs_m[:, None], offs_n[None, :], in_bounds, rel_overlap,
-                N_q, causal_offset, prefix_kv, rel_max_dist, BLOCK_M, BLOCK_N, HAS_REL_PROJ, REL_R
+                N_q, causal_offset, prefix_kv, rel_max_dist, BLOCK_M, BLOCK_N, HAS_REL_PROJ, REL_R, pos_max_past, HAS_POS_CUTOFF
             )
 
             qk_log2, _ = _score_transform(
@@ -799,12 +1201,20 @@ if HAS_TRITON:
             valid = _eval_qk_valid(
                 in_bounds, offs_m[:, None], offs_n[None, :], causal_offset, window_size,
                 Mask_ptr, batch_idx, head_q, N_k, mask_sb, mask_sh, mask_sq,
-                HAS_CAUSAL, HAS_WINDOW, HAS_KEY_MASK, HAS_FULL_MASK
+                HAS_CAUSAL, HAS_WINDOW, HAS_KEY_MASK, False
             )
 
             cog_sign, qk_mag = _cog_sign_and_mag(qk_log2, head_cog_2d, COG_MODE)
-            new_max, safe_new, alpha = _online_softmax_alpha(run_max, qk_mag, valid, axis = 1)
-            p = tl.where(valid, tl.exp2(qk_mag - safe_new[:, None]), 0.0)
+            qk_masked = tl.where(valid, qk_mag, -float('inf'))
+            if HAS_FULL_MASK:
+                qk_masked = qk_masked + tl.log2(_load_full_mask_f32(
+                    Mask_ptr, batch_idx, head_q, offs_m[:, None], offs_n[None, :], in_bounds, mask_sb, mask_sh, mask_sq
+                ))
+            tile_max = tl.max(qk_masked, axis = 1)
+            new_max = tl.maximum(run_max, tile_max)
+            safe_new = tl.where(new_max == -float('inf'), 0.0, new_max)
+            alpha = tl.where((run_max == -float('inf')) | (new_max == run_max), 1.0, tl.exp2(run_max - safe_new))
+            p = tl.exp2(qk_masked - safe_new[:, None])
             run_sum = run_sum * alpha + tl.sum(p, axis = 1)
             acc = acc * alpha[:, None]
             run_max = new_max
@@ -848,12 +1258,14 @@ if HAS_TRITON:
         Mask_ptr, Bias_ptr,
         PosQ0_ptr, PosQ1_ptr, PosK0_ptr, PosK1_ptr,
         RelW_ptr, RelBank_ptr, Curv_ptr, CogMask_ptr,
+        QSpan_ptr, KSpan_ptr, QBiasId_ptr,
+        GM_ibuf_ptr, GM_fbuf_ptr,
         N_q, N_k, H_q, H_kv,
         scale, softclamp, inv_softclamp, window_size,
         mask_sb, mask_sh, mask_sq,
         bias_sb, bias_sh, bias_sq,
         dropout_p, inv_keep_prob, rng_seed,
-        pos_q_sb, pos_k_sb, rel_max_dist, prefix_kv, curv_scalar,
+        pos_q_sb, pos_k_sb, rel_max_dist, prefix_kv, pos_max_past, span_q_sb, span_k_sb, bias_id_q_sb, curv_scalar,
         D_QK: tl.constexpr, D_V: tl.constexpr,
         D_QK_PAD: tl.constexpr, D_V_PAD: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
@@ -862,9 +1274,13 @@ if HAS_TRITON:
         HAS_BIAS: tl.constexpr, HAS_BIAS_GRAD: tl.constexpr, BIAS_IS_BROADCAST: tl.constexpr,
         HAS_SOFTCLAMP: tl.constexpr, HAS_DROPOUT: tl.constexpr,
         DO_DQ: tl.constexpr, GQA_MOD_LAYOUT: tl.constexpr, COG_MODE: tl.constexpr,
-        HAS_ROTARY: tl.constexpr, HAS_POPE: tl.constexpr, HAS_POPE_BIAS: tl.constexpr, DO_POPE_BIAS: tl.constexpr,
+        HAS_ROTARY: tl.constexpr, HAS_DUAL_ROTARY: tl.constexpr, HAS_POPE: tl.constexpr, HAS_DUAL_POPE: tl.constexpr,
+        HAS_POPE_BIAS: tl.constexpr, HAS_POPE_INTER_BIAS: tl.constexpr, POPE_INTRA_BIAS_MODE: tl.constexpr, NUM_INTRA_BIASES: tl.constexpr,
+        DO_POPE_BIAS: tl.constexpr, DO_POPE_INTER_BIAS: tl.constexpr,
         HAS_REL_PROJ: tl.constexpr, REL_R: tl.constexpr, DO_REL_W: tl.constexpr, DO_REL_BANK: tl.constexpr,
+        HAS_POS_CUTOFF: tl.constexpr, HAS_QK_POS_CUTOFF: tl.constexpr,
         SCORE_MODE: tl.constexpr, CURV_IS_TENSOR: tl.constexpr, CURV_PER_HEAD: tl.constexpr, DO_DCURV: tl.constexpr,
+        GM_Q_MODE: tl.constexpr, GM_BIAS_MODE: tl.constexpr,
     ):
         num_q_blocks = tl.cdiv(N_q, BLOCK_M)
         q_block = _lpt_q_block(tl.program_id(0), N_q, BLOCK_M, HAS_CAUSAL)
@@ -886,19 +1302,61 @@ if HAS_TRITON:
         m_valid = offs_m < N_q
 
         q = _load_tile(Q_ptr, q_base, offs_m, m_valid, offs_dk, D_QK)
+        q_tail = q
         do = _load_tile(dO_ptr, q_base, offs_m, m_valid, offs_dv, D_V)
         lse = tl.load(L_ptr + q_base + offs_m, mask = m_valid, other = float('inf'))
         delta = tl.load(D_ptr + q_base + offs_m, mask = m_valid, other = 0.0)
 
         dq_acc = tl.zeros([BLOCK_M, D_QK_PAD], dtype = tl.float32)
+        if HAS_QK_POS_CUTOFF:
+            dq_tail_acc = tl.zeros([BLOCK_M, D_QK_PAD], dtype = tl.float32)
         q_sq = 0.0
         if HAS_POPE:
             theta_q = _load_pope_theta(PosQ0_ptr, PosQ1_ptr, batch_idx, head_q, offs_m, m_valid, offs_dk, pos_q_sb, D_QK, HAS_POPE_BIAS)
             mu_q, cos_q, sin_q, q_c, q_s = _pope_cs_full(q, theta_q, m_valid, offs_dk, D_QK, q.dtype)
+            if HAS_QK_POS_CUTOFF:
+                tail_theta = _load_tail_pope_theta(PosK0_ptr, PosQ1_ptr, batch_idx, head_q, offs_dk, pos_k_sb, N_k, False, D_QK, HAS_POPE_BIAS)
+                cos_tail, sin_tail = tl.cos(tail_theta), tl.sin(tail_theta)
+                q_tail = (mu_q * cos_tail[None, :]).to(q.dtype)
             dqs_acc = tl.zeros([BLOCK_M, D_QK_PAD], dtype = tl.float32)
             if SCORE_MODE != 0:
                 q_sq = tl.sum(mu_q * mu_q, axis = 1)
+        elif HAS_DUAL_POPE:
+            mu_q_init = _pope_mu_only(q, m_valid, offs_dk, D_QK)
+            if HAS_QK_POS_CUTOFF:
+                tail_theta = _load_tail_pope_theta(PosK0_ptr, PosK1_ptr, batch_idx, head_q, offs_dk, pos_k_sb, N_k, True, D_QK, HAS_POPE_INTER_BIAS)
+                q_tail = (mu_q_init * tl.cos(tail_theta)[None, :]).to(q.dtype)
+            theta_qi_init = _load_dual_pope_theta(PosQ0_ptr, PosQ1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_m, m_valid, offs_dk, pos_q_sb, bias_id_q_sb, N_q, 0, D_QK, POPE_INTRA_BIAS_MODE)
+            theta_qe_init = _load_dual_pope_theta(PosQ0_ptr, PosK1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_m, m_valid, offs_dk, pos_q_sb, bias_id_q_sb, N_q, 1, D_QK, 1 if HAS_POPE_INTER_BIAS else 0)
+            q_ic, q_is = _pope_from_mu(mu_q_init, theta_qi_init, q.dtype)
+            q_ec, q_es = _pope_from_mu(mu_q_init, theta_qe_init, q.dtype)
+            q_span = _load_span_ids(QSpan_ptr, batch_idx, offs_m, m_valid, span_q_sb)
+            q_min = tl.min(q_span, axis = 0)
+            q_max = tl.max(q_span, axis = 0)
+            dqs_acc = tl.zeros([BLOCK_M, D_QK_PAD], dtype = tl.float32)
+            dq_e_acc = tl.zeros([BLOCK_M, D_QK_PAD], dtype = tl.float32)
+            dqs_e_acc = tl.zeros([BLOCK_M, D_QK_PAD], dtype = tl.float32)
+            if SCORE_MODE != 0:
+                q_sq = tl.sum(mu_q_init * mu_q_init, axis = 1)
+        elif HAS_DUAL_ROTARY:
+            if HAS_QK_POS_CUTOFF:
+                tail_c, tail_s = _load_tail_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, pos_k_sb, N_k, True, D_QK_PAD // 2)
+                q_tail = _apply_rope(q, tail_c[None, :], tail_s[None, :], BLOCK_M, D_QK_PAD, False).to(q.dtype)
+            qi_cos, qi_sin = _load_dual_rotary_cs(PosQ0_ptr, PosQ1_ptr, batch_idx, offs_m, m_valid, pos_q_sb, N_q, 0, D_QK_PAD // 2)
+            q_intra = _apply_rope(q, qi_cos, qi_sin, BLOCK_M, D_QK_PAD, False).to(q.dtype)
+            qe_cos, qe_sin = _load_dual_rotary_cs(PosQ0_ptr, PosQ1_ptr, batch_idx, offs_m, m_valid, pos_q_sb, N_q, 1, D_QK_PAD // 2)
+            q_inter = _apply_rope(q, qe_cos, qe_sin, BLOCK_M, D_QK_PAD, False).to(q.dtype)
+            q_span = _load_span_ids(QSpan_ptr, batch_idx, offs_m, m_valid, span_q_sb)
+            q_min = tl.min(q_span, axis = 0)
+            q_max = tl.max(q_span, axis = 0)
+            dq_e_acc = tl.zeros([BLOCK_M, D_QK_PAD], dtype = tl.float32)
+            if SCORE_MODE != 0:
+                q_f32 = q.to(tl.float32)
+                q_sq = tl.sum(q_f32 * q_f32, axis = 1)
         elif HAS_ROTARY:
+            if HAS_QK_POS_CUTOFF:
+                tail_c, tail_s = _load_tail_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, pos_k_sb, N_k, False, D_QK_PAD // 2)
+                q_tail = _apply_rope(q, tail_c[None, :], tail_s[None, :], BLOCK_M, D_QK_PAD, False).to(q.dtype)
             q_cos, q_sin = _load_rotary_cs(PosQ0_ptr, PosQ1_ptr, batch_idx, offs_m, m_valid, pos_q_sb, D_QK_PAD // 2)
             q_rot = _apply_rope(q, q_cos, q_sin, BLOCK_M, D_QK_PAD, False)
             if SCORE_MODE != 0:
@@ -927,20 +1385,126 @@ if HAS_TRITON:
             k = _load_tile(K_ptr, kv_base, offs_n, n_valid, offs_dk, D_QK)
             v = _load_tile(V_ptr, kv_base, offs_n, n_valid, offs_dv, D_V)
 
-            k_sq = 0.0
+            if HAS_QK_POS_CUTOFF:
+                cutoff_max_dist = (q_start + BLOCK_M - 1) + causal_offset - k_start
+                cutoff_min_dist = q_start + causal_offset - (k_start + BLOCK_N - 1)
+                cutoff_pure_tail = cutoff_min_dist > pos_max_past
+                cutoff_pure_pos = cutoff_max_dist <= pos_max_past
+            else:
+                cutoff_pure_tail = False
+                cutoff_pure_pos = True
+
+            k_sq = tl.zeros([BLOCK_N], dtype = tl.float32) if SCORE_MODE != 0 else 0.0
             if HAS_POPE:
-                theta_k = _load_pope_theta(PosK0_ptr, PosQ1_ptr, batch_idx, head_q, offs_n, n_valid, offs_dk, pos_k_sb, D_QK, False)
-                mu_k, k_c, k_s = _pope_mu_cs(k, theta_k, n_valid, offs_dk, D_QK, k.dtype)
+                if HAS_QK_POS_CUTOFF and cutoff_pure_tail:
+                    mu_k = _pope_mu_only(k, n_valid, offs_dk, D_QK)
+                    if SCORE_MODE != 0:
+                        k_sq = tl.sum(mu_k * mu_k, axis = 1)
+                    k_tail = mu_k.to(k.dtype)
+                    k_c = k_tail
+                    k_s = k_tail
+                    qk = tl.dot(q_tail, tl.trans(k_tail), input_precision = 'ieee')
+                else:
+                    theta_k = _load_pope_theta(PosK0_ptr, PosQ1_ptr, batch_idx, head_q, offs_n, n_valid, offs_dk, pos_k_sb, D_QK, False)
+                    mu_k, k_c, k_s = _pope_mu_cs(k, theta_k, n_valid, offs_dk, D_QK, k.dtype)
+                    k_tail = mu_k.to(k.dtype) if HAS_QK_POS_CUTOFF else k
+                    if SCORE_MODE != 0:
+                        k_sq = tl.sum(mu_k * mu_k, axis = 1)
+                    qk = _pope_qk_dot(q_c, q_s, k_c, k_s)
+                    if HAS_QK_POS_CUTOFF and (not cutoff_pure_pos):
+                        in_pos = (offs_m[:, None] + causal_offset - offs_n[None, :]) <= pos_max_past
+                        qk = tl.where(in_pos, qk, tl.dot(q_tail, tl.trans(k_tail), input_precision = 'ieee'))
+            elif HAS_DUAL_POPE:
+                mu_k = _pope_mu_only(k, n_valid, offs_dk, D_QK)
+                k_tail = mu_k.to(k.dtype) if HAS_QK_POS_CUTOFF else k
                 if SCORE_MODE != 0:
                     k_sq = tl.sum(mu_k * mu_k, axis = 1)
-                qk = _pope_qk_dot(q_c, q_s, k_c, k_s)
-            elif HAS_ROTARY:
-                k_cos, k_sin = _load_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, offs_n, n_valid, pos_k_sb, D_QK_PAD // 2)
-                k_rot = _apply_rope(k, k_cos, k_sin, BLOCK_N, D_QK_PAD, False)
+                if HAS_QK_POS_CUTOFF and cutoff_pure_tail:
+                    k_lane_c = k_tail
+                    k_lane_s = k_tail
+                    k_span = tl.zeros([BLOCK_N], dtype = tl.int32)
+                    pure_intra = (q_min != q_min)
+                    pure_inter = (q_min != q_min)
+                    qk = tl.dot(q_tail, tl.trans(k_tail), input_precision = 'ieee')
+                else:
+                    k_span = _load_span_ids(KSpan_ptr, batch_idx, offs_n, n_valid, span_k_sb)
+                    k_min = tl.min(k_span, axis = 0)
+                    k_max = tl.max(k_span, axis = 0)
+                    pure_intra = (q_min >= 0) & (q_min == q_max) & (k_min == q_min) & (k_max == q_min)
+                    pure_inter = (q_max < 0) | (k_max < 0) | (q_max < k_min) | (k_max < q_min)
+                    if pure_intra:
+                        theta_ki = _load_dual_pope_theta(PosK0_ptr, PosQ1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_n, n_valid, offs_dk, pos_k_sb, bias_id_q_sb, N_k, 0, D_QK, 0)
+                        k_lane_c, k_lane_s = _pope_from_mu(mu_k, theta_ki, k.dtype)
+                        qk = _pope_qk_dot(q_ic, q_is, k_lane_c, k_lane_s)
+                    elif pure_inter:
+                        theta_ke = _load_dual_pope_theta(PosK0_ptr, PosQ1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_n, n_valid, offs_dk, pos_k_sb, bias_id_q_sb, N_k, 1, D_QK, 0)
+                        k_lane_c, k_lane_s = _pope_from_mu(mu_k, theta_ke, k.dtype)
+                        qk = _pope_qk_dot(q_ec, q_es, k_lane_c, k_lane_s)
+                    else:
+                        theta_ki = _load_dual_pope_theta(PosK0_ptr, PosQ1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_n, n_valid, offs_dk, pos_k_sb, bias_id_q_sb, N_k, 0, D_QK, 0)
+                        theta_ke = _load_dual_pope_theta(PosK0_ptr, PosQ1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_n, n_valid, offs_dk, pos_k_sb, bias_id_q_sb, N_k, 1, D_QK, 0)
+                        k_lane_c, k_lane_s = _pope_from_mu(mu_k, theta_ki, k.dtype)
+                        k_other_c, k_other_s = _pope_from_mu(mu_k, theta_ke, k.dtype)
+                        same_span = (q_span[:, None] >= 0) & (q_span[:, None] == k_span[None, :])
+                        qk = tl.where(same_span, _pope_qk_dot(q_ic, q_is, k_lane_c, k_lane_s), _pope_qk_dot(q_ec, q_es, k_other_c, k_other_s))
+                    if HAS_QK_POS_CUTOFF and (not cutoff_pure_pos):
+                        in_pos = (offs_m[:, None] + causal_offset - offs_n[None, :]) <= pos_max_past
+                        qk = tl.where(in_pos, qk, tl.dot(q_tail, tl.trans(k_tail), input_precision = 'ieee'))
+            elif HAS_DUAL_ROTARY:
                 if SCORE_MODE != 0:
-                    k_sq = tl.sum(k_rot * k_rot, axis = 1)
-                k = k_rot.to(k.dtype)
-                qk = tl.dot(q, tl.trans(k), input_precision = 'ieee')
+                    k_f32 = k.to(tl.float32)
+                    k_sq = tl.sum(k_f32 * k_f32, axis = 1)
+                if HAS_QK_POS_CUTOFF and cutoff_pure_tail:
+                    k_lane = k
+                    k_span = tl.zeros([BLOCK_N], dtype = tl.int32)
+                    pure_intra = (q_min != q_min)
+                    pure_inter = (q_min != q_min)
+                    qk = tl.dot(q_tail, tl.trans(k), input_precision = 'ieee')
+                else:
+                    k_span = _load_span_ids(KSpan_ptr, batch_idx, offs_n, n_valid, span_k_sb)
+                    k_min = tl.min(k_span, axis = 0)
+                    k_max = tl.max(k_span, axis = 0)
+                    pure_intra = (q_min >= 0) & (q_min == q_max) & (k_min == q_min) & (k_max == q_min)
+                    pure_inter = (q_max < 0) | (k_max < 0) | (q_max < k_min) | (k_max < q_min)
+                    if pure_intra:
+                        ki_cos, ki_sin = _load_dual_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, offs_n, n_valid, pos_k_sb, N_k, 0, D_QK_PAD // 2)
+                        k_lane = _apply_rope(k, ki_cos, ki_sin, BLOCK_N, D_QK_PAD, False).to(k.dtype)
+                        qk = tl.dot(q_intra, tl.trans(k_lane), input_precision = 'ieee')
+                    elif pure_inter:
+                        ke_cos, ke_sin = _load_dual_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, offs_n, n_valid, pos_k_sb, N_k, 1, D_QK_PAD // 2)
+                        k_lane = _apply_rope(k, ke_cos, ke_sin, BLOCK_N, D_QK_PAD, False).to(k.dtype)
+                        qk = tl.dot(q_inter, tl.trans(k_lane), input_precision = 'ieee')
+                    else:
+                        ki_cos, ki_sin = _load_dual_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, offs_n, n_valid, pos_k_sb, N_k, 0, D_QK_PAD // 2)
+                        ke_cos, ke_sin = _load_dual_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, offs_n, n_valid, pos_k_sb, N_k, 1, D_QK_PAD // 2)
+                        k_lane = _apply_rope(k, ki_cos, ki_sin, BLOCK_N, D_QK_PAD, False).to(k.dtype)
+                        k_other = _apply_rope(k, ke_cos, ke_sin, BLOCK_N, D_QK_PAD, False).to(k.dtype)
+                        same_span = (q_span[:, None] >= 0) & (q_span[:, None] == k_span[None, :])
+                        qk = tl.where(
+                            same_span,
+                            tl.dot(q_intra, tl.trans(k_lane), input_precision = 'ieee'),
+                            tl.dot(q_inter, tl.trans(k_other), input_precision = 'ieee')
+                        )
+                    if HAS_QK_POS_CUTOFF and (not cutoff_pure_pos):
+                        in_pos = (offs_m[:, None] + causal_offset - offs_n[None, :]) <= pos_max_past
+                        qk = tl.where(in_pos, qk, tl.dot(q_tail, tl.trans(k), input_precision = 'ieee'))
+            elif HAS_ROTARY:
+                if HAS_QK_POS_CUTOFF and cutoff_pure_tail:
+                    if SCORE_MODE != 0:
+                        k_f32 = k.to(tl.float32)
+                        k_sq = tl.sum(k_f32 * k_f32, axis = 1)
+                    k_pos = k
+                    qk = tl.dot(q_tail, tl.trans(k), input_precision = 'ieee')
+                else:
+                    k_cos, k_sin = _load_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, offs_n, n_valid, pos_k_sb, D_QK_PAD // 2)
+                    k_rot = _apply_rope(k, k_cos, k_sin, BLOCK_N, D_QK_PAD, False)
+                    if SCORE_MODE != 0:
+                        k_sq = tl.sum(k_rot * k_rot, axis = 1)
+                    k_pos = k_rot.to(k.dtype)
+                    qk = tl.dot(q, tl.trans(k_pos), input_precision = 'ieee')
+                    if HAS_QK_POS_CUTOFF and (not cutoff_pure_pos):
+                        in_pos = (offs_m[:, None] + causal_offset - offs_n[None, :]) <= pos_max_past
+                        qk = tl.where(in_pos, qk, tl.dot(q_tail, tl.trans(k), input_precision = 'ieee'))
             else:
                 if SCORE_MODE != 0:
                     k_f32 = k.to(tl.float32)
@@ -953,10 +1517,10 @@ if HAS_TRITON:
 
             dp = tl.dot(do, tl.trans(v), input_precision = 'ieee')
 
-            rel_overlap = _rel_proj_overlaps(q_start, k_start, causal_offset, prefix_kv, rel_max_dist, BLOCK_M, BLOCK_N, HAS_REL_PROJ)
+            rel_overlap = _rel_proj_overlaps(q_start, k_start, causal_offset, prefix_kv, rel_max_dist, BLOCK_M, BLOCK_N, HAS_REL_PROJ, pos_max_past, HAS_POS_CUTOFF)
             rel_b = _load_rel_proj_tile(
                 RelW_ptr, RelBank_ptr, w_head_base, offs_m[:, None], offs_n[None, :], in_bounds, rel_overlap,
-                N_q, causal_offset, prefix_kv, rel_max_dist, BLOCK_M, BLOCK_N, HAS_REL_PROJ, REL_R
+                N_q, causal_offset, prefix_kv, rel_max_dist, BLOCK_M, BLOCK_N, HAS_REL_PROJ, REL_R, pos_max_past, HAS_POS_CUTOFF
             )
 
             qk_log2, sec2 = _score_transform(
@@ -968,10 +1532,15 @@ if HAS_TRITON:
             valid = _eval_qk_valid(
                 in_bounds, offs_m[:, None], offs_n[None, :], causal_offset, window_size,
                 Mask_ptr, batch_idx, head_q, N_k, mask_sb, mask_sh, mask_sq,
-                HAS_CAUSAL, HAS_WINDOW, HAS_KEY_MASK, HAS_FULL_MASK
+                HAS_CAUSAL, HAS_WINDOW, HAS_KEY_MASK, False
             )
 
             cog_sign, qk_mag = _cog_sign_and_mag(qk_log2, head_cog_2d, COG_MODE)
+            if HAS_FULL_MASK:
+                fm_f32 = _load_full_mask_f32(
+                    Mask_ptr, batch_idx, head_q, offs_m[:, None], offs_n[None, :], in_bounds, mask_sb, mask_sh, mask_sq
+                )
+                qk_mag = qk_mag + tl.log2(fm_f32)
             prob = tl.where(valid, tl.exp2(qk_mag - lse[:, None]), 0.0)
             if COG_MODE != 0:
                 prob = prob * cog_sign
@@ -980,43 +1549,121 @@ if HAS_TRITON:
                 dp = tl.where(keep, dp * inv_keep_prob, 0.0)
 
             ds = tl.where(valid, _cog_ds(prob, dp, delta[:, None], sec2, COG_MODE), 0.0)
+            if HAS_FULL_MASK:
+                ds = ds * fm_f32
 
-            ds_dot = ds
+            mq = _eval_grad_mask(GM_ibuf_ptr, GM_fbuf_ptr, batch_idx, head_q, offs_m[:, None], offs_n[None, :], in_bounds, N_q, N_k, causal_offset, 0, GM_Q_MODE)
+            mb = _eval_grad_mask(GM_ibuf_ptr, GM_fbuf_ptr, batch_idx, head_q, offs_m[:, None], offs_n[None, :], in_bounds, N_q, N_k, causal_offset, 3, GM_BIAS_MODE)
+            ds_q = ds * mq
+            ds_b = ds * mb
+
+            ds_dot = ds_q
             if SCORE_MODE == 3:
                 aw_dot, aw_self = _antipodal_bwd_weights(dot_qk, q_sq, k_sq)
-                ds_dot = ds * aw_dot
-                row_coef = row_coef + tl.sum(ds * aw_self, axis = 1)
+                ds_dot = ds_q * aw_dot
+                row_coef = row_coef + tl.sum(ds_q * aw_self, axis = 1)
             elif SCORE_MODE >= 4:
                 aw_dot, aw_self, aw_dc = _minkowski_geod_bwd_weights(dot_qk, q_sq, u_q, k_sq, u_k, curv, SCORE_MODE == 4, DO_DCURV)
-                ds_dot = ds * aw_dot
-                row_coef = row_coef + tl.sum(ds * aw_self * u_k[None, :], axis = 1)
+                ds_dot = ds_q * aw_dot
+                row_coef = row_coef + tl.sum(ds_q * aw_self * u_k[None, :], axis = 1)
                 if DO_DCURV:
-                    dcurv_acc = dcurv_acc + tl.sum(tl.sum(ds * aw_dc, axis = 1), axis = 0)
+                    dcurv_acc = dcurv_acc + tl.sum(tl.sum(ds_b * aw_dc, axis = 1), axis = 0)
             elif SCORE_MODE == 1:
-                row_coef = row_coef + tl.sum(ds, axis = 1)
+                row_coef = row_coef + tl.sum(ds_q, axis = 1)
             elif SCORE_MODE == 2:
-                row_coef = row_coef + tl.sum(ds * u_k[None, :], axis = 1)
+                row_coef = row_coef + tl.sum(ds_q * u_k[None, :], axis = 1)
                 if DO_DCURV:
-                    dcurv_acc = dcurv_acc + tl.sum(tl.sum(ds * _minkowski_dc_factor(q_sq, u_q, k_sq, u_k), axis = 1), axis = 0)
+                    dcurv_acc = dcurv_acc + tl.sum(tl.sum(ds_b * _minkowski_dc_factor(q_sq, u_q, k_sq, u_k), axis = 1), axis = 0)
 
             if HAS_BIAS_GRAD:
                 _store_dbias(
-                    dBias_ptr, ds, batch_idx, head_q, offs_m[:, None], offs_n[None, :],
+                    dBias_ptr, ds_b, batch_idx, head_q, offs_m[:, None], offs_n[None, :],
                     valid, in_bounds, bias_sb, bias_sh, bias_sq, BIAS_IS_BROADCAST
                 )
 
             if HAS_REL_PROJ and (DO_REL_W or DO_REL_BANK) and rel_overlap:
                 _bwd_rel_proj_tile(
                     RelW_ptr, RelBank_ptr, dRelW_ptr, dRelBank_ptr,
-                    ds, w_head_base, offs_m, m_valid, offs_n, valid,
+                    ds_b, w_head_base, offs_m, m_valid, offs_n, valid,
                     N_q, causal_offset, prefix_kv, rel_max_dist,
-                    REL_R, DO_REL_W, DO_REL_BANK
+                    REL_R, DO_REL_W, DO_REL_BANK, pos_max_past, HAS_POS_CUTOFF
                 )
 
             if HAS_POPE and (DO_DQ or DO_POPE_BIAS):
-                ds_cast = ds_dot.to(k_c.dtype)
-                dq_acc = dq_acc + tl.dot(ds_cast, k_c, input_precision = 'ieee')
-                dqs_acc = dqs_acc + tl.dot(ds_cast, k_s, input_precision = 'ieee')
+                if HAS_QK_POS_CUTOFF and cutoff_pure_tail:
+                    dq_tail_acc = dq_tail_acc + tl.dot(ds_dot.to(k_tail.dtype), k_tail, input_precision = 'ieee')
+                else:
+                    if HAS_QK_POS_CUTOFF and (not cutoff_pure_pos):
+                        in_pos = (offs_m[:, None] + causal_offset - offs_n[None, :]) <= pos_max_past
+                        ds_pos = tl.where(in_pos, ds_dot, 0.0)
+                        dq_tail_acc = dq_tail_acc + tl.dot(tl.where(in_pos, 0.0, ds_dot).to(k_tail.dtype), k_tail, input_precision = 'ieee')
+                    else:
+                        ds_pos = ds_dot
+                    ds_cast = ds_pos.to(k_c.dtype)
+                    dq_acc = dq_acc + tl.dot(ds_cast, k_c, input_precision = 'ieee')
+                    dqs_acc = dqs_acc + tl.dot(ds_cast, k_s, input_precision = 'ieee')
+            elif HAS_DUAL_POPE and (DO_DQ or DO_POPE_BIAS or DO_POPE_INTER_BIAS):
+                if HAS_QK_POS_CUTOFF and cutoff_pure_tail:
+                    if DO_DQ or DO_POPE_INTER_BIAS:
+                        dq_tail_acc = dq_tail_acc + tl.dot(ds_dot.to(k_tail.dtype), k_tail, input_precision = 'ieee')
+                else:
+                    if HAS_QK_POS_CUTOFF and (not cutoff_pure_pos):
+                        in_pos = (offs_m[:, None] + causal_offset - offs_n[None, :]) <= pos_max_past
+                        ds_pos = tl.where(in_pos, ds_dot, 0.0)
+                        if DO_DQ or DO_POPE_INTER_BIAS:
+                            dq_tail_acc = dq_tail_acc + tl.dot(tl.where(in_pos, 0.0, ds_dot).to(k_tail.dtype), k_tail, input_precision = 'ieee')
+                    else:
+                        ds_pos = ds_dot
+                    if pure_intra:
+                        ds_cast = ds_pos.to(k_lane_c.dtype)
+                        dq_acc = dq_acc + tl.dot(ds_cast, k_lane_c, input_precision = 'ieee')
+                        dqs_acc = dqs_acc + tl.dot(ds_cast, k_lane_s, input_precision = 'ieee')
+                    elif pure_inter:
+                        ds_cast = ds_pos.to(k_lane_c.dtype)
+                        dq_e_acc = dq_e_acc + tl.dot(ds_cast, k_lane_c, input_precision = 'ieee')
+                        dqs_e_acc = dqs_e_acc + tl.dot(ds_cast, k_lane_s, input_precision = 'ieee')
+                    else:
+                        mu_k2 = _pope_mu_only(_load_tile(K_ptr, kv_base, offs_n, n_valid, offs_dk, D_QK), n_valid, offs_dk, D_QK)
+                        theta_ke2 = _load_dual_pope_theta(PosK0_ptr, PosQ1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_n, n_valid, offs_dk, pos_k_sb, bias_id_q_sb, N_k, 1, D_QK, 0)
+                        k_ec2, k_es2 = _pope_from_mu(mu_k2, theta_ke2, k_lane_c.dtype)
+                        same_span = (q_span[:, None] >= 0) & (q_span[:, None] == k_span[None, :])
+                        ds_intra = tl.where(same_span, ds_pos, 0.0).to(k_lane_c.dtype)
+                        ds_inter = tl.where(same_span, 0.0, ds_pos).to(k_ec2.dtype)
+                        dq_acc = dq_acc + tl.dot(ds_intra, k_lane_c, input_precision = 'ieee')
+                        dqs_acc = dqs_acc + tl.dot(ds_intra, k_lane_s, input_precision = 'ieee')
+                        dq_e_acc = dq_e_acc + tl.dot(ds_inter, k_ec2, input_precision = 'ieee')
+                        dqs_e_acc = dqs_e_acc + tl.dot(ds_inter, k_es2, input_precision = 'ieee')
+            elif HAS_DUAL_ROTARY and DO_DQ:
+                if HAS_QK_POS_CUTOFF and cutoff_pure_tail:
+                    dq_tail_acc = dq_tail_acc + tl.dot(ds_dot.to(k.dtype), k, input_precision = 'ieee')
+                else:
+                    if HAS_QK_POS_CUTOFF and (not cutoff_pure_pos):
+                        in_pos = (offs_m[:, None] + causal_offset - offs_n[None, :]) <= pos_max_past
+                        ds_pos = tl.where(in_pos, ds_dot, 0.0)
+                        dq_tail_acc = dq_tail_acc + tl.dot(tl.where(in_pos, 0.0, ds_dot).to(k.dtype), k, input_precision = 'ieee')
+                    else:
+                        ds_pos = ds_dot
+                    if pure_intra:
+                        dq_acc = dq_acc + tl.dot(ds_pos.to(k_lane.dtype), k_lane, input_precision = 'ieee')
+                    elif pure_inter:
+                        dq_e_acc = dq_e_acc + tl.dot(ds_pos.to(k_lane.dtype), k_lane, input_precision = 'ieee')
+                    else:
+                        ke_cos, ke_sin = _load_dual_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, offs_n, n_valid, pos_k_sb, N_k, 1, D_QK_PAD // 2)
+                        k_inter = _apply_rope(_load_tile(K_ptr, kv_base, offs_n, n_valid, offs_dk, D_QK), ke_cos, ke_sin, BLOCK_N, D_QK_PAD, False).to(k_lane.dtype)
+                        same_span = (q_span[:, None] >= 0) & (q_span[:, None] == k_span[None, :])
+                        ds_intra = tl.where(same_span, ds_pos, 0.0).to(k_lane.dtype)
+                        ds_inter = tl.where(same_span, 0.0, ds_pos).to(k_inter.dtype)
+                        dq_acc = dq_acc + tl.dot(ds_intra, k_lane, input_precision = 'ieee')
+                        dq_e_acc = dq_e_acc + tl.dot(ds_inter, k_inter, input_precision = 'ieee')
+            elif HAS_ROTARY and DO_DQ:
+                if HAS_QK_POS_CUTOFF and cutoff_pure_tail:
+                    dq_tail_acc = dq_tail_acc + tl.dot(ds_dot.to(k.dtype), k, input_precision = 'ieee')
+                elif HAS_QK_POS_CUTOFF and (not cutoff_pure_pos):
+                    in_pos = (offs_m[:, None] + causal_offset - offs_n[None, :]) <= pos_max_past
+                    dq_acc = dq_acc + tl.dot(tl.where(in_pos, ds_dot, 0.0).to(k_pos.dtype), k_pos, input_precision = 'ieee')
+                    dq_tail_acc = dq_tail_acc + tl.dot(tl.where(in_pos, 0.0, ds_dot).to(k.dtype), k, input_precision = 'ieee')
+                else:
+                    dq_acc = dq_acc + tl.dot(ds_dot.to(k_pos.dtype), k_pos, input_precision = 'ieee')
             elif DO_DQ:
                 dq_acc = dq_acc + tl.dot(ds_dot.to(k.dtype), k, input_precision = 'ieee')
 
@@ -1031,23 +1678,83 @@ if HAS_TRITON:
         if HAS_POPE:
             if DO_DQ:
                 dq_proj = dq_acc * cos_q + dqs_acc * sin_q
+                if HAS_QK_POS_CUTOFF:
+                    dq_proj = dq_proj + dq_tail_acc * cos_tail[None, :]
                 if SCORE_MODE != 0:
                     dq_proj = dq_proj - row_coef[:, None] * mu_q
                 dq_out = tl.sigmoid(q.to(tl.float32)) * dq_proj * post_scale
                 _store_tile(dQ_ptr, q_base, offs_m, m_valid, offs_dk, dq_out.to(dQ_ptr.dtype.element_ty), D_QK)
             if DO_POPE_BIAS:
-                db_tile = tl.sum(tl.where(m_valid[:, None], mu_q * (dq_acc * sin_q - dqs_acc * cos_q) * post_scale, 0.0), axis = 0)
+                db_rows = mu_q * (dq_acc * sin_q - dqs_acc * cos_q)
+                if HAS_QK_POS_CUTOFF:
+                    db_rows = db_rows + mu_q * dq_tail_acc * sin_tail[None, :]
+                db_tile = tl.sum(tl.where(m_valid[:, None], db_rows * post_scale, 0.0), axis = 0)
                 cta_id = (batch_idx * num_q_blocks + q_block).to(tl.int64)
                 tl.store(dPopeBias_partials_ptr + (cta_id * H_q + head_q) * D_QK + offs_dk, db_tile, mask = offs_dk < D_QK)
             return
 
+        if HAS_DUAL_POPE:
+            if DO_DQ or DO_POPE_BIAS or DO_POPE_INTER_BIAS:
+                q_orig = _load_tile(Q_ptr, q_base, offs_m, m_valid, offs_dk, D_QK)
+                mu_q_out = _pope_mu_only(q_orig, m_valid, offs_dk, D_QK)
+                theta_qi_out = _load_dual_pope_theta(PosQ0_ptr, PosQ1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_m, m_valid, offs_dk, pos_q_sb, bias_id_q_sb, N_q, 0, D_QK, POPE_INTRA_BIAS_MODE)
+                theta_qe_out = _load_dual_pope_theta(PosQ0_ptr, PosK1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_m, m_valid, offs_dk, pos_q_sb, bias_id_q_sb, N_q, 1, D_QK, 1 if HAS_POPE_INTER_BIAS else 0)
+                cos_qi, sin_qi = tl.cos(theta_qi_out), tl.sin(theta_qi_out)
+                cos_qe, sin_qe = tl.cos(theta_qe_out), tl.sin(theta_qe_out)
+                if HAS_QK_POS_CUTOFF:
+                    tail_theta_out = _load_tail_pope_theta(PosK0_ptr, PosK1_ptr, batch_idx, head_q, offs_dk, pos_k_sb, N_k, True, D_QK, HAS_POPE_INTER_BIAS)
+                    cos_tail_out, sin_tail_out = tl.cos(tail_theta_out), tl.sin(tail_theta_out)
+                if DO_DQ:
+                    dq_proj = (dq_acc * cos_qi + dqs_acc * sin_qi) + (dq_e_acc * cos_qe + dqs_e_acc * sin_qe)
+                    if HAS_QK_POS_CUTOFF:
+                        dq_proj = dq_proj + dq_tail_acc * cos_tail_out[None, :]
+                    if SCORE_MODE != 0:
+                        dq_proj = dq_proj - row_coef[:, None] * mu_q_out
+                    dq_out = tl.sigmoid(q_orig.to(tl.float32)) * dq_proj * post_scale
+                    _store_tile(dQ_ptr, q_base, offs_m, m_valid, offs_dk, dq_out.to(dQ_ptr.dtype.element_ty), D_QK)
+                num_bias_slots: tl.constexpr = NUM_INTRA_BIASES + (1 if HAS_POPE_INTER_BIAS else 0)
+                cta_id = (batch_idx * num_q_blocks + q_block).to(tl.int64)
+                if DO_POPE_BIAS:
+                    db_i_rows = tl.where(m_valid[:, None], mu_q_out * (dq_acc * sin_qi - dqs_acc * cos_qi) * post_scale, 0.0)
+                    if POPE_INTRA_BIAS_MODE == 1:
+                        tl.store(dPopeBias_partials_ptr + ((cta_id * num_bias_slots + 0) * H_q + head_q) * D_QK + offs_dk, tl.sum(db_i_rows, axis = 0), mask = offs_dk < D_QK)
+                    elif POPE_INTRA_BIAS_MODE == 2:
+                        q_bid_out = tl.load(QBiasId_ptr + batch_idx.to(tl.int64) * bias_id_q_sb + offs_m.to(tl.int64), mask = m_valid, other = -1)
+                        for m_idx in range(NUM_INTRA_BIASES):
+                            db_m = tl.sum(tl.where(q_bid_out[:, None] == m_idx, db_i_rows, 0.0), axis = 0)
+                            tl.store(dPopeBias_partials_ptr + ((cta_id * num_bias_slots + m_idx) * H_q + head_q) * D_QK + offs_dk, db_m, mask = offs_dk < D_QK)
+                if DO_POPE_INTER_BIAS:
+                    db_e_rows = mu_q_out * (dq_e_acc * sin_qe - dqs_e_acc * cos_qe)
+                    if HAS_QK_POS_CUTOFF:
+                        db_e_rows = db_e_rows + mu_q_out * dq_tail_acc * sin_tail_out[None, :]
+                    db_e_tile = tl.sum(tl.where(m_valid[:, None], db_e_rows * post_scale, 0.0), axis = 0)
+                    tl.store(dPopeBias_partials_ptr + ((cta_id * num_bias_slots + NUM_INTRA_BIASES) * H_q + head_q) * D_QK + offs_dk, db_e_tile, mask = offs_dk < D_QK)
+            return
+
         if not DO_DQ:
+            return
+
+        if HAS_DUAL_ROTARY:
+            qi_c_out, qi_s_out = _load_dual_rotary_cs(PosQ0_ptr, PosQ1_ptr, batch_idx, offs_m, m_valid, pos_q_sb, N_q, 0, D_QK_PAD // 2)
+            qe_c_out, qe_s_out = _load_dual_rotary_cs(PosQ0_ptr, PosQ1_ptr, batch_idx, offs_m, m_valid, pos_q_sb, N_q, 1, D_QK_PAD // 2)
+            dq_rot = _apply_rope(dq_acc, qi_c_out, qi_s_out, BLOCK_M, D_QK_PAD, True) + _apply_rope(dq_e_acc, qe_c_out, qe_s_out, BLOCK_M, D_QK_PAD, True)
+            if HAS_QK_POS_CUTOFF:
+                dq_rot = dq_rot + _apply_rope(dq_tail_acc, tail_c[None, :], tail_s[None, :], BLOCK_M, D_QK_PAD, True)
+            if SCORE_MODE != 0:
+                q_orig = _load_tile(Q_ptr, q_base, offs_m, m_valid, offs_dk, D_QK).to(tl.float32)
+                dq_base = dq_rot - row_coef[:, None] * q_orig
+            else:
+                dq_base = dq_rot
+            dq_out = dq_base * post_scale
+            _store_tile(dQ_ptr, q_base, offs_m, m_valid, offs_dk, dq_out.to(dQ_ptr.dtype.element_ty), D_QK)
             return
 
         dq_base = (dq_acc - row_coef[:, None] * q.to(tl.float32)) if SCORE_MODE != 0 else dq_acc
         dq_out = dq_base * post_scale
         if HAS_ROTARY:
             dq_out = _apply_rope(dq_out, q_cos, q_sin, BLOCK_M, D_QK_PAD, True)
+            if HAS_QK_POS_CUTOFF:
+                dq_out = dq_out + _apply_rope(dq_tail_acc, tail_c[None, :], tail_s[None, :], BLOCK_M, D_QK_PAD, True) * post_scale
         _store_tile(dQ_ptr, q_base, offs_m, m_valid, offs_dk, dq_out.to(dQ_ptr.dtype.element_ty), D_QK)
 
     @triton.jit
@@ -1057,12 +1764,14 @@ if HAS_TRITON:
         Mask_ptr, Bias_ptr,
         PosQ0_ptr, PosQ1_ptr, PosK0_ptr, PosK1_ptr,
         RelW_ptr, RelBank_ptr, Curv_ptr, CogMask_ptr,
+        QSpan_ptr, KSpan_ptr, QBiasId_ptr,
+        GM_ibuf_ptr, GM_fbuf_ptr,
         N_q, N_k, H_q, H_kv,
         scale, softclamp, inv_softclamp, window_size,
         mask_sb, mask_sh, mask_sq,
         bias_sb, bias_sh, bias_sq,
         dropout_p, inv_keep_prob, rng_seed,
-        pos_q_sb, pos_k_sb, rel_max_dist, prefix_kv, curv_scalar,
+        pos_q_sb, pos_k_sb, rel_max_dist, prefix_kv, pos_max_past, span_q_sb, span_k_sb, bias_id_q_sb, curv_scalar,
         D_QK: tl.constexpr, D_V: tl.constexpr,
         D_QK_PAD: tl.constexpr, D_V_PAD: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
@@ -1072,9 +1781,12 @@ if HAS_TRITON:
         HAS_DROPOUT: tl.constexpr,
         DO_DK: tl.constexpr, DO_DV: tl.constexpr,
         GQA_MOD_LAYOUT: tl.constexpr, COG_MODE: tl.constexpr,
-        HAS_ROTARY: tl.constexpr, HAS_POPE: tl.constexpr, HAS_POPE_BIAS: tl.constexpr,
+        HAS_ROTARY: tl.constexpr, HAS_DUAL_ROTARY: tl.constexpr, HAS_POPE: tl.constexpr, HAS_DUAL_POPE: tl.constexpr,
+        HAS_POPE_BIAS: tl.constexpr, HAS_POPE_INTER_BIAS: tl.constexpr, POPE_INTRA_BIAS_MODE: tl.constexpr, NUM_INTRA_BIASES: tl.constexpr,
         HAS_REL_PROJ: tl.constexpr, REL_R: tl.constexpr,
+        HAS_POS_CUTOFF: tl.constexpr, HAS_QK_POS_CUTOFF: tl.constexpr,
         SCORE_MODE: tl.constexpr, CURV_IS_TENSOR: tl.constexpr, CURV_PER_HEAD: tl.constexpr,
+        GM_K_MODE: tl.constexpr, GM_V_MODE: tl.constexpr,
     ):
         k_start = tl.program_id(0) * BLOCK_N
         head_kv = tl.program_id(1)
@@ -1097,19 +1809,58 @@ if HAS_TRITON:
             k_valid = n_valid
 
         k = _load_tile(K_ptr, kv_base, offs_n, n_valid, offs_dk, D_QK)
+        k_tail = k
         v = _load_tile(V_ptr, kv_base, offs_n, n_valid, offs_dv, D_V)
 
         dk_acc = tl.zeros([BLOCK_N, D_QK_PAD], dtype = tl.float32)
+        if HAS_QK_POS_CUTOFF:
+            dk_tail_acc = tl.zeros([BLOCK_N, D_QK_PAD], dtype = tl.float32)
         dv_acc = tl.zeros([BLOCK_N, D_V_PAD], dtype = tl.float32)
 
         k_sq = 0.0
         if HAS_POPE:
             theta_k = _load_pope_theta(PosK0_ptr, PosQ1_ptr, batch_idx, head_kv, offs_n, n_valid, offs_dk, pos_k_sb, D_QK, False)
             mu_k, cos_k, sin_k, k_c, k_s = _pope_cs_full(k, theta_k, n_valid, offs_dk, D_QK, k.dtype)
+            if HAS_QK_POS_CUTOFF:
+                k_tail = mu_k.to(k.dtype)
             dks_acc = tl.zeros([BLOCK_N, D_QK_PAD], dtype = tl.float32)
             if SCORE_MODE != 0:
                 k_sq = tl.sum(mu_k * mu_k, axis = 1)
+        elif HAS_DUAL_POPE:
+            mu_k_init = _pope_mu_only(k, n_valid, offs_dk, D_QK)
+            if HAS_QK_POS_CUTOFF:
+                k_tail = mu_k_init.to(k.dtype)
+            theta_ki_init = _load_dual_pope_theta(PosK0_ptr, PosQ1_ptr, QBiasId_ptr, batch_idx, head_kv, H_q, offs_n, n_valid, offs_dk, pos_k_sb, bias_id_q_sb, N_k, 0, D_QK, 0)
+            theta_ke_init = _load_dual_pope_theta(PosK0_ptr, PosQ1_ptr, QBiasId_ptr, batch_idx, head_kv, H_q, offs_n, n_valid, offs_dk, pos_k_sb, bias_id_q_sb, N_k, 1, D_QK, 0)
+            k_ic, k_is = _pope_from_mu(mu_k_init, theta_ki_init, k.dtype)
+            k_ec, k_es = _pope_from_mu(mu_k_init, theta_ke_init, k.dtype)
+            k_span = _load_span_ids(KSpan_ptr, batch_idx, offs_n, n_valid, span_k_sb)
+            k_min = tl.min(k_span, axis = 0)
+            k_max = tl.max(k_span, axis = 0)
+            dks_acc = tl.zeros([BLOCK_N, D_QK_PAD], dtype = tl.float32)
+            dk_e_acc = tl.zeros([BLOCK_N, D_QK_PAD], dtype = tl.float32)
+            dks_e_acc = tl.zeros([BLOCK_N, D_QK_PAD], dtype = tl.float32)
+            if SCORE_MODE != 0:
+                k_sq = tl.sum(mu_k_init * mu_k_init, axis = 1)
+        elif HAS_DUAL_ROTARY:
+            if HAS_QK_POS_CUTOFF:
+                tail_c, tail_s = _load_tail_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, pos_k_sb, N_k, True, D_QK_PAD // 2)
+                k_tail = _apply_rope(k, tail_c[None, :], tail_s[None, :], BLOCK_N, D_QK_PAD, True).to(k.dtype)
+            ki_cos, ki_sin = _load_dual_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, offs_n, n_valid, pos_k_sb, N_k, 0, D_QK_PAD // 2)
+            k_intra = _apply_rope(k, ki_cos, ki_sin, BLOCK_N, D_QK_PAD, False).to(k.dtype)
+            ke_cos, ke_sin = _load_dual_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, offs_n, n_valid, pos_k_sb, N_k, 1, D_QK_PAD // 2)
+            k_inter = _apply_rope(k, ke_cos, ke_sin, BLOCK_N, D_QK_PAD, False).to(k.dtype)
+            k_span = _load_span_ids(KSpan_ptr, batch_idx, offs_n, n_valid, span_k_sb)
+            k_min = tl.min(k_span, axis = 0)
+            k_max = tl.max(k_span, axis = 0)
+            dk_e_acc = tl.zeros([BLOCK_N, D_QK_PAD], dtype = tl.float32)
+            if SCORE_MODE != 0:
+                k_f32 = k.to(tl.float32)
+                k_sq = tl.sum(k_f32 * k_f32, axis = 1)
         elif HAS_ROTARY:
+            if HAS_QK_POS_CUTOFF:
+                tail_c, tail_s = _load_tail_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, pos_k_sb, N_k, False, D_QK_PAD // 2)
+                k_tail = _apply_rope(k, tail_c[None, :], tail_s[None, :], BLOCK_N, D_QK_PAD, True).to(k.dtype)
             k_cos, k_sin = _load_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, offs_n, n_valid, pos_k_sb, D_QK_PAD // 2)
             k_rot = _apply_rope(k, k_cos, k_sin, BLOCK_N, D_QK_PAD, False)
             if SCORE_MODE != 0:
@@ -1135,6 +1886,10 @@ if HAS_TRITON:
             u_k = tl.sqrt(1.0 + curv * k_sq) if (SCORE_MODE == 2 or SCORE_MODE >= 4) else 1.0
             head_cog_2d = _cog_head_flag_1d(CogMask_ptr, head_q, COG_MODE)[:, None]
             col_coef_g = tl.zeros([BLOCK_N], dtype = tl.float32) if (SCORE_MODE != 0 and DO_DK) else 0.0
+            if HAS_QK_POS_CUTOFF and HAS_POPE:
+                cos_tail = tl.cos(_load_tail_pope_theta(PosK0_ptr, PosQ1_ptr, batch_idx, head_q, offs_dk, pos_k_sb, N_k, False, D_QK, HAS_POPE_BIAS))
+            elif HAS_QK_POS_CUTOFF and HAS_DUAL_POPE:
+                cos_tail = tl.cos(_load_tail_pope_theta(PosK0_ptr, PosK1_ptr, batch_idx, head_q, offs_dk, pos_k_sb, N_k, True, D_QK, HAS_POPE_INTER_BIAS))
 
             for q_start in range(q_lo, q_hi, BLOCK_M):
                 offs_m = q_start + tl.arange(0, BLOCK_M)
@@ -1146,20 +1901,126 @@ if HAS_TRITON:
                 lse = tl.load(L_ptr + q_base + offs_m, mask = m_valid, other = float('inf'))
                 delta = tl.load(D_ptr + q_base + offs_m, mask = m_valid, other = 0.0)
 
-                q_sq = 0.0
+                if HAS_QK_POS_CUTOFF:
+                    cutoff_max_dist = (q_start + BLOCK_M - 1) + causal_offset - k_start
+                    cutoff_min_dist = q_start + causal_offset - (k_start + BLOCK_N - 1)
+                    cutoff_pure_tail = cutoff_min_dist > pos_max_past
+                    cutoff_pure_pos = cutoff_max_dist <= pos_max_past
+                else:
+                    cutoff_pure_tail = False
+                    cutoff_pure_pos = True
+
+                q_sq = tl.zeros([BLOCK_M], dtype = tl.float32) if SCORE_MODE != 0 else 0.0
                 if HAS_POPE:
-                    theta_q = _load_pope_theta(PosQ0_ptr, PosQ1_ptr, batch_idx, head_q, offs_m, m_valid, offs_dk, pos_q_sb, D_QK, HAS_POPE_BIAS)
-                    mu_q, q_c, q_s = _pope_mu_cs(q, theta_q, m_valid, offs_dk, D_QK, q.dtype)
+                    if HAS_QK_POS_CUTOFF and cutoff_pure_tail:
+                        mu_q = _pope_mu_only(q, m_valid, offs_dk, D_QK)
+                        if SCORE_MODE != 0:
+                            q_sq = tl.sum(mu_q * mu_q, axis = 1)
+                        q_tail = (mu_q * cos_tail[None, :]).to(q.dtype)
+                        q_c = q_tail
+                        q_s = q_tail
+                        s_t = tl.dot(k_tail, tl.trans(q_tail), input_precision = 'ieee')
+                    else:
+                        theta_q = _load_pope_theta(PosQ0_ptr, PosQ1_ptr, batch_idx, head_q, offs_m, m_valid, offs_dk, pos_q_sb, D_QK, HAS_POPE_BIAS)
+                        mu_q, q_c, q_s = _pope_mu_cs(q, theta_q, m_valid, offs_dk, D_QK, q.dtype)
+                        q_tail = (mu_q * cos_tail[None, :]).to(q.dtype) if HAS_QK_POS_CUTOFF else q
+                        if SCORE_MODE != 0:
+                            q_sq = tl.sum(mu_q * mu_q, axis = 1)
+                        s_t = _pope_qk_dot(k_c, k_s, q_c, q_s)
+                        if HAS_QK_POS_CUTOFF and (not cutoff_pure_pos):
+                            in_pos_t = (offs_m[None, :] + causal_offset - offs_n[:, None]) <= pos_max_past
+                            s_t = tl.where(in_pos_t, s_t, tl.dot(k_tail, tl.trans(q_tail), input_precision = 'ieee'))
+                elif HAS_DUAL_POPE:
+                    mu_q = _pope_mu_only(q, m_valid, offs_dk, D_QK)
+                    q_tail = (mu_q * cos_tail[None, :]).to(q.dtype) if HAS_QK_POS_CUTOFF else q
                     if SCORE_MODE != 0:
                         q_sq = tl.sum(mu_q * mu_q, axis = 1)
-                    s_t = _pope_qk_dot(k_c, k_s, q_c, q_s)
-                elif HAS_ROTARY:
-                    q_cos, q_sin = _load_rotary_cs(PosQ0_ptr, PosQ1_ptr, batch_idx, offs_m, m_valid, pos_q_sb, D_QK_PAD // 2)
-                    q_rot = _apply_rope(q, q_cos, q_sin, BLOCK_M, D_QK_PAD, False)
+                    if HAS_QK_POS_CUTOFF and cutoff_pure_tail:
+                        q_lane_c = q_tail
+                        q_lane_s = q_tail
+                        q_span = tl.zeros([BLOCK_M], dtype = tl.int32)
+                        pure_intra = (k_min != k_min)
+                        pure_inter = (k_min != k_min)
+                        s_t = tl.dot(k_tail, tl.trans(q_tail), input_precision = 'ieee')
+                    else:
+                        q_span = _load_span_ids(QSpan_ptr, batch_idx, offs_m, m_valid, span_q_sb)
+                        q_min = tl.min(q_span, axis = 0)
+                        q_max = tl.max(q_span, axis = 0)
+                        pure_intra = (k_min >= 0) & (k_min == k_max) & (q_min == k_min) & (q_max == k_min)
+                        pure_inter = (k_max < 0) | (q_max < 0) | (k_max < q_min) | (q_max < k_min)
+                        if pure_intra:
+                            theta_qi = _load_dual_pope_theta(PosQ0_ptr, PosQ1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_m, m_valid, offs_dk, pos_q_sb, bias_id_q_sb, N_q, 0, D_QK, POPE_INTRA_BIAS_MODE)
+                            q_lane_c, q_lane_s = _pope_from_mu(mu_q, theta_qi, q.dtype)
+                            s_t = _pope_qk_dot(k_ic, k_is, q_lane_c, q_lane_s)
+                        elif pure_inter:
+                            theta_qe = _load_dual_pope_theta(PosQ0_ptr, PosK1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_m, m_valid, offs_dk, pos_q_sb, bias_id_q_sb, N_q, 1, D_QK, 1 if HAS_POPE_INTER_BIAS else 0)
+                            q_lane_c, q_lane_s = _pope_from_mu(mu_q, theta_qe, q.dtype)
+                            s_t = _pope_qk_dot(k_ec, k_es, q_lane_c, q_lane_s)
+                        else:
+                            theta_qi = _load_dual_pope_theta(PosQ0_ptr, PosQ1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_m, m_valid, offs_dk, pos_q_sb, bias_id_q_sb, N_q, 0, D_QK, POPE_INTRA_BIAS_MODE)
+                            theta_qe = _load_dual_pope_theta(PosQ0_ptr, PosK1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_m, m_valid, offs_dk, pos_q_sb, bias_id_q_sb, N_q, 1, D_QK, 1 if HAS_POPE_INTER_BIAS else 0)
+                            q_lane_c, q_lane_s = _pope_from_mu(mu_q, theta_qi, q.dtype)
+                            q_other_c, q_other_s = _pope_from_mu(mu_q, theta_qe, q.dtype)
+                            same_span_t = (k_span[:, None] >= 0) & (k_span[:, None] == q_span[None, :])
+                            s_t = tl.where(same_span_t, _pope_qk_dot(k_ic, k_is, q_lane_c, q_lane_s), _pope_qk_dot(k_ec, k_es, q_other_c, q_other_s))
+                        if HAS_QK_POS_CUTOFF and (not cutoff_pure_pos):
+                            in_pos_t = (offs_m[None, :] + causal_offset - offs_n[:, None]) <= pos_max_past
+                            s_t = tl.where(in_pos_t, s_t, tl.dot(k_tail, tl.trans(q_tail), input_precision = 'ieee'))
+                elif HAS_DUAL_ROTARY:
                     if SCORE_MODE != 0:
-                        q_sq = tl.sum(q_rot * q_rot, axis = 1)
-                    q = q_rot.to(q.dtype)
-                    s_t = tl.dot(k, tl.trans(q), input_precision = 'ieee')
+                        q_f32 = q.to(tl.float32)
+                        q_sq = tl.sum(q_f32 * q_f32, axis = 1)
+                    if HAS_QK_POS_CUTOFF and cutoff_pure_tail:
+                        q_lane = q
+                        q_span = tl.zeros([BLOCK_M], dtype = tl.int32)
+                        pure_intra = (k_min != k_min)
+                        pure_inter = (k_min != k_min)
+                        s_t = tl.dot(k_tail, tl.trans(q), input_precision = 'ieee')
+                    else:
+                        q_span = _load_span_ids(QSpan_ptr, batch_idx, offs_m, m_valid, span_q_sb)
+                        q_min = tl.min(q_span, axis = 0)
+                        q_max = tl.max(q_span, axis = 0)
+                        pure_intra = (k_min >= 0) & (k_min == k_max) & (q_min == k_min) & (q_max == k_min)
+                        pure_inter = (k_max < 0) | (q_max < 0) | (k_max < q_min) | (q_max < k_min)
+                        if pure_intra:
+                            qi_cos, qi_sin = _load_dual_rotary_cs(PosQ0_ptr, PosQ1_ptr, batch_idx, offs_m, m_valid, pos_q_sb, N_q, 0, D_QK_PAD // 2)
+                            q_lane = _apply_rope(q, qi_cos, qi_sin, BLOCK_M, D_QK_PAD, False).to(q.dtype)
+                            s_t = tl.dot(k_intra, tl.trans(q_lane), input_precision = 'ieee')
+                        elif pure_inter:
+                            qe_cos, qe_sin = _load_dual_rotary_cs(PosQ0_ptr, PosQ1_ptr, batch_idx, offs_m, m_valid, pos_q_sb, N_q, 1, D_QK_PAD // 2)
+                            q_lane = _apply_rope(q, qe_cos, qe_sin, BLOCK_M, D_QK_PAD, False).to(q.dtype)
+                            s_t = tl.dot(k_inter, tl.trans(q_lane), input_precision = 'ieee')
+                        else:
+                            qi_cos, qi_sin = _load_dual_rotary_cs(PosQ0_ptr, PosQ1_ptr, batch_idx, offs_m, m_valid, pos_q_sb, N_q, 0, D_QK_PAD // 2)
+                            qe_cos, qe_sin = _load_dual_rotary_cs(PosQ0_ptr, PosQ1_ptr, batch_idx, offs_m, m_valid, pos_q_sb, N_q, 1, D_QK_PAD // 2)
+                            q_lane = _apply_rope(q, qi_cos, qi_sin, BLOCK_M, D_QK_PAD, False).to(q.dtype)
+                            q_other = _apply_rope(q, qe_cos, qe_sin, BLOCK_M, D_QK_PAD, False).to(q.dtype)
+                            same_span_t = (k_span[:, None] >= 0) & (k_span[:, None] == q_span[None, :])
+                            s_t = tl.where(
+                                same_span_t,
+                                tl.dot(k_intra, tl.trans(q_lane), input_precision = 'ieee'),
+                                tl.dot(k_inter, tl.trans(q_other), input_precision = 'ieee')
+                            )
+                        if HAS_QK_POS_CUTOFF and (not cutoff_pure_pos):
+                            in_pos_t = (offs_m[None, :] + causal_offset - offs_n[:, None]) <= pos_max_past
+                            s_t = tl.where(in_pos_t, s_t, tl.dot(k_tail, tl.trans(q), input_precision = 'ieee'))
+                elif HAS_ROTARY:
+                    if HAS_QK_POS_CUTOFF and cutoff_pure_tail:
+                        if SCORE_MODE != 0:
+                            q_f32 = q.to(tl.float32)
+                            q_sq = tl.sum(q_f32 * q_f32, axis = 1)
+                        q_pos = q
+                        s_t = tl.dot(k_tail, tl.trans(q), input_precision = 'ieee')
+                    else:
+                        q_cos, q_sin = _load_rotary_cs(PosQ0_ptr, PosQ1_ptr, batch_idx, offs_m, m_valid, pos_q_sb, D_QK_PAD // 2)
+                        q_rot = _apply_rope(q, q_cos, q_sin, BLOCK_M, D_QK_PAD, False)
+                        if SCORE_MODE != 0:
+                            q_sq = tl.sum(q_rot * q_rot, axis = 1)
+                        q_pos = q_rot.to(q.dtype)
+                        s_t = tl.dot(k, tl.trans(q_pos), input_precision = 'ieee')
+                        if HAS_QK_POS_CUTOFF and (not cutoff_pure_pos):
+                            in_pos_t = (offs_m[None, :] + causal_offset - offs_n[:, None]) <= pos_max_past
+                            s_t = tl.where(in_pos_t, s_t, tl.dot(k_tail, tl.trans(q), input_precision = 'ieee'))
                 else:
                     if SCORE_MODE != 0:
                         q_f32 = q.to(tl.float32)
@@ -1170,10 +2031,10 @@ if HAS_TRITON:
                 dot_t = s_t
                 s_t = _eval_raw_score(dot_t, k_sq, u_k, q_sq, u_q, curv, SCORE_MODE)
 
-                rel_overlap = _rel_proj_overlaps(q_start, k_start, causal_offset, prefix_kv, rel_max_dist, BLOCK_M, BLOCK_N, HAS_REL_PROJ)
+                rel_overlap = _rel_proj_overlaps(q_start, k_start, causal_offset, prefix_kv, rel_max_dist, BLOCK_M, BLOCK_N, HAS_REL_PROJ, pos_max_past, HAS_POS_CUTOFF)
                 rel_b = _load_rel_proj_tile(
                     RelW_ptr, RelBank_ptr, w_head_base, offs_m[None, :], offs_n[:, None], in_bounds, rel_overlap,
-                    N_q, causal_offset, prefix_kv, rel_max_dist, BLOCK_N, BLOCK_M, HAS_REL_PROJ, REL_R
+                    N_q, causal_offset, prefix_kv, rel_max_dist, BLOCK_N, BLOCK_M, HAS_REL_PROJ, REL_R, pos_max_past, HAS_POS_CUTOFF
                 )
 
                 s_log2, sec2 = _score_transform(
@@ -1185,10 +2046,15 @@ if HAS_TRITON:
                 valid = _eval_qk_valid(
                     k_valid[:, None] & m_valid[None, :], offs_m[None, :], offs_n[:, None], causal_offset, window_size,
                     Mask_ptr, batch_idx, head_q, N_k, mask_sb, mask_sh, mask_sq,
-                    HAS_CAUSAL, HAS_WINDOW, False, HAS_FULL_MASK
+                    HAS_CAUSAL, HAS_WINDOW, False, False
                 )
 
                 cog_sign, s_mag = _cog_sign_and_mag(s_log2, head_cog_2d, COG_MODE)
+                if HAS_FULL_MASK:
+                    fm_f32 = _load_full_mask_f32(
+                        Mask_ptr, batch_idx, head_q, offs_m[None, :], offs_n[:, None], in_bounds, mask_sb, mask_sh, mask_sq
+                    )
+                    s_mag = s_mag + tl.log2(fm_f32)
                 prob = tl.where(valid, tl.exp2(s_mag - lse[None, :]), 0.0)
                 if COG_MODE != 0:
                     prob = prob * cog_sign
@@ -1199,13 +2065,18 @@ if HAS_TRITON:
                     p_drop = prob
 
                 if DO_DV:
-                    dv_acc = dv_acc + tl.dot(p_drop.to(do.dtype), do, input_precision = 'ieee')
+                    mv = _eval_grad_mask(GM_ibuf_ptr, GM_fbuf_ptr, batch_idx, head_q, offs_m[None, :], offs_n[:, None], in_bounds, N_q, N_k, causal_offset, 2, GM_V_MODE)
+                    dv_acc = dv_acc + tl.dot((p_drop * mv).to(do.dtype), do, input_precision = 'ieee')
 
                 if DO_DK:
                     dp_t = tl.dot(v, tl.trans(do), input_precision = 'ieee')
                     if HAS_DROPOUT:
                         dp_t = tl.where(keep, dp_t * inv_keep_prob, 0.0)
                     ds_t = tl.where(valid, _cog_ds(prob, dp_t, delta[None, :], sec2, COG_MODE), 0.0)
+                    if HAS_FULL_MASK:
+                        ds_t = ds_t * fm_f32
+                    mk = _eval_grad_mask(GM_ibuf_ptr, GM_fbuf_ptr, batch_idx, head_q, offs_m[None, :], offs_n[:, None], in_bounds, N_q, N_k, causal_offset, 1, GM_K_MODE)
+                    ds_t = ds_t * mk
                     ds_t_dot = ds_t
                     if SCORE_MODE == 3:
                         aw_dot, aw_self = _antipodal_bwd_weights(dot_t, k_sq, q_sq)
@@ -1220,9 +2091,78 @@ if HAS_TRITON:
                     elif SCORE_MODE == 2:
                         col_coef_g = col_coef_g + tl.sum(ds_t * u_q[None, :], axis = 1)
                     if HAS_POPE:
-                        ds_t_cast = ds_t_dot.to(q_c.dtype)
-                        dk_acc = dk_acc + tl.dot(ds_t_cast, q_c, input_precision = 'ieee')
-                        dks_acc = dks_acc + tl.dot(ds_t_cast, q_s, input_precision = 'ieee')
+                        if HAS_QK_POS_CUTOFF and cutoff_pure_tail:
+                            dk_tail_acc = dk_tail_acc + tl.dot(ds_t_dot.to(q_tail.dtype), q_tail, input_precision = 'ieee')
+                        else:
+                            if HAS_QK_POS_CUTOFF and (not cutoff_pure_pos):
+                                in_pos_t = (offs_m[None, :] + causal_offset - offs_n[:, None]) <= pos_max_past
+                                ds_t_pos = tl.where(in_pos_t, ds_t_dot, 0.0)
+                                dk_tail_acc = dk_tail_acc + tl.dot(tl.where(in_pos_t, 0.0, ds_t_dot).to(q_tail.dtype), q_tail, input_precision = 'ieee')
+                            else:
+                                ds_t_pos = ds_t_dot
+                            ds_t_cast = ds_t_pos.to(q_c.dtype)
+                            dk_acc = dk_acc + tl.dot(ds_t_cast, q_c, input_precision = 'ieee')
+                            dks_acc = dks_acc + tl.dot(ds_t_cast, q_s, input_precision = 'ieee')
+                    elif HAS_DUAL_POPE:
+                        if HAS_QK_POS_CUTOFF and cutoff_pure_tail:
+                            dk_tail_acc = dk_tail_acc + tl.dot(ds_t_dot.to(q_tail.dtype), q_tail, input_precision = 'ieee')
+                        else:
+                            if HAS_QK_POS_CUTOFF and (not cutoff_pure_pos):
+                                in_pos_t = (offs_m[None, :] + causal_offset - offs_n[:, None]) <= pos_max_past
+                                ds_t_pos = tl.where(in_pos_t, ds_t_dot, 0.0)
+                                dk_tail_acc = dk_tail_acc + tl.dot(tl.where(in_pos_t, 0.0, ds_t_dot).to(q_tail.dtype), q_tail, input_precision = 'ieee')
+                            else:
+                                ds_t_pos = ds_t_dot
+                            if pure_intra:
+                                ds_t_cast = ds_t_pos.to(q_lane_c.dtype)
+                                dk_acc = dk_acc + tl.dot(ds_t_cast, q_lane_c, input_precision = 'ieee')
+                                dks_acc = dks_acc + tl.dot(ds_t_cast, q_lane_s, input_precision = 'ieee')
+                            elif pure_inter:
+                                ds_t_cast = ds_t_pos.to(q_lane_c.dtype)
+                                dk_e_acc = dk_e_acc + tl.dot(ds_t_cast, q_lane_c, input_precision = 'ieee')
+                                dks_e_acc = dks_e_acc + tl.dot(ds_t_cast, q_lane_s, input_precision = 'ieee')
+                            else:
+                                mu_q2 = _pope_mu_only(_load_tile(Q_ptr, q_base, offs_m, m_valid, offs_dk, D_QK), m_valid, offs_dk, D_QK)
+                                theta_qe2 = _load_dual_pope_theta(PosQ0_ptr, PosK1_ptr, QBiasId_ptr, batch_idx, head_q, H_q, offs_m, m_valid, offs_dk, pos_q_sb, bias_id_q_sb, N_q, 1, D_QK, 1 if HAS_POPE_INTER_BIAS else 0)
+                                q_ec2, q_es2 = _pope_from_mu(mu_q2, theta_qe2, q_lane_c.dtype)
+                                same_span_t = (k_span[:, None] >= 0) & (k_span[:, None] == q_span[None, :])
+                                ds_t_intra = tl.where(same_span_t, ds_t_pos, 0.0).to(q_lane_c.dtype)
+                                ds_t_inter = tl.where(same_span_t, 0.0, ds_t_pos).to(q_ec2.dtype)
+                                dk_acc = dk_acc + tl.dot(ds_t_intra, q_lane_c, input_precision = 'ieee')
+                                dks_acc = dks_acc + tl.dot(ds_t_intra, q_lane_s, input_precision = 'ieee')
+                                dk_e_acc = dk_e_acc + tl.dot(ds_t_inter, q_ec2, input_precision = 'ieee')
+                                dks_e_acc = dks_e_acc + tl.dot(ds_t_inter, q_es2, input_precision = 'ieee')
+                    elif HAS_DUAL_ROTARY:
+                        if HAS_QK_POS_CUTOFF and cutoff_pure_tail:
+                            dk_tail_acc = dk_tail_acc + tl.dot(ds_t_dot.to(q.dtype), q, input_precision = 'ieee')
+                        else:
+                            if HAS_QK_POS_CUTOFF and (not cutoff_pure_pos):
+                                in_pos_t = (offs_m[None, :] + causal_offset - offs_n[:, None]) <= pos_max_past
+                                ds_t_pos = tl.where(in_pos_t, ds_t_dot, 0.0)
+                                dk_tail_acc = dk_tail_acc + tl.dot(tl.where(in_pos_t, 0.0, ds_t_dot).to(q.dtype), q, input_precision = 'ieee')
+                            else:
+                                ds_t_pos = ds_t_dot
+                            if pure_intra:
+                                dk_acc = dk_acc + tl.dot(ds_t_pos.to(q_lane.dtype), q_lane, input_precision = 'ieee')
+                            elif pure_inter:
+                                dk_e_acc = dk_e_acc + tl.dot(ds_t_pos.to(q_lane.dtype), q_lane, input_precision = 'ieee')
+                            else:
+                                qe_cos, qe_sin = _load_dual_rotary_cs(PosQ0_ptr, PosQ1_ptr, batch_idx, offs_m, m_valid, pos_q_sb, N_q, 1, D_QK_PAD // 2)
+                                q_inter = _apply_rope(_load_tile(Q_ptr, q_base, offs_m, m_valid, offs_dk, D_QK), qe_cos, qe_sin, BLOCK_M, D_QK_PAD, False).to(q_lane.dtype)
+                                same_span_t = (k_span[:, None] >= 0) & (k_span[:, None] == q_span[None, :])
+                                ds_t_intra = tl.where(same_span_t, ds_t_pos, 0.0).to(q_lane.dtype)
+                                ds_t_inter = tl.where(same_span_t, 0.0, ds_t_pos).to(q_inter.dtype)
+                                dk_acc = dk_acc + tl.dot(ds_t_intra, q_lane, input_precision = 'ieee')
+                                dk_e_acc = dk_e_acc + tl.dot(ds_t_inter, q_inter, input_precision = 'ieee')
+                    elif HAS_ROTARY:
+                        if HAS_QK_POS_CUTOFF and cutoff_pure_tail:
+                            dk_tail_acc = dk_tail_acc + tl.dot(ds_t_dot.to(q.dtype), q, input_precision = 'ieee')
+                        elif HAS_QK_POS_CUTOFF and (not cutoff_pure_pos):
+                            in_pos_t = (offs_m[None, :] + causal_offset - offs_n[:, None]) <= pos_max_past
+                            dk_acc = dk_acc + tl.dot(tl.where(in_pos_t, ds_t_dot, 0.0).to(q_pos.dtype), q_pos, input_precision = 'ieee')
+                            dk_tail_acc = dk_tail_acc + tl.dot(tl.where(in_pos_t, 0.0, ds_t_dot).to(q.dtype), q, input_precision = 'ieee')
+                        else:
+                            dk_acc = dk_acc + tl.dot(ds_t_dot.to(q_pos.dtype), q_pos, input_precision = 'ieee')
                     else:
                         dk_acc = dk_acc + tl.dot(ds_t_dot.to(q.dtype), q, input_precision = 'ieee')
 
@@ -1241,14 +2181,41 @@ if HAS_TRITON:
         post_scale = (2.0 * scale) if SCORE_MODE == 1 else scale
         if HAS_POPE:
             dk_proj = dk_acc * cos_k + dks_acc * sin_k
+            if HAS_QK_POS_CUTOFF:
+                dk_proj = dk_proj + dk_tail_acc
             if SCORE_MODE != 0:
                 dk_proj = dk_proj - col_coef_total[:, None] * mu_k
             dk_out = tl.sigmoid(k.to(tl.float32)) * dk_proj * post_scale
+        elif HAS_DUAL_POPE:
+            k_orig = _load_tile(K_ptr, kv_base, offs_n, n_valid, offs_dk, D_QK)
+            theta_ki_out = _load_dual_pope_theta(PosK0_ptr, PosQ1_ptr, QBiasId_ptr, batch_idx, head_kv, H_q, offs_n, n_valid, offs_dk, pos_k_sb, bias_id_q_sb, N_k, 0, D_QK, 0)
+            theta_ke_out = _load_dual_pope_theta(PosK0_ptr, PosQ1_ptr, QBiasId_ptr, batch_idx, head_kv, H_q, offs_n, n_valid, offs_dk, pos_k_sb, bias_id_q_sb, N_k, 1, D_QK, 0)
+            dk_proj = (dk_acc * tl.cos(theta_ki_out) + dks_acc * tl.sin(theta_ki_out)) + (dk_e_acc * tl.cos(theta_ke_out) + dks_e_acc * tl.sin(theta_ke_out))
+            if HAS_QK_POS_CUTOFF:
+                dk_proj = dk_proj + dk_tail_acc
+            if SCORE_MODE != 0:
+                mu_k_out = _pope_mu_only(k_orig, n_valid, offs_dk, D_QK)
+                dk_proj = dk_proj - col_coef_total[:, None] * mu_k_out
+            dk_out = tl.sigmoid(k_orig.to(tl.float32)) * dk_proj * post_scale
+        elif HAS_DUAL_ROTARY:
+            ki_c_out, ki_s_out = _load_dual_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, offs_n, n_valid, pos_k_sb, N_k, 0, D_QK_PAD // 2)
+            ke_c_out, ke_s_out = _load_dual_rotary_cs(PosK0_ptr, PosK1_ptr, batch_idx, offs_n, n_valid, pos_k_sb, N_k, 1, D_QK_PAD // 2)
+            dk_rot = _apply_rope(dk_acc, ki_c_out, ki_s_out, BLOCK_N, D_QK_PAD, True) + _apply_rope(dk_e_acc, ke_c_out, ke_s_out, BLOCK_N, D_QK_PAD, True)
+            if HAS_QK_POS_CUTOFF:
+                dk_rot = dk_rot + _apply_rope(dk_tail_acc, tail_c[None, :], tail_s[None, :], BLOCK_N, D_QK_PAD, False)
+            if SCORE_MODE != 0:
+                k_orig = _load_tile(K_ptr, kv_base, offs_n, n_valid, offs_dk, D_QK).to(tl.float32)
+                dk_base = dk_rot - col_coef_total[:, None] * k_orig
+            else:
+                dk_base = dk_rot
+            dk_out = dk_base * post_scale
         else:
             dk_base = (dk_acc - col_coef_total[:, None] * k.to(tl.float32)) if SCORE_MODE != 0 else dk_acc
             dk_out = dk_base * post_scale
             if HAS_ROTARY:
                 dk_out = _apply_rope(dk_out, k_cos, k_sin, BLOCK_N, D_QK_PAD, True)
+                if HAS_QK_POS_CUTOFF:
+                    dk_out = dk_out + _apply_rope(dk_tail_acc, tail_c[None, :], tail_s[None, :], BLOCK_N, D_QK_PAD, False) * post_scale
 
         _store_tile(dK_ptr, kv_base, offs_n, n_valid, offs_dk, dk_out.to(dK_ptr.dtype.element_ty), D_QK)
 
@@ -1316,7 +2283,7 @@ if HAS_TRITON:
 
     @triton.jit
     def _talking_accum_q(
-        KV_ptr, W_cta_ptr, Out_f32_ptr,
+        KV_ptr, W_cta_ptr, W_curv_cta_ptr, Out_f32_ptr,
         Q_ptr, Curv_ptr, dCurv_partials_ptr,
         batch_idx, cta_id, offs_m, offs_n, m_valid, n_valid,
         N_q, N_k, H_kv, curv_scalar,
@@ -1379,8 +2346,9 @@ if HAS_TRITON:
                     _store_tile(Out_f32_ptr, q_base, offs_m, m_valid, offs_d, o_next, D)
 
                 if DO_DCURV:
+                    w_curv = tl.load(W_curv_cta_ptr + head_q * (BO * BI) + offs_bo[:, None] * BI + offs_bi[None, :])
                     dc_factor = aw_dc4 if (SCORE_MODE >= 4) else _minkowski_dc_factor(q_sq, u_q, k_sq, u_k)
-                    dc_tile = tl.sum(tl.sum(w_h * dc_factor, axis = 1), axis = 0)
+                    dc_tile = tl.sum(tl.sum(w_curv * dc_factor, axis = 1), axis = 0)
                     dc_ptr = dCurv_partials_ptr + cta_id * H_Q + head_q
                     tl.store(dc_ptr, tl.load(dc_ptr) + dc_tile)
 
@@ -1701,8 +2669,9 @@ if HAS_TRITON:
             else:
                 sink_v = tl.load(Sink_ptr + offs_h, mask = h_valid, other = 0.0)[:, None]
             sink_eff = _cog_mag(sink_v, head_cog[:, None], COG_MODE)
-            init_max = tl.where(h_valid[:, None] & m_valid[None, :], sink_eff * LOG2E_C, -float('inf'))
-            init_sum = tl.where(h_valid[:, None] & m_valid[None, :], 1.0, 0.0)
+            sink_ok = h_valid[:, None] & m_valid[None, :] & (sink_eff > -float('inf'))
+            init_max = tl.where(sink_ok, sink_eff * LOG2E_C, -float('inf'))
+            init_sum = tl.where(sink_ok, 1.0, 0.0)
         else:
             init_max = tl.full([H_PAD, BO], -float('inf'), dtype = tl.float32)
             init_sum = tl.zeros([H_PAD, BO], dtype = tl.float32)
@@ -1859,7 +2828,7 @@ if HAS_TRITON:
 
             tl.debug_barrier()
             _talking_accum_q(
-                V_ptr, s_cta_ptr, O_f32_ptr, Q_ptr, Curv_ptr, Curv_ptr,
+                V_ptr, s_cta_ptr, s_cta_ptr, O_f32_ptr, Q_ptr, Curv_ptr, Curv_ptr,
                 batch_idx, cta_id, offs_m, offs_n, m_valid, n_valid,
                 N_q, N_k, H_kv, 0.0, H_Q, D_V, D_V_PAD, BO, BI, GQA_MOD_LAYOUT,
                 0, False, False, True, False
@@ -1996,6 +2965,7 @@ if HAS_TRITON:
         W_pre_ptr, W_post_ptr, W_ps_ptr,
         dW_pre_partials_ptr, dCurv_partials_ptr,
         Mask_ptr, Bias_ptr, Curv_ptr, CogMask_ptr,
+        GM_ibuf_ptr, GM_fbuf_ptr,
         N_q, N_k, H_kv,
         scale, softclamp, inv_softclamp, window_size,
         mask_sb, mask_sh, mask_sq,
@@ -2012,6 +2982,7 @@ if HAS_TRITON:
         HAS_PRE: tl.constexpr, HAS_POST: tl.constexpr, HAS_PRE_SCALE_POST: tl.constexpr,
         DO_DQ: tl.constexpr, DO_DW_PRE: tl.constexpr, DO_DCURV: tl.constexpr, GQA_MOD_LAYOUT: tl.constexpr, COG_MODE: tl.constexpr,
         SCORE_MODE: tl.constexpr, CURV_IS_TENSOR: tl.constexpr, CURV_PER_HEAD: tl.constexpr,
+        GM_Q_MODE: tl.constexpr, GM_BIAS_MODE: tl.constexpr,
     ):
         num_q_blocks = tl.cdiv(N_q, BO)
         q_block = _lpt_q_block(tl.program_id(0), N_q, BO, HAS_CAUSAL)
@@ -2078,23 +3049,28 @@ if HAS_TRITON:
                     COG_MODE
                 )
 
+                in_hqk = h_valid[:, None] & (gq_e[None, :] < N_q) & (gk_e[None, :] < N_k)
+                if HAS_BIAS_GRAD or DO_DCURV:
+                    mb = _eval_grad_mask(GM_ibuf_ptr, GM_fbuf_ptr, batch_idx, offs_h[:, None], gq_e[None, :], gk_e[None, :], in_hqk, N_q, N_k, causal_offset, 3, GM_BIAS_MODE)
                 if HAS_BIAS_GRAD:
-                    in_hqk = h_valid[:, None] & (gq_e[None, :] < N_q) & (gk_e[None, :] < N_k)
                     _store_dbias(
-                        dBias_ptr, d_st, batch_idx, offs_h[:, None], gq_e[None, :], gk_e[None, :],
+                        dBias_ptr, d_st * mb, batch_idx, offs_h[:, None], gq_e[None, :], gk_e[None, :],
                         valid, in_hqk, bias_sb, bias_sh, bias_sq, BIAS_IS_BROADCAST
                     )
 
                 if DO_DW_PRE:
                     dw_pre_acc = dw_pre_acc + tl.dot(d_st, tl.trans(s_raw), input_precision = 'ieee')
 
-                if DO_DQ or DO_DCURV:
-                    _store_scratch(s_cta_ptr, offs_h, h_valid, offs_e, tl.where(h_base_valid, ds_total * scale, 0.0), ELEMS)
+                if DO_DQ:
+                    mq = _eval_grad_mask(GM_ibuf_ptr, GM_fbuf_ptr, batch_idx, offs_h[:, None], gq_e[None, :], gk_e[None, :], in_hqk, N_q, N_k, causal_offset, 0, GM_Q_MODE)
+                    _store_scratch(s_cta_ptr, offs_h, h_valid, offs_e, tl.where(h_base_valid, ds_total * scale * mq, 0.0), ELEMS)
+                if DO_DCURV:
+                    _store_scratch(dp_cta_ptr, offs_h, h_valid, offs_e, tl.where(h_base_valid, ds_total * scale * mb, 0.0), ELEMS)
 
             tl.debug_barrier()
             if DO_DQ or DO_DCURV:
                 _talking_accum_q(
-                    K_ptr, s_cta_ptr, dQ_f32_ptr, Q_ptr, Curv_ptr, dCurv_partials_ptr,
+                    K_ptr, s_cta_ptr, dp_cta_ptr, dQ_f32_ptr, Q_ptr, Curv_ptr, dCurv_partials_ptr,
                     batch_idx, cta_id, offs_m, offs_n, m_valid, n_valid,
                     N_q, N_k, H_kv, curv_scalar, H_Q, D_QK, D_QK_PAD, BO, BI, GQA_MOD_LAYOUT,
                     SCORE_MODE, CURV_IS_TENSOR, CURV_PER_HEAD, DO_DQ, DO_DCURV
@@ -2111,6 +3087,7 @@ if HAS_TRITON:
         S_buf_ptr, dP_buf_ptr,
         W_pre_ptr, W_post_ptr, W_ps_ptr,
         Mask_ptr, Bias_ptr, Curv_ptr, CogMask_ptr,
+        GM_ibuf_ptr, GM_fbuf_ptr,
         N_q, N_k, H_kv,
         scale, softclamp, inv_softclamp, window_size,
         mask_sb, mask_sh, mask_sq,
@@ -2127,6 +3104,7 @@ if HAS_TRITON:
         DO_DK: tl.constexpr, DO_DV: tl.constexpr,
         GQA_MOD_LAYOUT: tl.constexpr, COG_MODE: tl.constexpr,
         SCORE_MODE: tl.constexpr, CURV_IS_TENSOR: tl.constexpr, CURV_PER_HEAD: tl.constexpr,
+        GM_K_MODE: tl.constexpr, GM_V_MODE: tl.constexpr,
     ):
         num_k_blocks = tl.cdiv(N_k, BO)
         k_block = tl.program_id(0)
@@ -2192,10 +3170,13 @@ if HAS_TRITON:
                     COG_MODE
                 )
 
+                in_hqk = h_valid[:, None] & (gq_e[None, :] < N_q) & (gk_e[None, :] < N_k)
                 if DO_DV:
-                    _store_scratch(dp_cta_ptr, offs_h, h_valid, offs_e, a_hat, ELEMS)
+                    mv = _eval_grad_mask(GM_ibuf_ptr, GM_fbuf_ptr, batch_idx, offs_h[:, None], gq_e[None, :], gk_e[None, :], in_hqk, N_q, N_k, causal_offset, 2, GM_V_MODE)
+                    _store_scratch(dp_cta_ptr, offs_h, h_valid, offs_e, a_hat * mv, ELEMS)
                 if DO_DK:
-                    _store_scratch(s_cta_ptr, offs_h, h_valid, offs_e, tl.where(h_base_valid, ds_total * scale, 0.0), ELEMS)
+                    mk = _eval_grad_mask(GM_ibuf_ptr, GM_fbuf_ptr, batch_idx, offs_h[:, None], gq_e[None, :], gk_e[None, :], in_hqk, N_q, N_k, causal_offset, 1, GM_K_MODE)
+                    _store_scratch(s_cta_ptr, offs_h, h_valid, offs_e, tl.where(h_base_valid, ds_total * scale * mk, 0.0), ELEMS)
 
             tl.debug_barrier()
             _talking_accum_kv(
@@ -2242,6 +3223,7 @@ if HAS_TRITON:
         DK_PAD: tl.constexpr, DV_PAD: tl.constexpr,
         BT: tl.constexpr,
         UPPER: tl.constexpr, HAS_BETA: tl.constexpr, HAS_KEY_MASK: tl.constexpr,
+        SCALE_RHS: tl.constexpr = True,
     ):
         chunk_id = tl.program_id(0)
         head_kv = tl.program_id(1)
@@ -2270,7 +3252,7 @@ if HAS_TRITON:
 
             if HAS_BETA:
                 beta_i = tl.load(Beta_ptr + head_off + offs_r, mask = r_in, other = 1.0).to(tl.float32)
-                if not UPPER:
+                if (not UPPER) and SCALE_RHS:
                     rhs = rhs * beta_i[:, None]
             else:
                 beta_i = tl.full([BT], 1.0, dtype = tl.float32)
@@ -2604,75 +3586,124 @@ def launch_flash_forward(
     mask_u8: Tensor | None, bias_f32: Tensor | None, sink_logits: Tensor | None,
     config: FlashConfig, rng_seed: int
 ):
-    q, k, v = (t.contiguous() for t in (q, k, v))
-    batch, heads, q_len, dim_qk = shape(q, 'b h n d')
-    _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
+    with raw_kernel_context():
+        q, k, v = (unwrap_primal(t).contiguous() for t in (q, k, v))
+        mask_u8, bias_f32, sink_logits = (unwrap_optional_primal(t) for t in (mask_u8, bias_f32, sink_logits))
+        batch, heads, q_len, dim_qk = shape(q, 'b h n d')
+        _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
 
-    sink_f32, sink_per_query = normalize_sink(sink_logits, batch, heads, q_len, q.device)
-    dim_qk_pad, dim_v_pad = next_pow2_ge16(dim_qk), next_pow2_ge16(dim_v)
-    block_m, block_n, num_warps, num_stages = select_flash_tiles(dim_qk_pad, dim_v_pad, q.dtype, config.pos.has_pope)
+        sink_f32, sink_per_query = normalize_sink(sink_logits, batch, heads, q_len, q.device)
+        dim_qk_pad, dim_v_pad = next_pow2_ge16(dim_qk), next_pow2_ge16(dim_v)
+        double_qk_tiles = config.pos.has_pope or config.pos.has_dual_pope or config.pos.has_dual_rotary or (
+            config.pos.has_qk_pos_cutoff and (config.pos.has_rel_proj or dim_qk_pad >= 128)
+        )
+        block_m, block_n, num_warps, num_stages = select_flash_tiles(dim_qk_pad, dim_v_pad, q.dtype, double_qk_tiles)
+        if config.pos.has_qk_pos_cutoff and config.pos.has_rel_proj:
+            num_stages = 1
 
-    out = torch.empty((batch, heads, q_len, dim_v), dtype = q.dtype, device = q.device)
-    lse = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
-    dummy_u8, dummy_f32 = dummy_buffers(q.device)
+        out = torch.empty((batch, heads, q_len, dim_v), dtype = q.dtype, device = q.device)
+        lse = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
+        dummy_u8, dummy_f32 = dummy_buffers(q.device)
+        dummy_i32 = dummy_i32_buffer(q.device)
+        q_span_buf = default(unwrap_optional_primal(config.pos.span_tensors[0]), dummy_i32)
+        k_span_buf = default(unwrap_optional_primal(config.pos.span_tensors[1]), dummy_i32)
+        q_bias_buf = default(unwrap_optional_primal(config.pos.bias_id_tensor), dummy_i32)
 
-    _flash_fwd_kernel[(ceil_div(q_len, block_m), heads, batch)](
-        q, k, v, out, lse,
-        default(mask_u8, dummy_u8), default(bias_f32, dummy_f32), default(sink_f32, dummy_f32),
-        *pos_emb_buffers(config.pos.tensors, dummy_f32), default(config.score.curv_f32, dummy_f32), default(config.cog.mask_u8, dummy_u8),
-        q_len, k_len, heads, kv_heads, *config.runtime_args(rng_seed), *config.pos_runtime_args(), float(config.score.curv_scalar),
-        D_QK = dim_qk, D_V = dim_v, D_QK_PAD = dim_qk_pad, D_V_PAD = dim_v_pad,
-        BLOCK_M = block_m, BLOCK_N = block_n,
-        HAS_SINK = exists(sink_f32), SINK_PER_QUERY = sink_per_query,
-        **config.kernel_flags(exists(mask_u8), exists(bias_f32)),
-        **config.pos_kernel_flags(),
-        **config.score_kernel_flags(),
-        num_warps = num_warps, num_stages = num_stages
-    )
-
-    return q, k, v, out, lse, sink_f32, sink_per_query
-
-class TritonFlashAttention(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx, q, k, v, attn_bias, sink_logits, pope_bias, rel_w, rel_bank, curv_in,
-        mask_u8, bias_f32, config: FlashConfig
-    ):
-        rng_seed = sample_rng_seed(config.dropout_p)
-        q, k, v, out, lse, sink_f32, sink_per_query = launch_flash_forward(
-            q, k, v, mask_u8, bias_f32, sink_logits, config, rng_seed
+        _flash_fwd_kernel[(ceil_div(q_len, block_m), heads, batch)](
+            q, k, v, out, lse,
+            default(mask_u8, dummy_u8), default(bias_f32, dummy_f32), default(sink_f32, dummy_f32),
+            *pos_emb_buffers(config.pos.tensors, dummy_f32), default(config.score.curv_f32, dummy_f32), default(config.cog.mask_u8, dummy_u8),
+            q_span_buf, k_span_buf, q_bias_buf,
+            q_len, k_len, heads, kv_heads, *config.runtime_args(rng_seed), *config.pos_runtime_args(), *config.span_runtime_args(), float(config.score.curv_scalar),
+            D_QK = dim_qk, D_V = dim_v, D_QK_PAD = dim_qk_pad, D_V_PAD = dim_v_pad,
+            BLOCK_M = block_m, BLOCK_N = block_n,
+            HAS_SINK = exists(sink_f32), SINK_PER_QUERY = sink_per_query,
+            **config.kernel_flags(exists(mask_u8), exists(bias_f32)),
+            **config.pos_kernel_flags(),
+            **config.score_kernel_flags(),
+            num_warps = num_warps, num_stages = num_stages
         )
 
-        ctx.save_for_backward(q, k, v, out, lse, mask_u8, bias_f32, sink_f32, config.score.curv_f32, config.cog.mask_u8, *config.pos.tensors)
-        ctx.meta = SavedFlashMeta(
-            config = config,
-            rng_seed = rng_seed,
-            sink_per_query = sink_per_query,
-            sink_dtype = sink_logits.dtype if exists(sink_logits) else None
-        )
-        return out
+        return q, k, v, out, lse, sink_f32, sink_per_query
 
-    @staticmethod
-    def backward(ctx, grad_out):
-        q, k, v, out, lse, mask_u8, bias_f32, sink_f32, curv_f32, cog_u8, *pos_tensors = ctx.saved_tensors
-        meta: SavedFlashMeta = ctx.meta
+def _sync_triton_flash_inputs(
+    attn_bias: Tensor | None,
+    pope_bias: Tensor | None,
+    pope_inter_bias: Tensor | None,
+    rel_w: Tensor | None,
+    rel_bank: Tensor | None,
+    curv_in: Tensor | None,
+    bias_f32: Tensor | None,
+    config: FlashConfig,
+    batch: int, heads: int, q_len: int, k_len: int, dim_qk: int, device: torch.device
+) -> tuple[Tensor | None, tuple[Tensor | None, ...], Tensor | None]:
+    with raw_kernel_context():
+        synced_bias = normalize_attn_bias(unwrap_primal(attn_bias), batch, heads, q_len, k_len, device)[0] if exists(attn_bias) else bias_f32
+        pos = config.pos
+        pos_list = list(pos.tensors)
+        if pos.has_dual_pope:
+            if pos.pope_intra_bias_mode > 0 and exists(pope_bias):
+                b_f32, _ = normalize_pope_bias(pope_bias, heads, dim_qk, device, multi = (pos.pope_intra_bias_mode == 2))
+                pos_list[1] = b_f32.contiguous()
+            if pos.has_pope_inter_bias and exists(pope_inter_bias):
+                b_f32, _ = normalize_pope_bias(pope_inter_bias, heads, dim_qk, device, multi = False)
+                pos_list[3] = b_f32.contiguous()
+        elif pos.has_pope_bias and exists(pope_bias):
+            b_raw = unwrap_primal(pope_bias)
+            pos_list[1] = (rearrange(b_raw, 'h 1 d -> h d') if b_raw.ndim == 3 else b_raw).float().contiguous()
+        if pos.has_rel_proj:
+            if exists(rel_w):
+                pos_list[4] = rearrange(unwrap_primal(rel_w), 'b h n r -> b h r n').float().contiguous()
+            if exists(rel_bank):
+                pos_list[5] = unwrap_primal(rel_bank).float().contiguous()
+        score = config.score
+        synced_curv = unwrap_primal(curv_in).float().reshape(-1).contiguous() if (
+            is_minkowski_score_mode(score.score_mode) and score.curv_is_tensor and exists(curv_in)
+        ) else score.curv_f32
+        return synced_bias, tuple(pos_list), synced_curv
+
+def _run_triton_flash_bwd(
+    q: Tensor, k: Tensor, v: Tensor, out: Tensor, lse: Tensor, grad_out: Tensor,
+    mask_u8: Tensor | None, bias_f32: Tensor | None, sink_f32: Tensor | None,
+    curv_f32: Tensor | None, cog_u8: Tensor | None, pos_tensors: tuple[Tensor | None, ...],
+    meta: SavedFlashMeta,
+    need_flags: tuple[bool, bool, bool, bool, bool, bool, bool, bool, bool, bool]
+) -> tuple[Tensor | None, ...]:
+    with raw_kernel_context():
+        q, k, v, out, lse, grad_out = (unwrap_primal(t).contiguous() for t in (q, k, v, out, lse, grad_out))
+        grad_out = grad_out.to(q.dtype)
+        mask_u8, bias_f32, sink_f32, curv_f32, cog_u8 = (
+            unwrap_optional_primal(t) for t in (mask_u8, bias_f32, sink_f32, curv_f32, cog_u8)
+        )
+        pos_tensors = tuple(unwrap_optional_primal(t) for t in pos_tensors)
+
         config = meta.config
         pos = config.pos
         score = config.score
         rel_w_f32, rel_bank_f32 = pos_tensors[4], pos_tensors[5]
 
-        grad_out = grad_out.contiguous().to(q.dtype)
         batch, heads, q_len, dim_qk = shape(q, 'b h n d')
         _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
 
         dim_qk_pad, dim_v_pad = next_pow2_ge16(dim_qk), next_pow2_ge16(dim_v)
-        block_m, block_n, num_warps, num_stages = select_flash_tiles(dim_qk_pad, dim_v_pad, q.dtype, pos.has_pope)
+        double_qk_tiles = pos.has_pope or pos.has_dual_rotary or pos.has_dual_pope or pos.has_qk_pos_cutoff
+        block_m, block_n, num_warps, num_stages = select_flash_tiles(dim_qk_pad, dim_v_pad, q.dtype, double_qk_tiles)
         block_m, block_n = min(block_m, 32), min(block_n, 32)
-        bwd_stages = 1 if max(dim_qk_pad * 2 if pos.has_pope else dim_qk_pad, dim_v_pad) > 128 else num_stages
+        if pos.has_dual_pope and (dim_qk_pad > 64 or q.dtype == torch.float32 or pos.has_qk_pos_cutoff):
+            block_m, block_n = min(block_m, 16), min(block_n, 16)
+        bwd_stages = 1 if (pos.has_dual_pope or max(dim_qk_pad * 2 if double_qk_tiles else dim_qk_pad, dim_v_pad) > 128) else num_stages
 
         dummy_u8, dummy_f32 = dummy_buffers(q.device)
+        dummy_i32 = dummy_i32_buffer(q.device)
+        gm_q, gm_k, gm_v, gm_bias = config.grad_masks
+        packed_gm = pack_grad_masks(gm_q, gm_k, gm_v, gm_bias, batch, heads, q_len, k_len, q.device, dummy_i32 = dummy_i32, dummy_f32 = dummy_f32)
+        gm_ibuf, gm_fbuf = packed_gm.ibuf, packed_gm.fbuf
+        gm_q_mode, gm_k_mode, gm_v_mode, gm_bias_mode = packed_gm.modes
         mask_buf, bias_buf, curv_buf, cog_buf = default(mask_u8, dummy_u8), default(bias_f32, dummy_f32), default(curv_f32, dummy_f32), default(cog_u8, dummy_u8)
-        pos_ptrs = pos_emb_buffers(tuple(pos_tensors), dummy_f32)
+        pos_ptrs = pos_emb_buffers(pos_tensors, dummy_f32)
+        q_span_buf = default(unwrap_optional_primal(pos.span_tensors[0]), dummy_i32)
+        k_span_buf = default(unwrap_optional_primal(pos.span_tensors[1]), dummy_i32)
+        q_bias_buf = default(unwrap_optional_primal(pos.bias_id_tensor), dummy_i32)
 
         delta_vec = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
         _flash_bwd_delta_kernel[(ceil_div(q_len, 32), heads, batch)](
@@ -2680,15 +3711,16 @@ class TritonFlashAttention(torch.autograd.Function):
             D_V = dim_v, D_V_PAD = dim_v_pad, BLOCK_M = 32, num_warps = 4
         )
 
-        need_q, need_k, need_v, need_bias_in, need_sink_in, need_pope_in, need_rw_in, need_rb_in, need_curv_in = ctx.needs_input_grad[:9]
+        need_q, need_k, need_v, need_bias_in, need_sink_in, need_pope_in, need_pope_inter_in, need_rw_in, need_rb_in, need_curv_in = need_flags
         need_bias = exists(bias_f32) and need_bias_in
         need_sink = exists(sink_f32) and need_sink_in
-        need_pope_bias = pos.has_pope_bias and need_pope_in
+        need_pope_bias = (pos.pope_intra_bias_mode > 0 if pos.has_dual_pope else pos.has_pope_bias) and need_pope_in
+        need_pope_inter_bias = pos.has_dual_pope and pos.has_pope_inter_bias and need_pope_inter_in
         need_rel_w = pos.has_rel_proj and need_rw_in
         need_rel_bank = pos.has_rel_proj and need_rb_in
         need_curv = is_minkowski_score_mode(score.score_mode) and score.curv_is_tensor and need_curv_in
 
-        runtime = (*config.runtime_args(meta.rng_seed), *config.pos_runtime_args(), float(score.curv_scalar))
+        runtime = (*config.runtime_args(meta.rng_seed), *config.pos_runtime_args(), *config.span_runtime_args(), float(score.curv_scalar))
         shared_kw = dict(
             D_QK = dim_qk, D_V = dim_v, D_QK_PAD = dim_qk_pad, D_V_PAD = dim_v_pad,
             BLOCK_M = block_m, BLOCK_N = block_n,
@@ -2697,13 +3729,31 @@ class TritonFlashAttention(torch.autograd.Function):
             **config.score_kernel_flags(),
             num_warps = num_warps, num_stages = bwd_stages
         )
-        grad_q = grad_k = grad_v = grad_bias = grad_sink = grad_pope_bias = grad_rel_w = grad_rel_bank = grad_curv = None
+        grad_q = grad_k = grad_v = grad_bias = grad_sink = grad_pope_bias = grad_pope_inter_bias = grad_rel_w = grad_rel_bank = grad_curv = None
 
-        if need_q or need_bias or need_pope_bias or need_rel_w or need_rel_bank or need_curv:
-            num_q_blocks = ceil_div(q_len, block_m)
+        split_pope_bias = (need_pope_bias or need_pope_inter_bias) and (gm_q != gm_bias)
+        main_pope = need_pope_bias and not split_pope_bias
+        main_pope_inter = need_pope_inter_bias and not split_pope_bias
+        num_q_blocks = ceil_div(q_len, block_m)
+
+        def alloc_pope_partials():
+            if pos.has_dual_pope:
+                slots = pos.num_intra_biases + int(pos.has_pope_inter_bias)
+                return torch.empty((batch * num_q_blocks, slots, heads, dim_qk), dtype = torch.float32, device = q.device)
+            return torch.empty((batch * num_q_blocks, heads, dim_qk), dtype = torch.float32, device = q.device)
+
+        def restore_pope_grads(partials: Tensor, do_intra: bool, do_inter: bool):
+            nonlocal grad_pope_bias, grad_pope_inter_bias
+            if do_intra:
+                raw_pb = partials[:, :pos.num_intra_biases].sum(dim = 0) if pos.has_dual_pope else partials.sum(dim = 0)
+                grad_pope_bias = restore_grad(raw_pb, pos.pope_bias_meta)
+            if do_inter:
+                grad_pope_inter_bias = restore_grad(partials[:, pos.num_intra_biases].sum(dim = 0), pos.pope_inter_bias_meta)
+
+        if need_q or need_bias or main_pope or main_pope_inter or need_rel_w or need_rel_bank or need_curv:
             grad_q_buf = torch.empty_like(q) if need_q else dummy_f32
             grad_bias_f32 = torch.zeros_like(bias_f32) if need_bias else dummy_f32
-            pope_partials = torch.empty((batch * num_q_blocks, heads, dim_qk), dtype = torch.float32, device = q.device) if need_pope_bias else dummy_f32
+            pope_partials = alloc_pope_partials() if (main_pope or main_pope_inter) else dummy_f32
             grad_rel_w_f32 = torch.zeros_like(rel_w_f32) if need_rel_w else dummy_f32
             grad_rel_bank_f32 = torch.zeros_like(rel_bank_f32) if need_rel_bank else dummy_f32
             curv_partials = torch.zeros((batch * num_q_blocks, heads), dtype = torch.float32, device = q.device) if need_curv else dummy_f32
@@ -2711,29 +3761,52 @@ class TritonFlashAttention(torch.autograd.Function):
             _flash_bwd_dq_kernel[(num_q_blocks, heads, batch)](
                 q, k, v, grad_out, lse, delta_vec,
                 grad_q_buf, grad_bias_f32, pope_partials, grad_rel_w_f32, grad_rel_bank_f32, curv_partials,
-                mask_buf, bias_buf, *pos_ptrs, curv_buf, cog_buf,
+                mask_buf, bias_buf, *pos_ptrs, curv_buf, cog_buf, q_span_buf, k_span_buf, q_bias_buf,
+                gm_ibuf, gm_fbuf,
                 q_len, k_len, heads, kv_heads, *runtime,
                 HAS_BIAS_GRAD = need_bias, BIAS_IS_BROADCAST = config.bias_is_broadcast, DO_DQ = need_q,
-                DO_POPE_BIAS = need_pope_bias, DO_REL_W = need_rel_w, DO_REL_BANK = need_rel_bank,
+                DO_POPE_BIAS = main_pope, DO_POPE_INTER_BIAS = main_pope_inter,
+                DO_REL_W = need_rel_w, DO_REL_BANK = need_rel_bank,
                 DO_DCURV = need_curv,
+                GM_Q_MODE = gm_q_mode, GM_BIAS_MODE = gm_bias_mode,
                 **shared_kw
             )
 
             grad_q = grad_q_buf if need_q else None
             grad_bias = restore_grad(grad_bias_f32, config.bias_meta) if need_bias else None
-            grad_pope_bias = restore_grad(pope_partials.sum(dim = 0), pos.pope_bias_meta) if need_pope_bias else None
+            restore_pope_grads(pope_partials, main_pope, main_pope_inter)
             grad_rel_w = restore_grad(rearrange(grad_rel_w_f32, 'b h r n -> b h n r'), pos.rel_w_meta) if need_rel_w else None
             grad_rel_bank = restore_grad(grad_rel_bank_f32, pos.rel_bank_meta) if need_rel_bank else None
             grad_curv = restore_curv_grad(curv_partials, score.curv_per_head, score.curv_meta) if need_curv else None
+
+        if split_pope_bias:
+            pope_packed = pack_grad_masks(gm_bias, None, None, None, batch, heads, q_len, k_len, q.device, dummy_i32 = dummy_i32, dummy_f32 = dummy_f32)
+            pope_partials = alloc_pope_partials()
+            _flash_bwd_dq_kernel[(num_q_blocks, heads, batch)](
+                q, k, v, grad_out, lse, delta_vec,
+                dummy_f32, dummy_f32, pope_partials, dummy_f32, dummy_f32, dummy_f32,
+                mask_buf, bias_buf, *pos_ptrs, curv_buf, cog_buf, q_span_buf, k_span_buf, q_bias_buf,
+                pope_packed.ibuf, pope_packed.fbuf,
+                q_len, k_len, heads, kv_heads, *runtime,
+                HAS_BIAS_GRAD = False, BIAS_IS_BROADCAST = config.bias_is_broadcast, DO_DQ = False,
+                DO_POPE_BIAS = need_pope_bias, DO_POPE_INTER_BIAS = need_pope_inter_bias,
+                DO_REL_W = False, DO_REL_BANK = False,
+                DO_DCURV = False,
+                GM_Q_MODE = pope_packed.modes[0], GM_BIAS_MODE = GM_NONE,
+                **shared_kw
+            )
+            restore_pope_grads(pope_partials, need_pope_bias, need_pope_inter_bias)
 
         if need_k or need_v:
             dk_buf = torch.empty_like(k) if need_k else dummy_f32
             dv_buf = torch.empty_like(v) if need_v else dummy_f32
 
             _flash_bwd_dkv_kernel[(ceil_div(k_len, block_n), kv_heads, batch)](
-                q, k, v, grad_out, lse, delta_vec, dk_buf, dv_buf, mask_buf, bias_buf, *pos_ptrs, curv_buf, cog_buf,
+                q, k, v, grad_out, lse, delta_vec, dk_buf, dv_buf, mask_buf, bias_buf, *pos_ptrs, curv_buf, cog_buf, q_span_buf, k_span_buf, q_bias_buf,
+                gm_ibuf, gm_fbuf,
                 q_len, k_len, heads, kv_heads, *runtime,
                 DO_DK = need_k, DO_DV = need_v,
+                GM_K_MODE = gm_k_mode, GM_V_MODE = gm_v_mode,
                 **shared_kw
             )
 
@@ -2743,10 +3816,316 @@ class TritonFlashAttention(torch.autograd.Function):
         if need_sink:
             grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, meta.sink_per_query, meta.sink_dtype, config.cog.cog_mode, config.cog.mask_bool)
 
-        return (
-            grad_q, grad_k, grad_v, grad_bias, grad_sink, grad_pope_bias, grad_rel_w, grad_rel_bank, grad_curv,
-            None, None, None
+        return grad_q, grad_k, grad_v, grad_bias, grad_sink, grad_pope_bias, grad_pope_inter_bias, grad_rel_w, grad_rel_bank, grad_curv
+
+class TritonFlashAttentionJVP(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        q, k, v, attn_bias, sink_logits, rel_w, rel_bank,
+        t_q, t_k, t_v, t_bias, t_sink, t_rw, t_rb,
+        out, lse, mask_u8, bias_f32, sink_f32, cog_u8, pos_tensors, meta: SavedFlashMeta
+    ):
+        from x_transformers.attend.triton_flash_ad import launch_triton_flash_jvp
+
+        t_out, mu_vec = launch_triton_flash_jvp(
+            q, k, v, out, lse, mask_u8, bias_f32, sink_f32, cog_u8, pos_tensors,
+            t_q, t_k, t_v, t_bias, t_sink, t_rw, t_rb,
+            meta.config, meta.rng_seed, meta.sink_per_query
         )
+        return t_out, mu_vec.detach()
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (
+            q, k, v, attn_bias, sink_logits, rel_w, rel_bank,
+            t_q, t_k, t_v, t_bias, t_sink, t_rw, t_rb,
+            out, lse, mask_u8, bias_f32, sink_f32, cog_u8, pos_tensors, meta
+        ) = inputs
+        t_out, mu_vec = output
+        ctx.mark_non_differentiable(mu_vec)
+        ctx.save_for_backward(
+            q, k, v, attn_bias, sink_logits, rel_w, rel_bank,
+            t_q, t_k, t_v, t_bias, t_sink, t_rw, t_rb,
+            out, lse, mask_u8, bias_f32, sink_f32, cog_u8, t_out, mu_vec, *pos_tensors
+        )
+        ctx.meta = meta
+
+    @staticmethod
+    def backward(ctx, grad_t_out, _):
+        from x_transformers.attend.triton_flash_ad import launch_triton_flash_hvp
+
+        (
+            q, k, v, attn_bias, sink_logits, rel_w, rel_bank,
+            t_q, t_k, t_v, t_bias, t_sink, t_rw, t_rb,
+            out, lse, mask_u8, bias_f32, sink_f32, cog_u8, t_out, mu_vec, *pos_tensors
+        ) = ctx.saved_tensors
+        meta: SavedFlashMeta = ctx.meta
+        need_p = ctx.needs_input_grad[:7]
+        need_t = ctx.needs_input_grad[7:14]
+
+        h_grads = launch_triton_flash_hvp(
+            q, k, v, out, lse, grad_t_out, mask_u8, bias_f32, sink_f32, cog_u8, tuple(pos_tensors),
+            t_q, t_k, t_v, t_bias, t_sink, t_rw, t_rb,
+            t_out, mu_vec, meta.config, meta.rng_seed, meta.sink_per_query, meta.sink_dtype,
+            need_p
+        )
+        v_flags = (
+            need_t[0] and exists(t_q),
+            need_t[1] and exists(t_k),
+            need_t[2] and exists(t_v),
+            need_t[3] and exists(t_bias),
+            need_t[4] and exists(t_sink),
+            False,
+            False,
+            need_t[5] and exists(t_rw),
+            need_t[6] and exists(t_rb),
+            False
+        )
+        if any(v_flags):
+            vq, vk, vv, vbias, vsink, _, _, vrw, vrb, _ = _run_triton_flash_bwd(
+                q, k, v, out, lse, grad_t_out, mask_u8, bias_f32, sink_f32, None, cog_u8, tuple(pos_tensors),
+                meta, v_flags
+            )
+        else:
+            vq = vk = vv = vbias = vsink = vrw = vrb = None
+        return (*h_grads, vq, vk, vv, vbias, vsink, vrw, vrb, None, None, None, None, None, None, None, None)
+
+class TritonFlashAttentionBwd(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        q, k, v, attn_bias, sink_logits, rel_w, rel_bank, grad_out,
+        out, lse, mask_u8, bias_f32, sink_f32, cog_u8, pos_tensors, meta: SavedFlashMeta, need_flags
+    ):
+        need_q, need_k, need_v, need_bias, need_sink, need_rw, need_rb = need_flags
+        gq, gk, gv, gbias, gsink, _, _, grw, grb, _ = _run_triton_flash_bwd(
+            q, k, v, out, lse, grad_out, mask_u8, bias_f32, sink_f32, None, cog_u8, pos_tensors,
+            meta, (need_q, need_k, need_v, need_bias, need_sink, False, False, need_rw, need_rb, False)
+        )
+        return gq, gk, gv, gbias, gsink, grw, grb
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (
+            q, k, v, attn_bias, sink_logits, rel_w, rel_bank, grad_out,
+            out, lse, mask_u8, bias_f32, sink_f32, cog_u8, pos_tensors, meta, need_flags
+        ) = inputs
+        saved = (
+            q, k, v, attn_bias, sink_logits, rel_w, rel_bank, grad_out,
+            out, lse, mask_u8, bias_f32, sink_f32, cog_u8, *pos_tensors
+        )
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
+        ctx.meta = meta
+        ctx.need_flags = need_flags
+
+    @staticmethod
+    def backward(ctx, ddq, ddk, ddv, ddbias, ddsink, ddrw, ddrb):
+        from x_transformers.attend.triton_flash_ad import launch_triton_flash_hvp, launch_triton_flash_jvp
+
+        (
+            q, k, v, attn_bias, sink_logits, rel_w, rel_bank, grad_out,
+            out, lse, mask_u8, bias_f32, sink_f32, cog_u8, *pos_tensors
+        ) = ctx.saved_tensors
+        meta: SavedFlashMeta = ctx.meta
+        need_p = ctx.needs_input_grad[:7]
+        need_g = ctx.needs_input_grad[7]
+
+        t_out, mu_vec = launch_triton_flash_jvp(
+            q, k, v, out, lse, mask_u8, bias_f32, sink_f32, cog_u8, tuple(pos_tensors),
+            ddq, ddk, ddv, ddbias, ddsink, ddrw, ddrb,
+            meta.config, meta.rng_seed, meta.sink_per_query
+        )
+        h_grads = launch_triton_flash_hvp(
+            q, k, v, out, lse, grad_out, mask_u8, bias_f32, sink_f32, cog_u8, tuple(pos_tensors),
+            ddq, ddk, ddv, ddbias, ddsink, ddrw, ddrb,
+            t_out, mu_vec, meta.config, meta.rng_seed, meta.sink_per_query, meta.sink_dtype,
+            need_p
+        )
+        grad_g = t_out.to(grad_out.dtype) if need_g else None
+        return (*h_grads, grad_g, None, None, None, None, None, None, None, None, None)
+
+    @staticmethod
+    def jvp(ctx, tq, tk, tv, tbias, tsink, trw, trb, tg, *_):
+        from x_transformers.attend.triton_flash_ad import launch_triton_flash_hvp, launch_triton_flash_jvp
+
+        (
+            q, k, v, attn_bias, sink_logits, rel_w, rel_bank, grad_out,
+            out, lse, mask_u8, bias_f32, sink_f32, cog_u8, *pos_tensors
+        ) = ctx.saved_for_forward
+        meta: SavedFlashMeta = ctx.meta
+        need_flags = ctx.need_flags
+
+        h_grads = [None] * 7
+        if any(exists(t) for t in (tq, tk, tv, tbias, tsink, trw, trb)):
+            t_out, mu_vec = launch_triton_flash_jvp(
+                q, k, v, out, lse, mask_u8, bias_f32, sink_f32, cog_u8, tuple(pos_tensors),
+                tq, tk, tv, tbias, tsink, trw, trb,
+                meta.config, meta.rng_seed, meta.sink_per_query
+            )
+            h_grads = list(launch_triton_flash_hvp(
+                q, k, v, out, lse, grad_out, mask_u8, bias_f32, sink_f32, cog_u8, tuple(pos_tensors),
+                tq, tk, tv, tbias, tsink, trw, trb,
+                t_out, mu_vec, meta.config, meta.rng_seed, meta.sink_per_query, meta.sink_dtype,
+                need_flags
+            ))
+
+        if exists(tg):
+            need_q, need_k, need_v, need_bias, need_sink, need_rw, need_rb = need_flags
+            vq, vk, vv, vbias, vsink, _, _, vrw, vrb, _ = _run_triton_flash_bwd(
+                q, k, v, out, lse, tg, mask_u8, bias_f32, sink_f32, None, cog_u8, tuple(pos_tensors),
+                meta, (need_q, need_k, need_v, need_bias, need_sink, False, False, need_rw, need_rb, False)
+            )
+            h_grads = [add_optional(h, v) for h, v in zip(h_grads, (vq, vk, vv, vbias, vsink, vrw, vrb))]
+
+        return tuple(h_grads)
+
+class TritonFlashAttention(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        q, k, v, attn_bias, sink_logits, pope_bias, pope_inter_bias, rel_w, rel_bank, curv_in,
+        mask_u8, bias_f32, config: FlashConfig, rng_seed: int
+    ):
+        batch, heads, q_len, dim_qk = shape(q, 'b h n d')
+        k_len = k.shape[-2]
+        synced_bias, pos_t, synced_curv = _sync_triton_flash_inputs(
+            attn_bias, pope_bias, pope_inter_bias, rel_w, rel_bank, curv_in, bias_f32, config,
+            batch, heads, q_len, k_len, dim_qk, q.device
+        )
+        cfg_run = replace(
+            config,
+            pos = replace(config.pos, tensors = pos_t),
+            score = replace(config.score, curv_f32 = synced_curv)
+        )
+        _, _, _, out, lse, sink_f32, _ = launch_flash_forward(
+            q, k, v, mask_u8, synced_bias, sink_logits, cfg_run, rng_seed
+        )
+        return out, lse.detach(), detach_optional(synced_bias), detach_optional(sink_f32)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        q, k, v, attn_bias, sink_logits, pope_bias, pope_inter_bias, rel_w, rel_bank, curv_in, mask_u8, bias_f32, config, rng_seed = inputs
+        out, lse, synced_bias, sink_f32 = output
+        ctx.mark_non_differentiable(*filter(exists, (lse, synced_bias, sink_f32)))
+
+        sink_per_query = exists(sink_logits) and sink_logits.ndim == 3
+        saved = (
+            q, k, v, attn_bias, sink_logits, pope_bias, pope_inter_bias, rel_w, rel_bank, curv_in,
+            out, lse, mask_u8, synced_bias, sink_f32, config.score.curv_f32, config.cog.mask_u8, *config.pos.tensors
+        )
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
+        ctx.meta = SavedFlashMeta(
+            config = config,
+            rng_seed = rng_seed,
+            sink_per_query = sink_per_query,
+            sink_dtype = sink_logits.dtype if exists(sink_logits) else None
+        )
+
+    @staticmethod
+    def jvp(ctx, tq, tk, tv, tbias, tsink, tpope, tpope_inter, trw, trb, tcurv, *_):
+        from x_transformers.attend.triton_flash_ad import (
+            can_use_triton_flash_ad_kernel,
+            launch_triton_flash_jvp,
+            triton_flash_tiled_forward,
+        )
+
+        (
+            q, k, v, attn_bias, sink_logits, pope_bias, pope_inter_bias, rel_w, rel_bank, curv_in,
+            out, lse, mask_u8, bias_f32, sink_f32, curv_f32, cog_u8, *pos_tensors
+        ) = ctx.saved_for_forward
+        meta: SavedFlashMeta = ctx.meta
+        config = meta.config
+        batch, heads, q_len, dim_qk = shape(q, 'b h n d')
+        k_len = k.shape[-2]
+
+        if can_use_triton_flash_ad_kernel(config):
+            synced_bias, pos_t, _ = _sync_triton_flash_inputs(
+                attn_bias, pope_bias, pope_inter_bias, rel_w, rel_bank, curv_in, bias_f32, config,
+                batch, heads, q_len, k_len, dim_qk, q.device
+            )
+            if not needs_higher_order(q, k, v, attn_bias, sink_logits, rel_w, rel_bank, tq, tk, tv, tbias, tsink, trw, trb):
+                t_out, _ = launch_triton_flash_jvp(
+                    q, k, v, out, lse, mask_u8, synced_bias, sink_f32, cog_u8, pos_t,
+                    tq, tk, tv, tbias, tsink, trw, trb,
+                    config, meta.rng_seed, meta.sink_per_query
+                )
+                return t_out, None, None, None
+
+            t_out = TritonFlashAttentionJVP.apply(
+                q, k, v, attn_bias, sink_logits, rel_w, rel_bank,
+                tq, tk, tv, tbias, tsink, trw, trb,
+                out, lse, mask_u8, synced_bias, sink_f32, cog_u8, pos_t, meta
+            )[0]
+            return t_out, None, None, None
+
+        def tiled_fn(q_i, k_i, v_i, ab_i, s_i, pb_i, pbi_i, rw_i, rb_i, c_i):
+            return triton_flash_tiled_forward(
+                q_i, k_i, v_i, ab_i, s_i, pb_i, pbi_i, rw_i, rb_i, c_i,
+                mask_u8, tuple(pos_tensors), config, meta.rng_seed
+            )
+
+        t_out = eval_jvp_via_vjp(
+            tiled_fn,
+            (q, k, v, attn_bias, sink_logits, pope_bias, pope_inter_bias, rel_w, rel_bank, curv_in),
+            (tq, tk, tv, tbias, tsink, tpope, tpope_inter, trw, trb, tcurv),
+            out
+        )
+        return t_out, None, None, None
+
+    @staticmethod
+    def backward(ctx, grad_out, *_):
+        from x_transformers.attend.triton_flash_ad import (
+            can_use_triton_flash_ad_kernel,
+            triton_flash_tiled_forward,
+        )
+
+        (
+            q, k, v, attn_bias, sink_logits, pope_bias, pope_inter_bias, rel_w, rel_bank, curv_in,
+            out, lse, mask_u8, bias_f32, sink_f32, curv_f32, cog_u8, *pos_tensors
+        ) = ctx.saved_tensors
+        meta: SavedFlashMeta = ctx.meta
+        config = meta.config
+        batch, heads, q_len, dim_qk = shape(q, 'b h n d')
+        k_len = k.shape[-2]
+
+        need_q, need_k, need_v, need_bias_in, need_sink_in, need_pope_in, need_pope_inter_in, need_rw_in, need_rb_in, need_curv_in = ctx.needs_input_grad[:10]
+
+        if not needs_higher_order(q, k, v, attn_bias, sink_logits, pope_bias, pope_inter_bias, rel_w, rel_bank, curv_in, grad_out):
+            synced_bias, pos_t, synced_curv = _sync_triton_flash_inputs(
+                attn_bias, pope_bias, pope_inter_bias, rel_w, rel_bank, curv_in, bias_f32, config,
+                batch, heads, q_len, k_len, dim_qk, q.device
+            )
+            grads = _run_triton_flash_bwd(
+                q, k, v, out, lse, grad_out, mask_u8, synced_bias, sink_f32, synced_curv, cog_u8, pos_t,
+                meta, (need_q, need_k, need_v, need_bias_in, need_sink_in, need_pope_in, need_pope_inter_in, need_rw_in, need_rb_in, need_curv_in)
+            )
+            return (*grads, None, None, None, None)
+
+        if can_use_triton_flash_ad_kernel(config):
+            synced_bias, pos_t, _ = _sync_triton_flash_inputs(
+                attn_bias, pope_bias, pope_inter_bias, rel_w, rel_bank, curv_in, bias_f32, config,
+                batch, heads, q_len, k_len, dim_qk, q.device
+            )
+            need_flags = (need_q, need_k, need_v, need_bias_in, need_sink_in, need_rw_in, need_rb_in)
+            gq, gk, gv, gbias, gsink, grw, grb = TritonFlashAttentionBwd.apply(
+                q, k, v, attn_bias, sink_logits, rel_w, rel_bank, grad_out,
+                out, lse, mask_u8, synced_bias, sink_f32, cog_u8, pos_t, meta, need_flags
+            )
+            return gq, gk, gv, gbias, gsink, None, None, grw, grb, None, None, None, None, None
+
+        def tiled_fn(q_i, k_i, v_i, ab_i, s_i, pb_i, pbi_i, rw_i, rb_i, c_i):
+            return triton_flash_tiled_forward(
+                q_i, k_i, v_i, ab_i, s_i, pb_i, pbi_i, rw_i, rb_i, c_i,
+                mask_u8, tuple(pos_tensors), config, meta.rng_seed
+            )
+
+        grads = eval_vjp(
+            tiled_fn,
+            (q, k, v, attn_bias, sink_logits, pope_bias, pope_inter_bias, rel_w, rel_bank, curv_in),
+            grad_out.to(q.dtype),
+            (need_q, need_k, need_v, need_bias_in, need_sink_in, need_pope_in, need_pope_inter_in, need_rw_in, need_rb_in, need_curv_in)
+        )
+        return (*grads, None, None, None, None)
 
 # talking heads autograd & launchers
 
@@ -2756,71 +4135,103 @@ def launch_talking_heads_forward(
     pre_talking_heads: Tensor | None, post_talking_heads: Tensor | None, pre_scale_post_talking_heads: Tensor | None,
     config: FlashConfig, rng_seed: int
 ):
-    q, k, v = (t.contiguous() for t in (q, k, v))
-    batch, heads, q_len, dim_qk = shape(q, 'b h n d')
-    _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
-    assert 1 <= heads <= 64, f'triton_flash_attention with talking heads supports heads <= 64, got {heads}'
+    with raw_kernel_context():
+        q, k, v = (unwrap_primal(t).contiguous() for t in (q, k, v))
+        mask_u8, bias_f32, sink_logits = (unwrap_optional_primal(t) for t in (mask_u8, bias_f32, sink_logits))
+        pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads = (
+            unwrap_optional_primal(w) for w in (pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads)
+        )
+        batch, heads, q_len, dim_qk = shape(q, 'b h n d')
+        _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
+        assert 1 <= heads <= 64, f'triton_flash_attention with talking heads supports heads <= 64, got {heads}'
 
-    h_pad, bo, bi, r_chunk = select_talking_tiles(heads)
-    sink_f32, sink_per_query = normalize_sink(sink_logits, batch, heads, q_len, q.device)
-    pre_w, post_w, ps_w = (
-        normalize_talking_heads(w, heads, q.device, pad_to = h_pad)
-        for w in (pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads)
-    )
+        h_pad, bo, bi, r_chunk = select_talking_tiles(heads)
+        sink_f32, sink_per_query = normalize_sink(sink_logits, batch, heads, q_len, q.device)
+        pre_w, post_w, ps_w = (
+            normalize_talking_heads(w, heads, q.device, pad_to = h_pad)
+            for w in (pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads)
+        )
 
-    num_q_blocks = ceil_div(q_len, bo)
-    lse = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
-    out_f32 = torch.zeros((batch, heads, q_len, dim_v), dtype = torch.float32, device = q.device)
-    s_buf = torch.empty((batch * num_q_blocks, h_pad, bo * bi), dtype = torch.float32, device = q.device)
-    dummy_u8, dummy_f32 = dummy_buffers(q.device)
-    curv_buf = default(config.score.curv_f32, dummy_f32)
-    cog_buf = default(config.cog.mask_u8, dummy_u8)
-    curv_scalar = float(config.score.curv_scalar)
+        num_q_blocks = ceil_div(q_len, bo)
+        lse = torch.empty((batch, heads, q_len), dtype = torch.float32, device = q.device)
+        out_f32 = torch.zeros((batch, heads, q_len, dim_v), dtype = torch.float32, device = q.device)
+        s_buf = torch.empty((batch * num_q_blocks, h_pad, bo * bi), dtype = torch.float32, device = q.device)
+        dummy_u8, dummy_f32 = dummy_buffers(q.device)
+        curv_buf = default(config.score.curv_f32, dummy_f32)
+        cog_buf = default(config.cog.mask_u8, dummy_u8)
+        curv_scalar = float(config.score.curv_scalar)
 
-    need_stat_buf = (bo // r_chunk) > 1
-    run_max_buf = torch.empty((batch * num_q_blocks, h_pad, bo), dtype = torch.float32, device = q.device) if need_stat_buf else dummy_f32
-    run_sum_buf = torch.empty((batch * num_q_blocks, h_pad, bo), dtype = torch.float32, device = q.device) if need_stat_buf else dummy_f32
-    grid = (num_q_blocks, batch)
+        need_stat_buf = (bo // r_chunk) > 1
+        run_max_buf = torch.empty((batch * num_q_blocks, h_pad, bo), dtype = torch.float32, device = q.device) if need_stat_buf else dummy_f32
+        run_sum_buf = torch.empty((batch * num_q_blocks, h_pad, bo), dtype = torch.float32, device = q.device) if need_stat_buf else dummy_f32
+        grid = (num_q_blocks, batch)
 
-    _talking_fwd_lse_kernel[grid](
-        q, k, lse, s_buf,
-        default(pre_w, dummy_f32), default(mask_u8, dummy_u8), default(bias_f32, dummy_f32), default(sink_f32, dummy_f32), curv_buf, cog_buf,
-        run_max_buf, run_sum_buf,
-        q_len, k_len, kv_heads, *config.runtime_args(rng_seed, include_dropout = False), curv_scalar,
-        H_Q = heads, H_PAD = h_pad, D_QK = dim_qk, D_QK_PAD = next_pow2_ge16(dim_qk),
-        BO = bo, BI = bi, R_CHUNK = r_chunk,
-        HAS_SINK = exists(sink_f32), SINK_PER_QUERY = sink_per_query, HAS_PRE = exists(pre_w),
-        **config.kernel_flags(exists(mask_u8), exists(bias_f32), include_dropout = False),
-        **config.score_kernel_flags(),
-        num_warps = 4, num_stages = 1
-    )
+        _talking_fwd_lse_kernel[grid](
+            q, k, lse, s_buf,
+            default(pre_w, dummy_f32), default(mask_u8, dummy_u8), default(bias_f32, dummy_f32), default(sink_f32, dummy_f32), curv_buf, cog_buf,
+            run_max_buf, run_sum_buf,
+            q_len, k_len, kv_heads, *config.runtime_args(rng_seed, include_dropout = False), curv_scalar,
+            H_Q = heads, H_PAD = h_pad, D_QK = dim_qk, D_QK_PAD = next_pow2_ge16(dim_qk),
+            BO = bo, BI = bi, R_CHUNK = r_chunk,
+            HAS_SINK = exists(sink_f32), SINK_PER_QUERY = sink_per_query, HAS_PRE = exists(pre_w),
+            **config.kernel_flags(exists(mask_u8), exists(bias_f32), include_dropout = False),
+            **config.score_kernel_flags(),
+            num_warps = 4, num_stages = 1
+        )
 
-    _talking_fwd_out_kernel[grid](
-        q, k, v, lse, out_f32, s_buf,
-        default(pre_w, dummy_f32), default(post_w, dummy_f32), default(ps_w, dummy_f32),
-        default(mask_u8, dummy_u8), default(bias_f32, dummy_f32), curv_buf, cog_buf,
-        q_len, k_len, kv_heads, *config.runtime_args(rng_seed), curv_scalar,
-        **talking_kernel_kwargs(heads, h_pad, dim_qk, dim_v, bo, bi, r_chunk, exists(pre_w), exists(post_w), exists(ps_w), config, exists(mask_u8), exists(bias_f32))
-    )
+        _talking_fwd_out_kernel[grid](
+            q, k, v, lse, out_f32, s_buf,
+            default(pre_w, dummy_f32), default(post_w, dummy_f32), default(ps_w, dummy_f32),
+            default(mask_u8, dummy_u8), default(bias_f32, dummy_f32), curv_buf, cog_buf,
+            q_len, k_len, kv_heads, *config.runtime_args(rng_seed), curv_scalar,
+            **talking_kernel_kwargs(heads, h_pad, dim_qk, dim_v, bo, bi, r_chunk, exists(pre_w), exists(post_w), exists(ps_w), config, exists(mask_u8), exists(bias_f32))
+        )
 
-    return q, k, v, cast_tensor(out_f32, dtype = q.dtype), lse, sink_f32, sink_per_query, pre_w, post_w, ps_w
+        return q, k, v, cast_tensor(out_f32, dtype = q.dtype), lse, sink_f32, sink_per_query, pre_w, post_w, ps_w
 
 class TritonTalkingHeadsFlashAttention(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, q, k, v,
+        q, k, v,
         attn_bias, sink_logits,
         pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads, curv_in,
-        mask_u8, bias_f32, config: FlashConfig
+        mask_u8, bias_f32, config: FlashConfig, rng_seed: int
     ):
-        rng_seed = sample_rng_seed(config.dropout_p)
-        q, k, v, out, lse, sink_f32, sink_per_query, pre_w, post_w, ps_w = launch_talking_heads_forward(
-            q, k, v, mask_u8, bias_f32, sink_logits,
+        batch, heads, q_len, dim_qk = shape(q, 'b h n d')
+        k_len = k.shape[-2]
+        synced_bias, _, synced_curv = _sync_triton_flash_inputs(
+            attn_bias, None, None, None, None, curv_in, bias_f32, config,
+            batch, heads, q_len, k_len, dim_qk, q.device
+        )
+        cfg_run = replace(config, score = replace(config.score, curv_f32 = synced_curv))
+        _, _, _, out, lse, sink_f32, _, pre_w, post_w, ps_w = launch_talking_heads_forward(
+            q, k, v, mask_u8, synced_bias, sink_logits,
             pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads,
-            config, rng_seed
+            cfg_run, rng_seed
+        )
+        return (
+            out, lse.detach(), detach_optional(synced_bias), detach_optional(sink_f32),
+            detach_optional(pre_w), detach_optional(post_w), detach_optional(ps_w)
         )
 
-        ctx.save_for_backward(q, k, v, out, lse, mask_u8, bias_f32, sink_f32, pre_w, post_w, ps_w, config.score.curv_f32, config.cog.mask_u8)
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (
+            q, k, v, attn_bias, sink_logits,
+            pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads, curv_in,
+            mask_u8, bias_f32, config, rng_seed
+        ) = inputs
+        out, lse, synced_bias, sink_f32, pre_w, post_w, ps_w = output
+        ctx.mark_non_differentiable(*filter(exists, (lse, synced_bias, sink_f32, pre_w, post_w, ps_w)))
+
+        sink_per_query = exists(sink_logits) and sink_logits.ndim == 3
+        saved = (
+            q, k, v, attn_bias, sink_logits,
+            pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads, curv_in,
+            out, lse, mask_u8, synced_bias, sink_f32, pre_w, post_w, ps_w, config.score.curv_f32, config.cog.mask_u8
+        )
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
         ctx.meta = SavedFlashMeta(
             config = config,
             rng_seed = rng_seed,
@@ -2830,97 +4241,153 @@ class TritonTalkingHeadsFlashAttention(torch.autograd.Function):
             post_meta = tensor_meta(post_talking_heads),
             ps_meta = tensor_meta(pre_scale_post_talking_heads)
         )
-        return out
 
     @staticmethod
-    def backward(ctx, grad_out):
-        q, k, v, out, lse, mask_u8, bias_f32, sink_f32, pre_w, post_w, ps_w, curv_f32, cog_u8 = ctx.saved_tensors
+    def jvp(ctx, tq, tk, tv, tbias, tsink, tpre, tpost, tps, tcurv, *_):
+        from x_transformers.attend.triton_flash_ad import triton_talking_heads_tiled_forward
+
+        (
+            q, k, v, attn_bias, sink_logits, pre_in, post_in, ps_in, curv_in,
+            out, _, mask_u8, _, _, _, _, _, _, _
+        ) = ctx.saved_for_forward
+        meta: SavedFlashMeta = ctx.meta
+
+        def tiled_fn(q_i, k_i, v_i, ab_i, s_i, pre_i, post_i, ps_i, c_i):
+            return triton_talking_heads_tiled_forward(
+                q_i, k_i, v_i, ab_i, s_i, pre_i, post_i, ps_i, c_i,
+                mask_u8, meta.config, meta.rng_seed
+            )
+
+        t_out = eval_jvp_via_vjp(
+            tiled_fn,
+            (q, k, v, attn_bias, sink_logits, pre_in, post_in, ps_in, curv_in),
+            (tq, tk, tv, tbias, tsink, tpre, tpost, tps, tcurv),
+            out
+        )
+        return (t_out,) + (None,) * 6
+
+    @staticmethod
+    def backward(ctx, grad_out, *_):
+        from x_transformers.attend.triton_flash_ad import triton_talking_heads_tiled_forward
+
+        (
+            q, k, v, attn_bias, sink_logits, pre_in, post_in, ps_in, curv_in,
+            out, lse, mask_u8, bias_f32, sink_f32, pre_w, post_w, ps_w, curv_f32, cog_u8
+        ) = ctx.saved_tensors
         meta: SavedFlashMeta = ctx.meta
         config = meta.config
         score = config.score
 
-        grad_out = grad_out.contiguous().to(q.dtype)
-        batch, heads, q_len, dim_qk = shape(q, 'b h n d')
-        _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
-
-        h_pad, bo, bi, r_chunk = select_talking_tiles(heads)
-        num_q_blocks, num_k_blocks = ceil_div(q_len, bo), ceil_div(k_len, bo)
-
-        dummy_u8, dummy_f32 = dummy_buffers(q.device)
-        mask_buf, bias_buf, curv_buf, cog_buf = default(mask_u8, dummy_u8), default(bias_f32, dummy_f32), default(curv_f32, dummy_f32), default(cog_u8, dummy_u8)
-        weights = (default(pre_w, dummy_f32), default(post_w, dummy_f32), default(ps_w, dummy_f32))
-        has_pre, has_post, has_ps = exists(pre_w), exists(post_w), exists(ps_w)
-
-        runtime = (*config.runtime_args(meta.rng_seed), float(score.curv_scalar))
-        shared_kw = talking_kernel_kwargs(
-            heads, h_pad, dim_qk, dim_v, bo, bi, r_chunk,
-            has_pre, has_post, has_ps, config, exists(mask_u8), exists(bias_f32)
-        )
-
         need_q, need_k, need_v, need_bias_in, need_sink_in, need_pre_in, need_post_in, need_ps_in, need_curv_in = ctx.needs_input_grad[:9]
-        need_bias = exists(bias_f32) and need_bias_in
-        need_sink = exists(sink_f32) and need_sink_in
-        need_pre, need_post, need_ps = has_pre and need_pre_in, has_post and need_post_in, has_ps and need_ps_in
-        need_curv = is_minkowski_score_mode(score.score_mode) and score.curv_is_tensor and need_curv_in
 
-        grad_q = grad_k = grad_v = grad_bias = grad_sink = grad_pre = grad_post = grad_ps = grad_curv = None
+        if needs_higher_order(q, k, v, attn_bias, sink_logits, pre_in, post_in, ps_in, curv_in, grad_out):
+            def tiled_fn(q_i, k_i, v_i, ab_i, s_i, pre_i, post_i, ps_i, c_i):
+                return triton_talking_heads_tiled_forward(
+                    q_i, k_i, v_i, ab_i, s_i, pre_i, post_i, ps_i, c_i,
+                    mask_u8, config, meta.rng_seed
+                )
 
-        max_blocks = max(num_q_blocks, num_k_blocks)
-        s_buf = torch.empty((batch * max_blocks, h_pad, bo * bi), dtype = torch.float32, device = q.device)
-        dp_buf = torch.empty((batch * max_blocks, h_pad, bo * bi), dtype = torch.float32, device = q.device)
+            grads = eval_vjp(
+                tiled_fn,
+                (q, k, v, attn_bias, sink_logits, pre_in, post_in, ps_in, curv_in),
+                grad_out.to(q.dtype),
+                (need_q, need_k, need_v, need_bias_in, need_sink_in, need_pre_in, need_post_in, need_ps_in, need_curv_in)
+            )
+            return (*grads, None, None, None, None)
 
-        if has_post or has_ps:
-            delta_vec = torch.zeros((batch, heads, q_len), dtype = torch.float32, device = q.device)
-            post_partials = torch.empty((batch * num_q_blocks, h_pad, h_pad), dtype = torch.float32, device = q.device) if need_post else dummy_f32
-            ps_partials = torch.empty((batch * num_q_blocks, h_pad, h_pad), dtype = torch.float32, device = q.device) if need_ps else dummy_f32
+        with raw_kernel_context():
+            q, k, v, out = (unwrap_primal(t).contiguous() for t in (q, k, v, out))
+            grad_out = unwrap_primal(grad_out).contiguous().to(q.dtype)
+            batch, heads, q_len, dim_qk = shape(q, 'b h n d')
+            _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
 
-            _talking_bwd_delta_dw_kernel[(num_q_blocks, batch)](
-                q, k, v, grad_out, lse, delta_vec, s_buf, dp_buf, *weights, post_partials, ps_partials, mask_buf, bias_buf, curv_buf, cog_buf,
-                q_len, k_len, kv_heads, *runtime,
-                DO_DW_POST = need_post, DO_DW_PS = need_ps, **shared_kw
+            synced_bias, _, synced_curv = _sync_triton_flash_inputs(
+                attn_bias, None, None, None, None, curv_in, bias_f32, config,
+                batch, heads, q_len, k_len, dim_qk, q.device
+            )
+            h_pad, bo, bi, r_chunk = select_talking_tiles(heads)
+            num_q_blocks, num_k_blocks = ceil_div(q_len, bo), ceil_div(k_len, bo)
+
+            dummy_u8, dummy_f32 = dummy_buffers(q.device)
+            dummy_i32 = dummy_i32_buffer(q.device)
+            packed_gm = pack_grad_masks(*config.grad_masks, batch, heads, q_len, k_len, q.device, dummy_i32 = dummy_i32, dummy_f32 = dummy_f32)
+            gm_ibuf, gm_fbuf = packed_gm.ibuf, packed_gm.fbuf
+            gm_q_mode, gm_k_mode, gm_v_mode, gm_bias_mode = packed_gm.modes
+            mask_buf, bias_buf, curv_buf, cog_buf = default(mask_u8, dummy_u8), default(synced_bias, dummy_f32), default(synced_curv, dummy_f32), default(cog_u8, dummy_u8)
+            weights = (default(pre_w, dummy_f32), default(post_w, dummy_f32), default(ps_w, dummy_f32))
+            has_pre, has_post, has_ps = exists(pre_w), exists(post_w), exists(ps_w)
+
+            runtime = (*config.runtime_args(meta.rng_seed), float(score.curv_scalar))
+            shared_kw = talking_kernel_kwargs(
+                heads, h_pad, dim_qk, dim_v, bo, bi, r_chunk,
+                has_pre, has_post, has_ps, config, exists(mask_u8), exists(synced_bias)
             )
 
-            grad_post = reduce_talking_heads_grad(post_partials, heads, meta.post_meta) if need_post else None
-            grad_ps = reduce_talking_heads_grad(ps_partials, heads, meta.ps_meta) if need_ps else None
-        else:
-            delta_vec = (out.float() * grad_out.float()).sum(dim = -1).contiguous()
+            need_bias = exists(synced_bias) and need_bias_in
+            need_sink = exists(sink_f32) and need_sink_in
+            need_pre, need_post, need_ps = has_pre and need_pre_in, has_post and need_post_in, has_ps and need_ps_in
+            need_curv = is_minkowski_score_mode(score.score_mode) and score.curv_is_tensor and need_curv_in
 
-        if need_q or need_pre or need_bias or need_curv:
-            dq_f32 = torch.zeros((batch, heads, q_len, dim_qk), dtype = torch.float32, device = q.device) if need_q else dummy_f32
-            pre_partials = torch.empty((batch * num_q_blocks, h_pad, h_pad), dtype = torch.float32, device = q.device) if need_pre else dummy_f32
-            grad_bias_f32 = torch.zeros_like(bias_f32) if need_bias else dummy_f32
-            curv_partials = torch.zeros((batch * num_q_blocks, heads), dtype = torch.float32, device = q.device) if need_curv else dummy_f32
+            grad_q = grad_k = grad_v = grad_bias = grad_sink = grad_pre = grad_post = grad_ps = grad_curv = None
 
-            _talking_bwd_dq_kernel[(num_q_blocks, batch)](
-                q, k, v, grad_out, lse, delta_vec, dq_f32, grad_bias_f32, s_buf, dp_buf, *weights, pre_partials, curv_partials,
-                mask_buf, bias_buf, curv_buf, cog_buf,
-                q_len, k_len, kv_heads, *runtime,
-                HAS_BIAS_GRAD = need_bias, BIAS_IS_BROADCAST = config.bias_is_broadcast,
-                DO_DQ = need_q, DO_DW_PRE = need_pre, DO_DCURV = need_curv, **shared_kw
-            )
+            max_blocks = max(num_q_blocks, num_k_blocks)
+            s_buf = torch.empty((batch * max_blocks, h_pad, bo * bi), dtype = torch.float32, device = q.device)
+            dp_buf = torch.empty((batch * max_blocks, h_pad, bo * bi), dtype = torch.float32, device = q.device)
 
-            grad_q = cast_tensor(dq_f32, dtype = q.dtype) if need_q else None
-            grad_pre = reduce_talking_heads_grad(pre_partials, heads, meta.pre_meta) if need_pre else None
-            grad_bias = restore_grad(grad_bias_f32, config.bias_meta) if need_bias else None
-            grad_curv = restore_curv_grad(curv_partials, score.curv_per_head, score.curv_meta) if need_curv else None
+            if has_post or has_ps:
+                delta_vec = torch.zeros((batch, heads, q_len), dtype = torch.float32, device = q.device)
+                post_partials = torch.empty((batch * num_q_blocks, h_pad, h_pad), dtype = torch.float32, device = q.device) if need_post else dummy_f32
+                ps_partials = torch.empty((batch * num_q_blocks, h_pad, h_pad), dtype = torch.float32, device = q.device) if need_ps else dummy_f32
 
-        if need_k or need_v:
-            dk_f32 = torch.zeros((batch, kv_heads, k_len, dim_qk), dtype = torch.float32, device = q.device) if need_k else dummy_f32
-            dv_f32 = torch.zeros((batch, kv_heads, k_len, dim_v), dtype = torch.float32, device = q.device) if need_v else dummy_f32
+                _talking_bwd_delta_dw_kernel[(num_q_blocks, batch)](
+                    q, k, v, grad_out, lse, delta_vec, s_buf, dp_buf, *weights, post_partials, ps_partials, mask_buf, bias_buf, curv_buf, cog_buf,
+                    q_len, k_len, kv_heads, *runtime,
+                    DO_DW_POST = need_post, DO_DW_PS = need_ps, **shared_kw
+                )
 
-            _talking_bwd_dkv_kernel[(num_k_blocks, batch)](
-                q, k, v, grad_out, lse, delta_vec, dk_f32, dv_f32, s_buf, dp_buf, *weights, mask_buf, bias_buf, curv_buf, cog_buf,
-                q_len, k_len, kv_heads, *runtime,
-                DO_DK = need_k, DO_DV = need_v, **shared_kw
-            )
+                grad_post = reduce_talking_heads_grad(post_partials, heads, meta.post_meta) if need_post else None
+                grad_ps = reduce_talking_heads_grad(ps_partials, heads, meta.ps_meta) if need_ps else None
+            else:
+                delta_vec = (out.float() * grad_out.float()).sum(dim = -1).contiguous()
 
-            grad_k = cast_tensor(dk_f32, dtype = k.dtype) if need_k else None
-            grad_v = cast_tensor(dv_f32, dtype = v.dtype) if need_v else None
+            if need_q or need_pre or need_bias or need_curv:
+                dq_f32 = torch.zeros((batch, heads, q_len, dim_qk), dtype = torch.float32, device = q.device) if need_q else dummy_f32
+                pre_partials = torch.empty((batch * num_q_blocks, h_pad, h_pad), dtype = torch.float32, device = q.device) if need_pre else dummy_f32
+                grad_bias_f32 = torch.zeros_like(synced_bias) if need_bias else dummy_f32
+                curv_partials = torch.zeros((batch * num_q_blocks, heads), dtype = torch.float32, device = q.device) if need_curv else dummy_f32
 
-        if need_sink:
-            grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, meta.sink_per_query, meta.sink_dtype, config.cog.cog_mode, config.cog.mask_bool)
+                _talking_bwd_dq_kernel[(num_q_blocks, batch)](
+                    q, k, v, grad_out, lse, delta_vec, dq_f32, grad_bias_f32, s_buf, dp_buf, *weights, pre_partials, curv_partials,
+                    mask_buf, bias_buf, curv_buf, cog_buf, gm_ibuf, gm_fbuf,
+                    q_len, k_len, kv_heads, *runtime,
+                    HAS_BIAS_GRAD = need_bias, BIAS_IS_BROADCAST = config.bias_is_broadcast,
+                    DO_DQ = need_q, DO_DW_PRE = need_pre, DO_DCURV = need_curv,
+                    GM_Q_MODE = gm_q_mode, GM_BIAS_MODE = gm_bias_mode, **shared_kw
+                )
 
-        return grad_q, grad_k, grad_v, grad_bias, grad_sink, grad_pre, grad_post, grad_ps, grad_curv, None, None, None
+                grad_q = cast_tensor(dq_f32, dtype = q.dtype) if need_q else None
+                grad_pre = reduce_talking_heads_grad(pre_partials, heads, meta.pre_meta) if need_pre else None
+                grad_bias = restore_grad(grad_bias_f32, config.bias_meta) if need_bias else None
+                grad_curv = restore_curv_grad(curv_partials, score.curv_per_head, score.curv_meta) if need_curv else None
+
+            if need_k or need_v:
+                dk_f32 = torch.zeros((batch, kv_heads, k_len, dim_qk), dtype = torch.float32, device = q.device) if need_k else dummy_f32
+                dv_f32 = torch.zeros((batch, kv_heads, k_len, dim_v), dtype = torch.float32, device = q.device) if need_v else dummy_f32
+
+                _talking_bwd_dkv_kernel[(num_k_blocks, batch)](
+                    q, k, v, grad_out, lse, delta_vec, dk_f32, dv_f32, s_buf, dp_buf, *weights, mask_buf, bias_buf, curv_buf, cog_buf, gm_ibuf, gm_fbuf,
+                    q_len, k_len, kv_heads, *runtime,
+                    DO_DK = need_k, DO_DV = need_v,
+                    GM_K_MODE = gm_k_mode, GM_V_MODE = gm_v_mode, **shared_kw
+                )
+
+                grad_k = cast_tensor(dk_f32, dtype = k.dtype) if need_k else None
+                grad_v = cast_tensor(dv_f32, dtype = v.dtype) if need_v else None
+
+            if need_sink:
+                grad_sink = compute_sink_grad(sink_f32, lse, delta_vec, meta.sink_per_query, meta.sink_dtype, config.cog.cog_mode, config.cog.mask_bool)
+
+            return grad_q, grad_k, grad_v, grad_bias, grad_sink, grad_pre, grad_post, grad_ps, grad_curv, None, None, None, None
 
 def build_flash_config(
     key_mask: Tensor | None,
@@ -2940,14 +4407,16 @@ def build_flash_config(
     gqa_mod_layout: bool,
     pos: PreparedPosEmb = PreparedPosEmb(),
     score: PreparedScoreMode = PreparedScoreMode(),
-    cog: PreparedCogSigned = PreparedCogSigned()
+    cog: PreparedCogSigned = PreparedCogSigned(),
+    grad_masks: tuple[GradMask | None, GradMask | None, GradMask | None, GradMask | None] = (None, None, None, None)
 ) -> tuple[FlashConfig, Tensor | None, Tensor | None, Tensor | None]:
     mask_u8, is_full_mask, mask_strides, row_alive = normalize_flash_mask(
         key_mask, attn_mask, batch, heads, q_len, k_len, device, causal = causal, window_size = window_size
     )
-    bias_f32, bias_strides, bias_is_broadcast, bias_meta = normalize_attn_bias(
-        attn_bias, batch, heads, q_len, k_len, device
-    )
+    with raw_kernel_context():
+        bias_f32, bias_strides, bias_is_broadcast, bias_meta = normalize_attn_bias(
+            unwrap_optional_primal(attn_bias), batch, heads, q_len, k_len, device
+        )
     config = FlashConfig(
         is_full_mask = is_full_mask,
         mask_strides = mask_strides,
@@ -2962,7 +4431,8 @@ def build_flash_config(
         gqa_mod_layout = gqa_mod_layout,
         pos = pos,
         score = score,
-        cog = cog
+        cog = cog,
+        grad_masks = grad_masks
     )
     return config, mask_u8, bias_f32, row_alive
 
@@ -2993,15 +4463,25 @@ def triton_flash_attention(
     context_rotary_pos_emb: Tensor | tuple[Tensor, Tensor | float | None] | None = None,
     polar_pos_emb: Tensor | tuple[Tensor, Tensor | None] | None = None,
     rel_proj_pos_bias: tuple[Tensor, Tensor] | None = None,
-    pos_emb_prefix_kv: int = 0
+    dual_rotary_pos_emb: DualRotaryPosEmb | None = None,
+    dual_polar_pos_emb: DualPolarPosEmb | None = None,
+    rel_pos_emb_max_past: int | None = None,
+    pos_emb_prefix_kv: int = 0,
+    grad_mask: GradMaskInput = None,
+    grad_mask_q: GradMaskInput = None,
+    grad_mask_k: GradMaskInput = None,
+    grad_mask_v: GradMaskInput = None,
+    grad_mask_bias: GradMaskInput = None
 ) -> Tensor:
     assert_triton_flash_available()
     assert is_valid_triton_device(q.device) and k.device == q.device == v.device, (
         f'triton_flash_attention expects matching CUDA/XPU (or CPU with TRITON_INTERPRET=1) tensors, got {(q.device, k.device, v.device)}'
     )
-    assert q.dtype in SUPPORTED_DTYPES and k.dtype == q.dtype == v.dtype, f'unsupported or mismatched dtypes {(q.dtype, k.dtype, v.dtype)}'
+    assert is_supported_triton_dtype(q.dtype, q.device) and k.dtype == q.dtype == v.dtype, f'unsupported or mismatched dtypes {(q.dtype, k.dtype, v.dtype)}'
     assert 0. <= dropout_p < 1., f'dropout_p must be in [0, 1), got {dropout_p}'
-    assert not (exists(rotary_pos_emb) and exists(polar_pos_emb)), 'cannot fuse both rotary_pos_emb and polar_pos_emb'
+    assert int(exists(rotary_pos_emb)) + int(exists(polar_pos_emb)) + int(exists(dual_rotary_pos_emb)) + int(exists(dual_polar_pos_emb)) <= 1, (
+        'cannot fuse more than one of rotary_pos_emb, polar_pos_emb, dual_rotary_pos_emb, and dual_polar_pos_emb'
+    )
 
     k, v, batch, heads, _, q_len, k_len, dim_qk, dim_v = validate_flash_qkv(q, k, v, max_dim = 256)
 
@@ -3011,16 +4491,38 @@ def triton_flash_attention(
         minkowski_geodesic = minkowski_geodesic,
         minkowski_antipodal = minkowski_antipodal
     )
+    has_talking = any(exists(w) for w in (pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads))
+    assert_valid_pos_cutoff(
+        rel_pos_emb_max_past,
+        causal = causal,
+        talking_heads = has_talking,
+        score_mode = score.score_mode,
+        rotary_pos_emb = rotary_pos_emb,
+        context_rotary_pos_emb = context_rotary_pos_emb,
+        polar_pos_emb = polar_pos_emb,
+        dual_rotary_pos_emb = dual_rotary_pos_emb,
+        dual_polar_pos_emb = dual_polar_pos_emb
+    )
     cog = prepare_cog_signed(cog_signed, heads, q.device)
     curv_in = minkowski_curvature if torch.is_tensor(minkowski_curvature) else None
 
-    _, pope_bias_in = unpack_polar_pair(polar_pos_emb)
+    if exists(dual_polar_pos_emb):
+        pope_bias_in, pope_inter_bias_in = unpack_dual_polar_biases(dual_polar_pos_emb)
+    else:
+        _, pope_bias_in = unpack_polar_pair(polar_pos_emb)
+        pope_inter_bias_in = None
     rel_w_in, rel_bank_in = rel_proj_pos_bias if exists(rel_proj_pos_bias) else (None, None)
 
-    if q_len == 0 or k_len == 0:
+    grad_masks = resolve_grad_masks(grad_mask, grad_mask_q, grad_mask_k, grad_mask_v, grad_mask_bias)
+    if has_any_grad_mask(*grad_masks):
+        assert all_valid_grad_masks(grad_masks, batch, heads, q_len, k_len, q.device), (
+            f'invalid grad_mask for shape {(batch, heads, q_len, k_len)} on {q.device}'
+        )
+
+    if batch == 0 or q_len == 0 or k_len == 0:
         return zero_output_with_grad(
             (batch, heads, q_len, dim_v), q.dtype, q.device,
-            q, k, v, attn_bias, sink_logits, pope_bias_in, rel_w_in, rel_bank_in, curv_in,
+            q, k, v, attn_bias, sink_logits, pope_bias_in, pope_inter_bias_in, rel_w_in, rel_bank_in, curv_in,
             pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads
         )
 
@@ -3042,10 +4544,12 @@ def triton_flash_attention(
         window_size = window,
         gqa_mod_layout = gqa_mod_layout,
         score = score,
-        cog = cog
+        cog = cog,
+        grad_masks = grad_masks
     )
 
-    if any(exists(w) for w in (pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads)):
+    if has_talking:
+        assert not exists(dual_rotary_pos_emb) and not exists(dual_polar_pos_emb), 'dual positional embeddings are not supported with talking heads'
         q, k, attn_bias = apply_pos_emb_fallback(
             q, k, attn_bias, rotary_pos_emb, context_rotary_pos_emb, polar_pos_emb, rel_proj_pos_bias, pos_emb_prefix_kv
         )
@@ -3065,8 +4569,8 @@ def triton_flash_attention(
             out = TritonTalkingHeadsFlashAttention.apply(
                 q, k, v, attn_bias, sink_logits,
                 pre_talking_heads, post_talking_heads, pre_scale_post_talking_heads, curv_in,
-                mask_u8, bias_f32, config
-            )
+                mask_u8, bias_f32, config, sample_rng_seed(config.dropout_p)
+            )[0]
 
         if exists(row_alive) and (exists(post_talking_heads) or exists(pre_scale_post_talking_heads)):
             out = out * row_alive
@@ -3076,6 +4580,9 @@ def triton_flash_attention(
     pos = prepare_pos_emb(
         rotary_pos_emb, context_rotary_pos_emb, polar_pos_emb, rel_proj_pos_bias,
         batch, heads, q_len, k_len, dim_qk, next_pow2_ge16(dim_qk), pos_emb_prefix_kv, q.device,
+        dual_rotary_pos_emb = dual_rotary_pos_emb,
+        dual_polar_pos_emb = dual_polar_pos_emb,
+        rel_pos_emb_max_past = rel_pos_emb_max_past,
         transpose_rel_w = True
     )
     config, mask_u8, bias_f32, _ = build_flash_config(
@@ -3083,15 +4590,15 @@ def triton_flash_attention(
         pos = pos, **config_kwargs
     )
 
-    if not needs_autograd(q, k, v, attn_bias, sink_logits, pope_bias_in, rel_w_in, rel_bank_in, curv_in):
+    if not needs_autograd(q, k, v, attn_bias, sink_logits, pope_bias_in, pope_inter_bias_in, rel_w_in, rel_bank_in, curv_in):
         return launch_flash_forward(
             q, k, v, mask_u8, bias_f32, sink_logits, config, sample_rng_seed(config.dropout_p)
         )[3]
 
     return TritonFlashAttention.apply(
-        q, k, v, attn_bias, sink_logits, pope_bias_in, rel_w_in, rel_bank_in, curv_in,
-        mask_u8, bias_f32, config
-    )
+        q, k, v, attn_bias, sink_logits, pope_bias_in, pope_inter_bias_in, rel_w_in, rel_bank_in, curv_in,
+        mask_u8, bias_f32, config, sample_rng_seed(config.dropout_p)
+    )[0]
 
 # lucid autograd & launchers
 
@@ -3099,60 +4606,59 @@ def launch_lucid_precond_forward(
     k: Tensor, v: Tensor, beta: Tensor | None, key_mask: Tensor | None,
     scale: float, chunk_size: int | None, eps: float
 ):
-    k, v = k.contiguous(), v.contiguous()
-    batch, kv_heads, seq_len, dim_k = shape(k, 'b hkv n d')
-    dim_v = size(v, 'b hkv n [dv]', b = batch, hkv = kv_heads, n = seq_len)
-    has_beta = exists(beta)
-
-    if has_beta:
-        assert beta.device == k.device
-        shape(beta, 'b hkv n', b = batch, hkv = kv_heads, n = seq_len)
-
-    dummy_u8, dummy_f32 = dummy_buffers(k.device)
-    beta_buf = beta.float().contiguous() if has_beta else dummy_f32
-    key_mask_u8 = normalize_flash_mask(key_mask, None, batch, 1, 1, seq_len, k.device)[0]
-
-    chunk_len = seq_len if (not exists(chunk_size) or chunk_size >= seq_len) else int(chunk_size)
-    assert chunk_len > 0
-
-    dk_pad, dv_pad = next_pow2_ge16(dim_k), next_pow2_ge16(dim_v)
-    k_norm = torch.empty((batch, kv_heads, seq_len, dim_k), dtype = torch.float32, device = k.device)
-    inv_rms = torch.empty((batch, kv_heads, seq_len), dtype = torch.float32, device = k.device)
-    precond_f32 = torch.empty((batch, kv_heads, seq_len, dim_v), dtype = torch.float32, device = k.device)
-
-    _lucid_rmsnorm_k_kernel[(ceil_div(seq_len, 32), kv_heads, batch)](
-        k, k_norm, inv_rms, seq_len, kv_heads, float(eps),
-        D_K = dim_k, DK_PAD = dk_pad, BLOCK_N = 32, num_warps = 4
-    )
-
-    _lucid_tril_solve_kernel[(ceil_div(seq_len, chunk_len), kv_heads, batch)](
-        k_norm, v, beta_buf, default(key_mask_u8, dummy_u8), precond_f32,
-        seq_len, kv_heads, chunk_len,
-        float(scale) * LOG2E, (float(dim_k) * float(scale)) * LOG2E,
-        D_K = dim_k, D_V = dim_v, DK_PAD = dk_pad, DV_PAD = dv_pad, BT = 16,
-        UPPER = False, HAS_BETA = has_beta, HAS_KEY_MASK = exists(key_mask_u8),
-        num_warps = 4, num_stages = 1
-    )
-
-    return k_norm, inv_rms, precond_f32, v, beta_buf, key_mask_u8, chunk_len
-
-class TritonLucidPrecondition(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, k, v, beta, key_mask, scale, chunk_size, eps):
-        k_norm, inv_rms, precond_f32, v_contig, beta_buf, key_mask_u8, chunk_len = launch_lucid_precond_forward(
-            k, v, beta, key_mask, scale, chunk_size, eps
-        )
+    with raw_kernel_context():
+        k, v = unwrap_primal(k).contiguous(), unwrap_primal(v).contiguous()
+        beta = unwrap_optional_primal(beta)
+        key_mask = unwrap_optional_primal(key_mask)
+        batch, kv_heads, seq_len, dim_k = shape(k, 'b hkv n d')
+        dim_v = size(v, 'b hkv n [dv]', b = batch, hkv = kv_heads, n = seq_len)
         has_beta = exists(beta)
-        ctx.save_for_backward(k_norm, inv_rms, precond_f32, v_contig if has_beta else None, beta_buf, key_mask_u8)
-        ctx.meta = (float(scale), chunk_len, has_beta, v.dtype, beta.dtype if has_beta else k.dtype)
-        return cast_tensor(precond_f32, dtype = v.dtype)
 
-    @staticmethod
-    def backward(ctx, grad_precond):
-        k_norm, inv_rms, precond_f32, v_saved, beta_buf, key_mask_u8 = ctx.saved_tensors
-        scale, chunk_len, has_beta, v_dtype, beta_dtype = ctx.meta
+        if has_beta:
+            assert beta.device == k.device
+            shape(beta, 'b hkv n', b = batch, hkv = kv_heads, n = seq_len)
 
-        grad_precond = grad_precond.contiguous().to(v_dtype)
+        dummy_u8, dummy_f32 = dummy_buffers(k.device)
+        beta_buf = beta.float().contiguous() if has_beta else dummy_f32
+        key_mask_u8 = normalize_flash_mask(key_mask, None, batch, 1, 1, seq_len, k.device)[0]
+
+        chunk_len = seq_len if (not exists(chunk_size) or chunk_size >= seq_len) else int(chunk_size)
+        assert chunk_len > 0
+
+        dk_pad, dv_pad = next_pow2_ge16(dim_k), next_pow2_ge16(dim_v)
+        k_norm = torch.empty((batch, kv_heads, seq_len, dim_k), dtype = torch.float32, device = k.device)
+        inv_rms = torch.empty((batch, kv_heads, seq_len), dtype = torch.float32, device = k.device)
+        precond_f32 = torch.empty((batch, kv_heads, seq_len, dim_v), dtype = torch.float32, device = k.device)
+
+        _lucid_rmsnorm_k_kernel[(ceil_div(seq_len, 32), kv_heads, batch)](
+            k, k_norm, inv_rms, seq_len, kv_heads, float(eps),
+            D_K = dim_k, DK_PAD = dk_pad, BLOCK_N = 32, num_warps = 4
+        )
+
+        _lucid_tril_solve_kernel[(ceil_div(seq_len, chunk_len), kv_heads, batch)](
+            k_norm, v, beta_buf, default(key_mask_u8, dummy_u8), precond_f32,
+            seq_len, kv_heads, chunk_len,
+            float(scale) * LOG2E, (float(dim_k) * float(scale)) * LOG2E,
+            D_K = dim_k, D_V = dim_v, DK_PAD = dk_pad, DV_PAD = dv_pad, BT = 16,
+            UPPER = False, HAS_BETA = has_beta, HAS_KEY_MASK = exists(key_mask_u8),
+            num_warps = 4, num_stages = 1
+        )
+
+        return k_norm, inv_rms, precond_f32, v, beta_buf, key_mask_u8, chunk_len
+
+def _run_triton_lucid_bwd(
+    k_norm: Tensor, inv_rms: Tensor, precond_f32: Tensor,
+    v_saved: Tensor | None, beta_buf: Tensor, key_mask_u8: Tensor | None,
+    grad_precond: Tensor, has_beta: bool, scale: float, chunk_len: int,
+    v_dtype: torch.dtype, beta_dtype: torch.dtype,
+    need_k: bool, need_v: bool, need_beta: bool
+):
+    with raw_kernel_context():
+        k_norm, inv_rms, precond_f32, beta_buf, grad_precond = (
+            unwrap_primal(t).contiguous() for t in (k_norm, inv_rms, precond_f32, beta_buf, grad_precond)
+        )
+        v_saved, key_mask_u8 = unwrap_optional_primal(v_saved), unwrap_optional_primal(key_mask_u8)
+        grad_precond = grad_precond.to(v_dtype)
         batch, kv_heads, seq_len, dim_k = shape(k_norm, 'b hkv n dk')
         dim_v = size(precond_f32, 'b hkv n [dv]')
 
@@ -3170,18 +4676,17 @@ class TritonLucidPrecondition(torch.autograd.Function):
             num_warps = 4, num_stages = 1
         )
 
-        need_k, need_v, need_beta_in = ctx.needs_input_grad[:3]
-        need_beta = has_beta and need_beta_in
+        do_beta = has_beta and need_beta
         grad_v_out = (
             cast_tensor(grad_v_tilde_f32 * rearrange(beta_buf, 'b h n -> b h n 1') if has_beta else grad_v_tilde_f32, dtype = v_dtype)
             if need_v else None
         )
 
-        if not (need_k or need_beta):
-            return None, grad_v_out, None, None, None, None, None
+        if not (need_k or do_beta):
+            return None, grad_v_out, None, grad_v_tilde_f32
 
         grad_k_buf = torch.empty((batch, kv_heads, seq_len, dim_k), dtype = v_dtype, device = precond_f32.device) if need_k else dummy_f32
-        grad_beta_buf = torch.empty((batch, kv_heads, seq_len), dtype = torch.float32, device = precond_f32.device) if need_beta else dummy_f32
+        grad_beta_buf = torch.empty((batch, kv_heads, seq_len), dtype = torch.float32, device = precond_f32.device) if do_beta else dummy_f32
         blocks_per_chunk = ceil_div(chunk_len, bt)
 
         _lucid_bwd_dk_kernel[(ceil_div(seq_len, chunk_len) * blocks_per_chunk, kv_heads, batch)](
@@ -3191,12 +4696,198 @@ class TritonLucidPrecondition(torch.autograd.Function):
             scale, scale_log2, diag_shift_log2,
             D_K = dim_k, D_V = dim_v, DK_PAD = dk_pad, DV_PAD = dv_pad, BT = bt,
             HAS_BETA = has_beta, HAS_KEY_MASK = exists(key_mask_u8),
-            DO_DK = need_k, DO_DBETA = need_beta,
+            DO_DK = need_k, DO_DBETA = do_beta,
             num_warps = 4, num_stages = 1
         )
 
-        grad_beta_out = (grad_beta_buf + (grad_v_tilde_f32 * v_saved.float()).sum(dim = -1)).to(beta_dtype) if need_beta else None
-        return (grad_k_buf if need_k else None), grad_v_out, grad_beta_out, None, None, None, None
+        grad_beta_out = (grad_beta_buf + (grad_v_tilde_f32 * v_saved.float()).sum(dim = -1)).to(beta_dtype) if do_beta else None
+        return (grad_k_buf if need_k else None), grad_v_out, grad_beta_out, grad_v_tilde_f32
+
+class TritonLucidPreconditionJVP(torch.autograd.Function):
+    @staticmethod
+    def forward(k, v, beta, t_k, t_v, t_beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, meta):
+        from x_transformers.attend.triton_flash_ad import launch_triton_lucid_jvp
+
+        scale, chunk_len, has_beta, v_dtype, beta_dtype = meta
+        t_y, t_k_norm, alpha_k = launch_triton_lucid_jvp(
+            k_norm, inv_rms, precond_f32, v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+            t_k, t_v, t_beta, has_beta, scale, chunk_len
+        )
+        return cast_tensor(t_y, dtype = v_dtype), t_y.detach(), detach_optional(t_k_norm), detach_optional(alpha_k)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        k, v, beta, t_k, t_v, t_beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, meta = inputs
+        _, t_y_f32, t_k_norm, alpha_k = output
+        ctx.mark_non_differentiable(*filter(exists, (t_y_f32, t_k_norm, alpha_k)))
+        ctx.save_for_backward(k, v, beta, t_k, t_v, t_beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, t_y_f32, t_k_norm, alpha_k)
+        ctx.meta = meta
+
+    @staticmethod
+    def backward(ctx, grad_t_y, *_):
+        from x_transformers.attend.triton_flash_ad import launch_triton_lucid_hvp
+
+        k, v, beta, t_k, t_v, t_beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, t_y_f32, t_k_norm, alpha_k = ctx.saved_tensors
+        scale, chunk_len, has_beta, v_dtype, beta_dtype = ctx.meta
+        need_k, need_v, need_beta, need_tk, need_tv, need_tb = ctx.needs_input_grad[:6]
+
+        v_k, v_v, v_beta, grad_v_tilde_f32 = _run_triton_lucid_bwd(
+            k_norm, inv_rms, precond_f32, v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+            grad_t_y, has_beta, scale, chunk_len, v_dtype, beta_dtype,
+            need_tk and exists(t_k), need_tv and exists(t_v), need_tb and exists(t_beta)
+        )
+        if need_k or need_v or need_beta:
+            h_k, h_v, h_beta = launch_triton_lucid_hvp(
+                k_norm, inv_rms, precond_f32, grad_v_tilde_f32,
+                v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+                t_k, t_v, t_beta, t_y_f32, t_k_norm, alpha_k,
+                has_beta, scale, chunk_len, v_dtype, beta_dtype,
+                need_k, need_v, need_beta
+            )
+        else:
+            h_k = h_v = h_beta = None
+        return h_k, h_v, h_beta, v_k, v_v, v_beta, None, None, None, None, None, None
+
+class TritonLucidPreconditionBwd(torch.autograd.Function):
+    @staticmethod
+    def forward(k, v, beta, grad_precond, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, meta, need_flags):
+        scale, chunk_len, has_beta, v_dtype, beta_dtype = meta
+        need_k, need_v, need_beta = need_flags
+        gk, gv, gb, grad_v_tilde_f32 = _run_triton_lucid_bwd(
+            k_norm, inv_rms, precond_f32, v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+            grad_precond, has_beta, scale, chunk_len, v_dtype, beta_dtype,
+            need_k, need_v, need_beta
+        )
+        return gk, gv, gb, grad_v_tilde_f32.detach()
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        k, v, beta, grad_precond, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, meta, need_flags = inputs
+        _, _, _, grad_v_tilde_f32 = output
+        ctx.mark_non_differentiable(grad_v_tilde_f32)
+        saved = (k, v, beta, grad_precond, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, grad_v_tilde_f32)
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
+        ctx.meta = meta
+        ctx.need_flags = need_flags
+
+    @staticmethod
+    def backward(ctx, ddk, ddv, ddb, _):
+        from x_transformers.attend.triton_flash_ad import launch_triton_lucid_hvp, launch_triton_lucid_jvp
+
+        k, v, beta, grad_precond, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, grad_v_tilde_f32 = ctx.saved_tensors
+        scale, chunk_len, has_beta, v_dtype, beta_dtype = ctx.meta
+        need_k, need_v, need_beta, need_g = ctx.needs_input_grad[:4]
+
+        t_y, t_k_norm, alpha_k = launch_triton_lucid_jvp(
+            k_norm, inv_rms, precond_f32, v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+            ddk, ddv, ddb, has_beta, scale, chunk_len
+        )
+        h_k, h_v, h_beta = launch_triton_lucid_hvp(
+            k_norm, inv_rms, precond_f32, grad_v_tilde_f32,
+            v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+            ddk, ddv, ddb, t_y, t_k_norm, alpha_k,
+            has_beta, scale, chunk_len, v_dtype, beta_dtype,
+            need_k, need_v, need_beta
+        )
+        grad_g = cast_tensor(t_y, dtype = grad_precond.dtype) if need_g else None
+        return h_k, h_v, h_beta, grad_g, None, None, None, None, None, None, None
+
+    @staticmethod
+    def jvp(ctx, tk, tv, tb, tg, *_):
+        from x_transformers.attend.triton_flash_ad import launch_triton_lucid_hvp, launch_triton_lucid_jvp
+
+        k, v, beta, grad_precond, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, grad_v_tilde_f32 = ctx.saved_for_forward
+        scale, chunk_len, has_beta, v_dtype, beta_dtype = ctx.meta
+        need_k, need_v, need_beta = ctx.need_flags
+
+        h_k = h_v = h_beta = None
+        if exists(tk) or exists(tv) or exists(tb):
+            t_y, t_k_norm, alpha_k = launch_triton_lucid_jvp(
+                k_norm, inv_rms, precond_f32, v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+                tk, tv, tb, has_beta, scale, chunk_len
+            )
+            h_k, h_v, h_beta = launch_triton_lucid_hvp(
+                k_norm, inv_rms, precond_f32, grad_v_tilde_f32,
+                v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+                tk, tv, tb, t_y, t_k_norm, alpha_k,
+                has_beta, scale, chunk_len, v_dtype, beta_dtype,
+                need_k, need_v, need_beta
+            )
+
+        if exists(tg):
+            v_grads = _run_triton_lucid_bwd(
+                k_norm, inv_rms, precond_f32, v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+                tg, has_beta, scale, chunk_len, v_dtype, beta_dtype,
+                need_k, need_v, need_beta
+            )[:3]
+            h_k, h_v, h_beta = (add_optional(h, v) for h, v in zip((h_k, h_v, h_beta), v_grads))
+
+        return h_k, h_v, h_beta, None
+
+class TritonLucidPrecondition(torch.autograd.Function):
+    @staticmethod
+    def forward(k, v, beta, key_mask, scale, chunk_size, eps):
+        k_norm, inv_rms, precond_f32, _, beta_buf, key_mask_u8, _ = launch_lucid_precond_forward(
+            k, v, beta, key_mask, scale, chunk_size, eps
+        )
+        return (
+            cast_tensor(precond_f32, dtype = v.dtype),
+            k_norm.detach(), inv_rms.detach(), precond_f32.detach(), beta_buf.detach(), detach_optional(key_mask_u8)
+        )
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        k, v, beta, key_mask, scale, chunk_size, eps = inputs
+        _, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8 = output
+        ctx.mark_non_differentiable(*filter(exists, (k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8)))
+
+        seq_len = k.shape[-2]
+        chunk_len = seq_len if (not exists(chunk_size) or chunk_size >= seq_len) else int(chunk_size)
+        has_beta = exists(beta)
+        saved = (k, v, beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8)
+        ctx.save_for_backward(*saved)
+        ctx.save_for_forward(*saved)
+        ctx.meta = (float(scale), chunk_len, has_beta, v.dtype, beta.dtype if has_beta else k.dtype)
+
+    @staticmethod
+    def jvp(ctx, t_k, t_v, t_beta, *_):
+        from x_transformers.attend.triton_flash_ad import launch_triton_lucid_jvp
+
+        k, v, beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8 = ctx.saved_for_forward
+        scale, chunk_len, has_beta, v_dtype, beta_dtype = ctx.meta
+
+        if not needs_higher_order(k, v, beta, t_k, t_v, t_beta):
+            t_y, _, _ = launch_triton_lucid_jvp(
+                k_norm, inv_rms, precond_f32, v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+                t_k, t_v, t_beta, has_beta, scale, chunk_len
+            )
+            return cast_tensor(t_y, dtype = v_dtype), None, None, None, None, None
+
+        t_out = TritonLucidPreconditionJVP.apply(
+            k, v, beta, t_k, t_v, t_beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8, ctx.meta
+        )[0]
+        return t_out, None, None, None, None, None
+
+    @staticmethod
+    def backward(ctx, grad_precond, *_):
+        k, v, beta, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8 = ctx.saved_tensors
+        scale, chunk_len, has_beta, v_dtype, beta_dtype = ctx.meta
+        need_k, need_v, need_beta = ctx.needs_input_grad[:3]
+
+        if not needs_higher_order(k, v, beta, grad_precond):
+            gk, gv, gb, _ = _run_triton_lucid_bwd(
+                k_norm, inv_rms, precond_f32, v.contiguous() if has_beta else None, beta_buf, key_mask_u8,
+                grad_precond, has_beta, scale, chunk_len, v_dtype, beta_dtype,
+                need_k, need_v, need_beta
+            )
+            return gk, gv, gb, None, None, None, None
+
+        gk, gv, gb, _ = TritonLucidPreconditionBwd.apply(
+            k, v, beta, grad_precond, k_norm, inv_rms, precond_f32, beta_buf, key_mask_u8,
+            ctx.meta, (need_k, need_v, need_beta)
+        )
+        return gk, gv, gb, None, None, None, None
 
 def triton_lucid_precondition(
     k: Tensor,
@@ -3210,15 +4901,15 @@ def triton_lucid_precondition(
     assert_triton_flash_available()
     assert can_use_triton_lucid(k, v), 'triton_lucid_precondition expects matching 4D tensors with dim_k, dim_v <= 256'
 
-    _, _, seq_len, dim_k = shape(k, 'b h n d')
-    if seq_len == 0:
+    batch, _, seq_len, dim_k = shape(k, 'b h n d')
+    if batch == 0 or seq_len == 0:
         return zero_output_with_grad(tuple(v.shape), v.dtype, v.device, k, v, beta)
 
     scale = float(default(scale, dim_k ** -0.5))
     if not needs_autograd(k, v, beta):
         return cast_tensor(launch_lucid_precond_forward(k, v, beta, key_mask, scale, chunk_size, eps)[2], dtype = v.dtype)
 
-    return TritonLucidPrecondition.apply(k, v, beta, key_mask, scale, chunk_size, float(eps))
+    return TritonLucidPrecondition.apply(k, v, beta, key_mask, scale, chunk_size, float(eps))[0]
 
 def triton_lucid_attention(
     q: Tensor,
@@ -3513,18 +5204,22 @@ def triton_distance_fwd(
     mode: int,
     eps: float
 ) -> Tensor:
-    batch, m, n = shape(dot, 'b m n')
-    out = torch.empty_like(dot)
-    block_m, block_n = 32, 64
-    grid = (ceil_div(m, block_m), ceil_div(n, block_n), batch)
+    with raw_kernel_context():
+        dot, x_sq, y_sq, u_x, u_y, curv = (unwrap_primal(t).contiguous() for t in (dot, x_sq, y_sq, u_x, u_y, curv))
+        batch, m, n = shape(dot, 'b m n')
+        out = torch.empty_like(dot)
+        if batch == 0 or m == 0 or n == 0:
+            return out
+        block_m, block_n = 32, 64
+        grid = (ceil_div(m, block_m), ceil_div(n, block_n), batch)
 
-    _triton_distance_fwd_kernel[grid](
-        dot, x_sq, y_sq, u_x, u_y, curv, out,
-        m, n, float(eps),
-        MODE = mode, BLOCK_M = block_m, BLOCK_N = block_n
-    )
+        _triton_distance_fwd_kernel[grid](
+            dot, x_sq, y_sq, u_x, u_y, curv, out,
+            m, n, float(eps),
+            MODE = mode, BLOCK_M = block_m, BLOCK_N = block_n
+        )
 
-    return out
+        return out
 
 def triton_distance_bwd(
     grad_out: Tensor,
@@ -3538,19 +5233,26 @@ def triton_distance_bwd(
     eps: float,
     need_grad_c: bool
 ) -> tuple[Tensor, Tensor | None, Tensor | None]:
-    batch, m, n = shape(dot, 'b m n')
-    grad_dot = torch.empty_like(dot)
-    is_antipodal = mode in (DIST_MODE_ANTIPODAL_EUCLIDEAN, DIST_MODE_ANTIPODAL_MINKOWSKI)
-    grad_sq = torch.empty_like(dot) if is_antipodal else dot.new_empty(1)
-    block_m, block_n = 32, 64
-    tiles_m, tiles_n = ceil_div(m, block_m), ceil_div(n, block_n)
-    dc_partials = torch.empty((batch, tiles_m * tiles_n), device = dot.device, dtype = torch.float32) if need_grad_c else dot.new_empty(1)
+    with raw_kernel_context():
+        grad_out, dot, x_sq, y_sq, u_x, u_y, curv = (
+            unwrap_primal(t).contiguous() for t in (grad_out, dot, x_sq, y_sq, u_x, u_y, curv)
+        )
+        batch, m, n = shape(dot, 'b m n')
+        grad_dot = torch.empty_like(dot)
+        is_antipodal = mode in (DIST_MODE_ANTIPODAL_EUCLIDEAN, DIST_MODE_ANTIPODAL_MINKOWSKI)
+        grad_sq = torch.empty_like(dot) if is_antipodal else dot.new_empty(1)
+        if batch == 0 or m == 0 or n == 0:
+            grad_c = torch.zeros((batch,), device = dot.device, dtype = torch.float32) if need_grad_c else None
+            return grad_dot, (grad_sq if is_antipodal else None), grad_c
+        block_m, block_n = 32, 64
+        tiles_m, tiles_n = ceil_div(m, block_m), ceil_div(n, block_n)
+        dc_partials = torch.empty((batch, tiles_m * tiles_n), device = dot.device, dtype = torch.float32) if need_grad_c else dot.new_empty(1)
 
-    _triton_distance_bwd_kernel[(tiles_m, tiles_n, batch)](
-        grad_out, dot, x_sq, y_sq, u_x, u_y, curv, grad_dot, grad_sq, dc_partials,
-        m, n, tiles_n, float(eps),
-        MODE = mode, NEED_GRAD_C = need_grad_c, BLOCK_M = block_m, BLOCK_N = block_n
-    )
+        _triton_distance_bwd_kernel[(tiles_m, tiles_n, batch)](
+            grad_out, dot, x_sq, y_sq, u_x, u_y, curv, grad_dot, grad_sq, dc_partials,
+            m, n, tiles_n, float(eps),
+            MODE = mode, NEED_GRAD_C = need_grad_c, BLOCK_M = block_m, BLOCK_N = block_n
+        )
 
-    grad_c = dc_partials.sum(dim = -1) if need_grad_c else None
-    return grad_dot, (grad_sq if is_antipodal else None), grad_c
+        grad_c = dc_partials.sum(dim = -1) if need_grad_c else None
+        return grad_dot, (grad_sq if is_antipodal else None), grad_c
