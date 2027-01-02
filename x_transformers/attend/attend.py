@@ -223,7 +223,7 @@ def sparse_topk_attn(
     orig_logits = logits
 
     mask_value = -torch.finfo(logits.dtype).max
-    top_values, _ = logits.topk(sparse_topk, dim = dim)
+    top_values, _ = logits.topk(min(sparse_topk, logits.shape[dim]), dim = dim)
 
     # build a mask dynamically across the specific dim
     sparse_topk_mask = (logits >= top_values.select(dim, -1).unsqueeze(dim)) & (logits > mask_value)
