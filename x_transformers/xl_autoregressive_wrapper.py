@@ -476,7 +476,7 @@ class XLAutoregressiveWrapper(Module):
 
         for wrapper in self.ttt_wrappers.values():
             batch_params = tree_map_tensor(
-                partial(repeat_batch, batch_size = batch),
+                lambda t: repeat_batch(t, batch).requires_grad_(),
                 dict(wrapper.module.named_parameters())
             )
             wrapper.batch_params = batch_params
