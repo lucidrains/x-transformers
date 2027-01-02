@@ -4933,7 +4933,8 @@ class AttentionLayers(Module):
 
         if exists(deep_embeds_and_ids):
             deep_embeds, token_ids = deep_embeds_and_ids
-            deep_embeds_across_depth = deep_embeds[token_ids]
+            has_token = token_ids >= 0 # positions without a token (cls, memory, prepended embeds) have an id of -1 and are not scaled
+            deep_embeds_across_depth = einx.where('b n, b n l d, -> b n l d', has_token, deep_embeds[token_ids.clamp(min = 0)], 1.)
             deep_embeds = rearrange(deep_embeds_across_depth, 'b n l d -> l b n d')
 
         deep_embeds_iter = iter(deep_embeds)
@@ -5871,10 +5872,13 @@ class TransformerWrapper(Module):
 
         # maybe deep embeds
 
-        deep_embed_and_ids = None
+        deep_embed_ids = None
 
         if exists(self.ff_deep_embed):
-            deep_embed_and_ids = (self.ff_deep_embed, token_ids)
+            deep_embed_ids = token_ids
+
+            if exists(prepend_embeds):
+                deep_embed_ids = F.pad(deep_embed_ids, (prepend_seq, 0), value = -1)
 
         # maybe cls token
 
@@ -5884,6 +5888,9 @@ class TransformerWrapper(Module):
 
             if exists(mask):
                 mask = F.pad(mask, (self.num_cls_tokens, 0), value = True)
+
+            if exists(deep_embed_ids):
+                deep_embed_ids = F.pad(deep_embed_ids, (self.num_cls_tokens, 0), value = -1)
 
         # maybe memory / register tokens
 
@@ -5906,8 +5913,18 @@ class TransformerWrapper(Module):
             if not exists(mem_every) and exists(mask):
                 mask = pad_at_dim(mask, (num_mems, 0), dim = -1, value = True)
 
+            if exists(deep_embed_ids):
+                if exists(mem_every):
+                    deep_embed_ids = F.pad(deep_embed_ids, (0, next_seq_len - n), value = -1)
+                    deep_embed_ids = rearrange(deep_embed_ids, 'b (n m) -> (b n) m', m = mem_every)
+
+                deep_embed_ids = F.pad(deep_embed_ids, (num_mems, 0), value = -1)
+                deep_embed_ids = rearrange(deep_embed_ids, '(b n) m -> b (n m)', b = b)
+
             if exists(mem_every):
                 x = rearrange(x, '(b n) m d -> b (n m) d', b = b)
+
+        deep_embed_and_ids = (self.ff_deep_embed, deep_embed_ids) if exists(deep_embed_ids) else None
 
         # handle maybe shifting of memories
 
