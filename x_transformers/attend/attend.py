@@ -1315,9 +1315,15 @@ class Attend(Module):
             and (exists(auto_backend) or 'gqa_mod_layout' in self.flash_fn_params)
         )
 
+        grouped_kv = 1 < kv_heads < heads and not (
+            self.flash or is_block_mask or has_gm or exists(learned_distance_mlp)
+            or self.l2_distance or self.l2_distance_antipodal
+            or exists(minkowski_curvature) or num_unrotated_kv > 0
+        )
+
         if kv_heads == 1:
             k, v = tuple(rearrange(t, 'b 1 n d -> b n d') for t in (k, v))
-        elif kv_heads < heads and not native_gqa:
+        elif kv_heads < heads and not (native_gqa or grouped_kv):
             k, v = tuple(repeat(t, 'b kvh n d -> b (r kvh) n d', r = heads // kv_heads) for t in (k, v))
 
         # handle flex attention BlockMask
@@ -1375,7 +1381,11 @@ class Attend(Module):
                 (gm_q, gm_k, gm_v, gm_bias), q.shape[0], heads, q.shape[-2], k.shape[-2], device, torch.float32
             )
 
-        if exists(learned_distance_mlp) and not has_gm:
+        if grouped_kv:
+            grouped_q = rearrange(q, 'b (r h) i d -> b r h i d', h = kv_heads)
+            sim = einsum('b r h i d, b h j d -> b r h i j', grouped_q, k)
+            sim = rearrange(sim, 'b r h i j -> b (r h) i j') * scale
+        elif exists(learned_distance_mlp) and not has_gm:
             sim = learned_distance_pairwise(q, k, learned_distance_mlp) * scale
         else:
             if exists(learned_distance_mlp):
@@ -1530,6 +1540,10 @@ class Attend(Module):
             mv_content = slice_grad_mask_4d(m_v, 0, q.shape[-2], prefix, k.shape[-2])
             value_prefix_out = modulate_v_out(attn[..., :prefix], v[..., :prefix, :], mv_prefix, v_eq)
             out = modulate_v_out(attn[..., prefix:], v[..., prefix:, :], mv_content, v_eq)
+        elif grouped_kv:
+            grouped_attn = rearrange(attn, 'b (r h) i j -> b r h i j', h = kv_heads)
+            out = einsum('b r h i j, b h j d -> b r h i d', grouped_attn, v)
+            out = rearrange(out, 'b r h i d -> b (r h) i d')
         else:
             out = modulate_v_out(attn, v, m_v, v_eq)
 
