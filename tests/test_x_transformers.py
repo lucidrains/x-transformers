@@ -2098,6 +2098,54 @@ def test_input_dependent_learned_head_attn_sink(add_gain):
 
     logits.sum().backward()
 
+@param('input_dependent', (False, True))
+@param('cross_attend', (False, True))
+def test_residual_attn_with_learned_head_attn_sink(input_dependent, cross_attend):
+    x = torch.randn(2, 6, 16, requires_grad = True)
+    context = torch.randn(2, 4, 16, requires_grad = True) if cross_attend else None
+
+    kwargs = (
+        dict(
+            cross_attend = True,
+            cross_residual_attn = True,
+            cross_attn_head_learned_sink = True,
+            cross_attn_head_learned_sink_input_dependent = input_dependent,
+        )
+        if cross_attend else
+        dict(
+            residual_attn = True,
+            attn_head_learned_sink = True,
+            attn_head_learned_sink_input_dependent = input_dependent,
+        )
+    )
+
+    model = Decoder(dim = 16, depth = 3, heads = 2, **kwargs)
+
+    out, intermediates = model(x, context = context, return_hiddens = True)
+    assert out.shape == (2, 6, 16)
+
+    expected_k_len = 4 if cross_attend else 6
+    target_type = 'c' if cross_attend else 'a'
+    matching_inters = [inter for inter in intermediates.attn_intermediates if inter.layer_type == target_type]
+    assert len(matching_inters) == 3
+    for inter in matching_inters:
+        assert inter.has_sink
+        assert inter.pre_softmax_attn.shape == (2, 2, 6, expected_k_len + 1)
+
+    out.sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+
+    if not input_dependent and not cross_attend:
+        ref = Decoder(dim = 16, depth = 3, heads = 2, residual_attn = True)
+        sink_model = Decoder(dim = 16, depth = 3, heads = 2, residual_attn = True, attn_head_learned_sink = True)
+        sink_model.load_state_dict(ref.state_dict(), strict = False)
+        with torch.no_grad():
+            for m in sink_model.modules():
+                if getattr(m, 'head_attn_sink', None) is not None:
+                    m.head_attn_sink.fill_(-1e9)
+            x_eval = torch.randn(2, 6, 16)
+            assert torch.allclose(ref(x_eval), sink_model(x_eval), atol = 1e-5)
+
 def test_accept_layer_intermediates():
     from x_transformers import TransformerWrapper, Decoder, AutoregressiveWrapper
 

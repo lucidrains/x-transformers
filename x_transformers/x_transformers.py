@@ -5165,9 +5165,9 @@ class AttentionLayers(Module):
                 intermediates.append(inter)
 
             if layer_type == 'a' and self.residual_attn:
-                prev_attn = inter.pre_softmax_attn
+                prev_attn = inter.pre_softmax_attn[..., 1:] if (inter.has_sink and exists(inter.pre_softmax_attn)) else inter.pre_softmax_attn
             elif layer_type == 'c' and self.cross_residual_attn:
-                prev_cross_attn = inter.pre_softmax_attn
+                prev_cross_attn = inter.pre_softmax_attn[..., 1:] if (inter.has_sink and exists(inter.pre_softmax_attn)) else inter.pre_softmax_attn
 
             if exists(post_main_norm):
                 x_slice = post_main_norm(x_slice)
