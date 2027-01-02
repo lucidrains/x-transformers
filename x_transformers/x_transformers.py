@@ -36,6 +36,14 @@ from x_transformers.attend import (
     default_device
 )
 from x_transformers.causal_seq_cond import apply_scale_offset, SeqCondRouter
+from x_transformers.feedforward import (
+    FusedBackend,
+    has_module_hooks,
+    resolve_fused_config,
+    should_try_fused_feedforward,
+    try_fused_ff_forward,
+    try_fused_proj_act,
+)
 from x_transformers.spaces import (
     TokenEmbedding,
     TiedLinear,
@@ -2121,9 +2129,13 @@ class GLU(Module):
         mult_bias = False,
         softclamp = False,
         gate_softclamp_value = 4.,
-        up_softclamp_value = 25.
+        up_softclamp_value = 25.,
+        bias = True,
+        fused: bool | FusedBackend = True,
     ):
         super().__init__()
+
+        self.fused_backend, self.fused_act_id = resolve_fused_config(fused, activation, ReluSquared)
 
         # forward the gate soft clamping to the specialized gelu / swish
 
@@ -2134,26 +2146,105 @@ class GLU(Module):
             activation = partial(softclamped, value = gate_softclamp_value)
 
         self.act = activation
+        self.gate_softclamp_value = gate_softclamp_value if softclamp else None
         self.up_softclamp_value = up_softclamp_value if softclamp else None
-        self.proj = nn.Linear(dim_in, dim_out * 2)
+        self.proj = nn.Linear(dim_in, dim_out * 2, bias = bias)
         self.mult_bias = nn.Parameter(torch.ones(dim_out)) if mult_bias else 1.
 
     def forward(
         self,
         x,
-        scale_offset = None
+        scale_offset = None,
+        dropout_p: float = 0.
     ):
-        proj = self.proj(x)
+        eff_dropout_p = dropout_p if (self.training and dropout_p > 0.) else 0.
 
-        if exists(scale_offset):
-            proj = apply_scale_offset(proj, *scale_offset)
+        if should_try_fused_feedforward(x, self.fused_backend, self.fused_act_id):
+            out, proj = try_fused_proj_act(
+                self.proj, x,
+                scale_offset = scale_offset,
+                glu = True,
+                mult_bias = self.mult_bias if is_tensor(self.mult_bias) else None,
+                act_id = self.fused_act_id,
+                up_softclamp = float(default(self.up_softclamp_value, 0.)),
+                gate_softclamp = float(default(self.gate_softclamp_value, 0.)),
+                dropout_p = eff_dropout_p,
+                backend = self.fused_backend,
+            )
+            if exists(out):
+                return out
+        else:
+            proj = self.proj(x)
+            if exists(scale_offset):
+                proj = apply_scale_offset(proj, *scale_offset)
 
         up, gate = proj.chunk(2, dim = -1)
 
         if exists(self.up_softclamp_value):
             up = softclamp(up, self.up_softclamp_value)
 
-        return up * self.act(gate) * self.mult_bias
+        out = up * self.act(gate) * self.mult_bias
+        return F.dropout(out, p = eff_dropout_p, training = True) if eff_dropout_p > 0. else out
+
+class LinearAct(nn.Sequential):
+    def __init__(
+        self,
+        dim_in,
+        dim_out,
+        activation: Callable,
+        bias = True,
+        softclamp_value = None,
+        fused: bool | FusedBackend = True,
+    ):
+        mods = [nn.Linear(dim_in, dim_out, bias = bias)]
+
+        if exists(softclamp_value):
+            mods.append(Lambda(partial(softclamp, value = softclamp_value)))
+
+        mods.append(activation)
+        super().__init__(*mods)
+
+        self.softclamp_value = softclamp_value
+        self.fused_backend, self.fused_act_id = resolve_fused_config(fused, activation, ReluSquared)
+
+    def __getitem__(self, idx):
+        if isinstance(idx, slice):
+            return nn.Sequential(*list(self.children())[idx])
+        return super().__getitem__(idx)
+
+    def forward(
+        self,
+        x,
+        scale_offset = None,
+        dropout_p: float = 0.
+    ):
+        eff_dropout_p = dropout_p if (self.training and dropout_p > 0.) else 0.
+        linear, *acts = self.children()
+
+        if (
+            should_try_fused_feedforward(x, self.fused_backend, self.fused_act_id)
+            and not any(has_module_hooks(m) for m in acts)
+        ):
+            out, proj = try_fused_proj_act(
+                linear, x,
+                scale_offset = scale_offset,
+                glu = False,
+                act_id = self.fused_act_id,
+                softclamp_value = float(default(self.softclamp_value, 0.)),
+                dropout_p = eff_dropout_p,
+                backend = self.fused_backend,
+            )
+            if exists(out):
+                return out
+        else:
+            proj = linear(x)
+            if exists(scale_offset):
+                proj = apply_scale_offset(proj, *scale_offset)
+
+        for act in acts:
+            proj = act(proj)
+
+        return F.dropout(proj, p = eff_dropout_p, training = True) if eff_dropout_p > 0. else proj
 
 class FeedForward(Module):
     def __init__(
@@ -2177,6 +2268,7 @@ class FeedForward(Module):
         glu_softclamp = False,            # soft clamps the linear factor of the glu branches, as in situ-glu
         glu_gate_softclamp_value = 4.,    # b_g
         glu_up_softclamp_value = 25.,     # b_u
+        fused: bool | FusedBackend = True,
     ):
         super().__init__()
         inner_dim = int(dim * mult)
@@ -2205,13 +2297,17 @@ class FeedForward(Module):
                 mult_bias = glu_mult_bias,
                 softclamp = glu_softclamp,
                 gate_softclamp_value = glu_gate_softclamp_value,
-                up_softclamp_value = glu_up_softclamp_value
+                up_softclamp_value = glu_up_softclamp_value,
+                fused = fused,
             )
         else:
-            proj_in = Sequential(
-                nn.Linear(dim, inner_dim, bias = not no_bias),
-                Lambda(partial(softclamp, value = softclamp_value)) if exists(softclamp_value) else None,
-                activation
+            proj_in = LinearAct(
+                dim,
+                inner_dim,
+                activation,
+                bias = not no_bias,
+                softclamp_value = softclamp_value,
+                fused = fused,
             )
 
         proj_out = nn.Linear(inner_dim, dim_out, bias = not no_bias)
@@ -2249,12 +2345,18 @@ class FeedForward(Module):
         cond_scale_offset = None,
         mask = None # only used by token shifting, so padding is not shifted into the sequence
     ):
-        if not exists(cond_scale_offset):
-            out = self.ff(x)
-        else:
-            proj_in, rest_ff = self.ff[0], self.ff[1:]
-            out = proj_in(x, scale_offset = cond_scale_offset) if isinstance(proj_in, GLU) else proj_in[1:](apply_scale_offset(proj_in[0](x), *cond_scale_offset))
-            out = rest_ff(out)
+        out = try_fused_ff_forward(
+            self.ff, x,
+            training = self.training,
+            cond_scale_offset = cond_scale_offset,
+        )
+
+        if not exists(out):
+            if exists(cond_scale_offset):
+                proj_in, rest_ff = self.ff[0], self.ff[1:]
+                out = rest_ff(proj_in(x, scale_offset = cond_scale_offset))
+            else:
+                out = self.ff(x)
 
         if exists(deep_embed):
             out = out * deep_embed

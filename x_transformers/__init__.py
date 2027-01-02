@@ -107,6 +107,14 @@ from x_transformers.attend.triton_flash import (
     triton_lucid_decode
 )
 
+from x_transformers.feedforward import (
+    fused_feedforward,
+    is_mps_feedforward_available,
+    is_triton_feedforward_available,
+    mps_feedforward,
+    triton_feedforward
+)
+
 from x_transformers.flung import Flung
 
 from x_transformers.joint import (
