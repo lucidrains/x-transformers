@@ -2383,6 +2383,36 @@ def test_free(
 
     assert generated.shape == (1, 32)
 
+@param('dtype', (torch.float16, torch.bfloat16, torch.float64))
+def test_free_transformer_binary_mapper_dtypes(dtype):
+    from x_transformers.free_transformer import BinaryMapper
+
+    mapper = BinaryMapper(bits = 2).to(dtype)
+    logits = torch.randn(2, 4, 2, dtype = dtype, requires_grad = True)
+    one_hot, aux = mapper(logits)
+    assert one_hot.dtype == dtype
+    assert aux.dtype == dtype
+    one_hot.sum().backward()
+
+
+def test_free_transformer_generates_with_integer_latents_in_float64():
+    from x_transformers.free_transformer import FreeTransformer
+
+    model = FreeTransformer(
+        num_tokens = 16,
+        max_seq_len = 8,
+        dim = 32,
+        heads = 2,
+        dec_head_depth = 0,
+        dec_tail_depth = 1,
+        enc_depth = 1,
+        latent_bits = 2
+    ).double().eval()
+
+    generated = model.generate(torch.tensor([[1]]), 2, latents = torch.tensor(0))
+    assert generated.shape == (1, 2)
+
+
 def test_kv_input_residual():
     attn = Decoder(
         dim = 256,
