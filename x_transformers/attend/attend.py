@@ -97,6 +97,7 @@ class Intermediates:
     log_probs:          Tensor | None = None
     value_prefix_out:   Tensor | None = None
     dual_pos_cache:     object | None = None
+    has_sink:           bool = False
 
     def to_tuple(self):
         return (self.qk_similarities, self.pre_softmax_attn, self.post_softmax_attn)
@@ -1543,7 +1544,8 @@ class Attend(Module):
             qk_similarities = qk_similarities,
             pre_softmax_attn = pre_softmax_attn,
             post_softmax_attn = post_softmax_attn,
-            value_prefix_out = value_prefix_out
+            value_prefix_out = value_prefix_out,
+            has_sink = has_sink
         )
 
         return out, intermediates
