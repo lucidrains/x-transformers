@@ -2098,6 +2098,27 @@ def test_input_dependent_learned_head_attn_sink(add_gain):
 
     logits.sum().backward()
 
+@param('kwargs', (
+    dict(residual_attn = True, attn_head_learned_sink = True),
+    dict(residual_attn = True, attn_head_learned_sink = True, attn_head_learned_sink_input_dependent = True),
+    dict(cross_attend = True, cross_residual_attn = True, cross_attn_head_learned_sink = True)
+))
+def test_residual_attn_with_learned_sink(kwargs):
+    attn_layers = Decoder(dim = 16, depth = 2, heads = 2, **kwargs)
+    layer_type = 'c' if attn_layers.cross_attend else 'a'
+
+    attns = [block for name, (_, block, _) in zip(attn_layers.layer_types, attn_layers.layers) if name == layer_type]
+    nn.init.zeros_(attns[1].to_q.weight) # the second layer then only sees the residual logits
+
+    x = torch.randn(1, 8, 16)
+    context = torch.randn(1, 4, 16) if attn_layers.cross_attend else None
+    out, intermediates = attn_layers(x, context = context, return_hiddens = True)
+
+    first, second = [t for t in intermediates.attn_intermediates if t.layer_type == layer_type]
+
+    assert out.shape == x.shape
+    assert torch.allclose(second.qk_similarities, first.pre_softmax_attn[..., 1:])
+
 def test_accept_layer_intermediates():
     from x_transformers import TransformerWrapper, Decoder, AutoregressiveWrapper
 
