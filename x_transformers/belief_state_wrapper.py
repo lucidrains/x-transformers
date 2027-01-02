@@ -11,10 +11,10 @@ import torch
 from torch.autograd import Function
 from torch.nn import Module, ModuleList
 from torch import nn, cat, stack, tensor, Tensor, arange, cartesian_prod
-import torch.nn.functional as F
 
 from x_transformers.autoregressive_wrapper import (
     eval_decorator,
+    multinomial_sample,
     min_p,
 )
 
@@ -273,8 +273,7 @@ class BeliefStateWrapper(Module):
                 sample = logits.argmax(dim = -1, keepdim = True)
             else:
                 filtered_logits = filter_logits_fn(logits, **filter_kwargs)
-                probs = F.softmax(filtered_logits / temperature, dim = -1)
-                sample = torch.multinomial(probs, 1)
+                sample = multinomial_sample(filtered_logits, temperature)
 
             # concat sample
 

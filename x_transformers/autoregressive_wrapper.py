@@ -51,6 +51,14 @@ def gumbel_sample(logits, temperature = 1., eps = 1e-6):
     noise = gumbel_noise(logits)
     return ((logits / max(temperature, eps)) + noise).argmax(dim = -1)
 
+def multinomial_sample(logits, temperature):
+    # Scaling can overflow fp16 before softmax gets to subtract the maximum.
+    if logits.dtype == torch.float16 and (isinstance(temperature, Tensor) or temperature < 1.):
+        logits = logits.float()
+
+    probs = F.softmax(logits / temperature, dim = -1)
+    return torch.multinomial(probs, 1)
+
 # function for modifying all the cached key / values
 
 def modify_cached_kv(cache, fn, modify_seq_cond = False, modify_cross_attn = False):
@@ -527,8 +535,7 @@ class AutoregressiveWrapper(Module):
                 sample = logits.argmax(dim = -1, keepdim = True)
             else:
                 filtered_logits = filter_logits_fn(logits, **filter_kwargs)
-                probs = F.softmax(filtered_logits / temperature, dim=-1)
-                sample = torch.multinomial(probs, 1)
+                sample = multinomial_sample(filtered_logits, temperature)
 
             # concat sample
 

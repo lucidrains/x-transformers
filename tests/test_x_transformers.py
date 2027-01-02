@@ -1892,6 +1892,38 @@ def test_beam_search_variable_prompt_lens(cache_kv):
         assert torch.equal(beams[:, i], single_beams[:, 0])
         assert torch.allclose(scores[:, i], single_scores[:, 0], atol = 1e-5)
 
+def test_generate_low_temperature_half_logits():
+    from x_transformers import AutoregressiveWrapper
+
+    class FixedLogits(Module):
+        max_seq_len = 8
+        looped = can_cache_kv = add_continuous_pred_head = False
+
+        def forward(self, x, **kwargs):
+            logits = torch.tensor([[12., 11., 10.], [-13., -12., -11.]], dtype = torch.float16)
+            return logits[:, None, :], None
+
+    wrapper = AutoregressiveWrapper(FixedLogits())
+    prompts = torch.zeros((2, 1), dtype = torch.long)
+    tokens = wrapper.generate(prompts, seq_len = 2, temperature = 1e-4, filter_kwargs = dict(k = 2))
+
+    assert torch.equal(tokens, torch.tensor([[0, 0], [2, 2]]))
+
+def test_multinomial_sample_preserves_ties_and_filtered_tokens(monkeypatch):
+    from x_transformers.autoregressive_wrapper import multinomial_sample
+
+    logits = torch.tensor([[8., 8., -torch.inf], [-9., -torch.inf, -8.]], dtype = torch.float16)
+    temperature = torch.tensor(1e-4)
+    draws = torch.tensor([[1], [2]])
+
+    def check_probs(probs, num_samples):
+        assert num_samples == 1
+        torch.testing.assert_close(probs, torch.tensor([[0.5, 0.5, 0.], [0., 0., 1.]]))
+        return draws
+
+    monkeypatch.setattr(torch, 'multinomial', check_probs)
+    assert torch.equal(multinomial_sample(logits, temperature), draws)
+
 def test_generate_unrestricted_max_seq_len():
     from x_transformers import AutoregressiveWrapper
 
